@@ -22,3 +22,5 @@ pub mod operator;
 pub mod persona;
 pub mod safety;
 pub mod script;
+pub mod situation;
+pub mod speaker_id;

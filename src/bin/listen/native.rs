@@ -245,6 +245,39 @@ impl Monitor {
         }
     }
 
+    fn situation_picker(&mut self, ui: &mut egui::Ui) {
+        let current_mode = if self.model.situation_mode.is_empty() {
+            "auto"
+        } else {
+            self.model.situation_mode.as_str()
+        };
+        let label = if self.model.situation_label.is_empty() {
+            "Auto: detecting"
+        } else {
+            self.model.situation_label.as_str()
+        };
+        let mut picked: Option<&'static str> = None;
+        egui::ComboBox::from_id_salt("situation_picker")
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                for (mode, text) in [
+                    ("auto", "Auto (detect)"),
+                    ("direct", "Direct 1:1"),
+                    ("voice_call", "Voice call"),
+                    ("video_call", "Video call"),
+                    ("livestream", "Livestream"),
+                ] {
+                    if ui.selectable_label(current_mode == mode, text).clicked() {
+                        picked = Some(mode);
+                    }
+                }
+            });
+        if let Some(mode) = picked {
+            self.model.situation_mode = mode.to_string();
+            self.send(Command::SetSituation(mode.to_string()));
+        }
+    }
+
     fn header(&mut self, ui: &mut egui::Ui, status: &Value, ready: bool, muted: bool) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Nova").size(19.).strong().color(WHITE));
@@ -307,6 +340,7 @@ impl Monitor {
                     self.send(Command::ToggleMute);
                 }
                 self.voice_picker(ui, "header_voice_picker");
+                self.situation_picker(ui);
                 ui.separator();
                 if ui
                     .add(egui::Button::new("Logs (F6)").selected(self.layout.drawer))
@@ -650,6 +684,29 @@ impl eframe::App for Monitor {
                                         egui::Label::new(RichText::new("Voice").size(13.).color(MUTED)),
                                     );
                                     self.voice_picker(ui, "left_voice_picker");
+                                });
+                                ui.add_space(4.);
+                                ui.horizontal(|ui| {
+                                    let spk_text = match &self.model.last_speaker {
+                                        Some((name, role, Some(sim))) => {
+                                            format!("{name} ({role}, {:.0}%)", sim * 100.0)
+                                        }
+                                        Some((name, role, None)) => format!("{name} ({role})"),
+                                        None => "Waiting for speech".into(),
+                                    };
+                                    ui.label(RichText::new(spk_text).size(12.5).color(MUTED));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add_enabled(ready, egui::Button::new("Enroll voice"))
+                                                .on_hover_text("Enroll last mic utterance as Host")
+                                                .clicked()
+                                            {
+                                                self.send(Command::EnrollOwnerVoice);
+                                            }
+                                        },
+                                    );
                                 });
                             });
                             ui.add_space(8.);

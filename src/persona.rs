@@ -121,7 +121,8 @@ impl Skills {
 
 // ---------- mood ----------
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Mood {
     /// -1 (unhappy) .. 1 (happy)
     pub valence: f32,
@@ -131,6 +132,8 @@ pub struct Mood {
     pub reason: String,
     /// Unix time of the last change.
     pub updated: f64,
+    /// Session ID that owns `reason`; cleared when a new session starts.
+    pub session: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
@@ -162,7 +165,14 @@ impl Default for MoodConfig {
 
 impl Mood {
     pub fn baseline(cfg: &MoodConfig, now: f64) -> Self {
-        Self { valence: cfg.baseline_valence, energy: cfg.baseline_energy, label: cfg.baseline_label.clone(), reason: "default".into(), updated: now }
+        Self {
+            valence: cfg.baseline_valence,
+            energy: cfg.baseline_energy,
+            label: cfg.baseline_label.clone(),
+            reason: String::new(),
+            updated: now,
+            session: String::new(),
+        }
     }
 
     /// Drifts back toward baseline: halfway every `half_life_s`.
@@ -186,14 +196,23 @@ impl Mood {
             label: if c.label.trim().is_empty() { self.label.clone() } else { c.label.trim().to_lowercase() },
             reason: if c.reason.trim().is_empty() { self.reason.clone() } else { c.reason.trim().to_string() },
             updated: now,
+            session: self.session.clone(),
         }
     }
 
     pub fn describe(&self) -> String {
-        format!(
-            "{} (happiness {:+.2} on -1..1, energy {:.2} on 0..1) because: {}",
-            self.label, self.valence, self.energy, self.reason
-        )
+        let r = self.reason.trim();
+        if r.is_empty() || r == "default" {
+            format!(
+                "{} (happiness {:+.2} on -1..1, energy {:.2} on 0..1)",
+                self.label, self.valence, self.energy
+            )
+        } else {
+            format!(
+                "{} (happiness {:+.2} on -1..1, energy {:.2} on 0..1) because: {}",
+                self.label, self.valence, self.energy, r
+            )
+        }
     }
 
     pub fn delivery_hint(&self) -> &'static str {
@@ -272,7 +291,7 @@ mod tests {
 
     #[test]
     fn mood_delivery_hint_maps_quadrants() {
-        let m = |valence, energy| Mood { valence, energy, label: "x".into(), reason: "y".into(), updated: 0.0 };
+        let m = |valence, energy| Mood { valence, energy, label: "x".into(), reason: "y".into(), updated: 0.0, session: String::new() };
         assert_eq!(m(0.3, 0.7).delivery_hint(), "upbeat and quick");
         assert_eq!(m(0.3, 0.2).delivery_hint(), "warm and relaxed");
         assert_eq!(m(-0.3, 0.7).delivery_hint(), "sharp and brisk");

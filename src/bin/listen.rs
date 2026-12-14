@@ -145,13 +145,18 @@ async fn listen(
     if let Some(rx) = _requests {
         tokio::spawn(native::commands::serve(rx, session.bus.clone(), session.muted.clone(), brain.clone()));
     }
-    if quit.is_none() {
-        let url = ui::serve_with_brain(
-            session.bus.clone(), session.meter.clone(), session.muted.clone(), status.clone(),
-            cfg.ui.port, brain.clone(), cfg.audit.freshness_ttl_s, cfg.audit.label_retention_days,
-        ).await?;
-        eprintln!("Window: {url}");
-        if !args.no_window { ui::open_window(&url); }
+    match ui::serve_with_brain(
+        session.bus.clone(), session.meter.clone(), session.muted.clone(), status.clone(),
+        cfg.ui.port, brain.clone(), cfg.audit.freshness_ttl_s, cfg.audit.label_retention_days,
+    ).await {
+        Ok(url) => {
+            eprintln!("Console URL: {url}");
+            if quit.is_none() && !args.no_window {
+                ui::open_window(&url);
+            }
+        }
+        Err(e) if quit.is_some() => eprintln!("HTTP console skipped: {e}"),
+        Err(e) => return Err(e),
     }
     let mic = match &args.file {
         Some(f) => f.clone(),
@@ -272,6 +277,30 @@ async fn finish_brain(
     let facts = mem.fact_count().await.unwrap_or(0);
     eprintln!("Brain ready in {:.2}s: {} via {via}, {facts} remembered facts", t.elapsed().as_secs_f64(), cfg.llm.model);
 
+    let profiles = mem.load_speakers().await.unwrap_or_default();
+    let embedder_voice: Option<Arc<dyn vtuber::speaker_id::SpeakerEmbedder>> = if cfg.identity.enabled {
+        match vtuber::speaker_id::EcapaOnnx::load(&cfg.identity.model_path) {
+            Ok(e) => Some(Arc::new(e)),
+            Err(e) => {
+                eprintln!("Speaker ID off ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let speaker_reg = Arc::new(vtuber::speaker_id::SpeakerRegistry::new(
+        cfg.identity.clone(),
+        embedder_voice,
+        profiles,
+    ));
+    session.set_speaker_registry(speaker_reg.clone());
+
+    let mut op_cfg = cfg.operator.clone();
+    if cfg.identity.unknown_mic_policy == "ignore" {
+        op_cfg.ignore_unknown_speakers = true;
+    }
+
     let kill = KillSwitch::new();
     let av_backend = backend_from_config(&cfg.avatar).unwrap_or_else(|e| {
         eprintln!("Avatar fallback to dry-run: {e}");
@@ -290,7 +319,9 @@ async fn finish_brain(
     )
     .with_computer(cfg.computer.clone(), kill, Arc::new(DryRunComputer::new()))
     .with_avatar(rig)
-    .with_operator(cfg.operator.clone());
+    .with_operator(op_cfg)
+    .with_speaker_registry(speaker_reg)
+    .with_situation(cfg.situation.clone());
 
     if cfg.audit.enabled {
         match AuditStore::open(&cfg.audit.db_path).await {

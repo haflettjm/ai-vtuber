@@ -92,6 +92,9 @@ pub struct Model {
     pub mood_history: Vec<[f32; 2]>,
     pub queue: Vec<(String, String)>,
     pub last_gate: Option<GateSummary>,
+    pub situation_mode: String,
+    pub situation_label: String,
+    pub last_speaker: Option<(String, String, Option<f64>)>,
     pub goal_changed: Option<f64>,
     pub partial: String,
     pub started: bool,
@@ -171,6 +174,12 @@ impl Model {
                 events::USER_TURN => {
                     self.thinking = true;
                     self.partial.clear();
+                    if let Some(spk) = e.data.get("speaker") {
+                        let name = spk["name"].as_str().unwrap_or("Host").to_string();
+                        let role = spk["role"].as_str().unwrap_or("owner").to_string();
+                        let sim = spk["similarity"].as_f64();
+                        self.last_speaker = Some((name, role, sim));
+                    }
                 }
                 events::REPLY => {
                     self.thinking = false;
@@ -237,6 +246,10 @@ impl Model {
                         turn_complete: scores["turn_complete"].as_f64().unwrap_or(0.0),
                         latency_ms: e.data["latency_ms"].as_f64().unwrap_or(0.0),
                     });
+                }
+                events::SITUATION_CHANGE => {
+                    self.situation_mode = e.data["mode"].as_str().unwrap_or("auto").to_string();
+                    self.situation_label = e.data["label"].as_str().unwrap_or("Auto: Direct 1:1").to_string();
                 }
                 events::PERF => {
                     self.metrics[0].push(

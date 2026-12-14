@@ -87,6 +87,10 @@ pub async fn serve_with_brain(
         .route("/say", post(say))
         .route("/voices", get(get_voices))
         .route("/voice", post(set_voice))
+        .route("/situation", get(get_situation).post(set_situation))
+        .route("/speakers", get(get_speakers))
+        .route("/speakers/enroll", post(enroll_speaker))
+        .route("/chat", post(post_chat))
         .route("/status", get(|State(s): State<AppState>| async move {
             Json(s.status.lock().unwrap().clone())
         }))
@@ -406,6 +410,111 @@ async fn set_voice(headers: HeaderMap, axum::Json(body): axum::Json<VoiceBody>) 
     }
 }
 
+#[derive(serde::Deserialize)]
+struct SituationBody {
+    mode: String,
+}
+
+async fn get_situation(State(s): State<AppState>) -> Response {
+    let snap = s
+        .brain
+        .as_ref()
+        .map(|b| b.current_situation())
+        .unwrap_or_default();
+    Json(snap).into_response()
+}
+
+async fn set_situation(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<SituationBody>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let Some(brain) = &s.brain else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    let snap = brain.set_situation_mode(&body.mode);
+    Json(snap).into_response()
+}
+
+async fn get_speakers(State(s): State<AppState>) -> Response {
+    let profiles: Vec<Value> = s
+        .brain
+        .as_ref()
+        .and_then(|b| b.speaker_registry())
+        .map(|r| {
+            r.profiles()
+                .into_iter()
+                .map(|p| json!({"id": p.id, "name": p.name, "role": p.role, "trusted": p.trusted, "samples": p.samples}))
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(json!({ "speakers": profiles })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct EnrollBody {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    role: String,
+}
+
+async fn enroll_speaker(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<EnrollBody>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let Some(brain) = &s.brain else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    let name = if body.name.trim().is_empty() { "Host" } else { body.name.trim() };
+    let role = if body.role.trim().is_empty() { "owner" } else { body.role.trim() };
+    match brain.enroll_last_speaker(name, role).await {
+        Ok(p) => Json(json!({"id": p.id, "name": p.name, "role": p.role, "samples": p.samples})).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ChatBody {
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    platform: String,
+    text: String,
+}
+
+async fn post_chat(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<ChatBody>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let text: String = body.text.trim().chars().take(500).collect();
+    if text.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "empty chat text");
+    }
+    let author: String = body.author.trim().chars().take(64).collect();
+    let platform: String = body.platform.trim().chars().take(32).collect();
+    s.bus.publish(crate::events::Event::new(
+        crate::events::CHAT_MESSAGE,
+        json!({
+            "author": if author.is_empty() { "viewer" } else { &author },
+            "platform": if platform.is_empty() { "chat" } else { &platform },
+            "text": text,
+        }),
+    ));
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn events(
     axum::extract::State(s): axum::extract::State<AppState>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
@@ -585,6 +694,38 @@ mod tests {
                 .unwrap()
                 .status(),
             reqwest::StatusCode::BAD_REQUEST
+        );
+
+        // Situation and chat routes enforce CSRF header and update state.
+        assert_eq!(
+            client.post(format!("{base}/situation")).json(&json!({"mode": "livestream"})).send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        let sit_r = client
+            .post(format!("{base}/situation"))
+            .header("x-vtuber", "1")
+            .json(&json!({"mode": "livestream"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sit_r.status(), reqwest::StatusCode::OK);
+        let sit_json: Value = sit_r.json().await.unwrap();
+        assert_eq!(sit_json["kind"], "livestream");
+
+        assert_eq!(
+            client.post(format!("{base}/chat")).json(&json!({"author": "alice", "text": "hi"})).send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/chat"))
+                .header("x-vtuber", "1")
+                .json(&json!({"author": "alice", "platform": "twitch", "text": "hello chat"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NO_CONTENT
         );
     }
 }

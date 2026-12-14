@@ -28,6 +28,8 @@ pub struct OperatorConfig {
     pub comedic_yes: f64,
     pub chime_in_cooldown_s: f64,
     pub hold_extra_ms: u64,
+    #[serde(default)]
+    pub ignore_unknown_speakers: bool,
 }
 
 impl Default for OperatorConfig {
@@ -49,6 +51,7 @@ impl Default for OperatorConfig {
             comedic_yes: 0.72,
             chime_in_cooldown_s: 25.0,
             hold_extra_ms: 650,
+            ignore_unknown_speakers: false,
         }
     }
 }
@@ -61,6 +64,14 @@ pub struct OperatorState {
     pub user_utterance: String,
     #[serde(default)]
     pub seconds_since_nova_spoke: Option<f64>,
+    #[serde(default)]
+    pub situation: String,
+    #[serde(default)]
+    pub speaker_name: String,
+    #[serde(default)]
+    pub speaker_role: String,
+    #[serde(default)]
+    pub channel: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -205,8 +216,13 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         matches!(w.as_str(), "you" | "your" | "you're" | "hi" | "hey" | "hello")
     });
     let active_exchange = state.seconds_since_nova_spoke.is_some_and(|s| s <= 25.0);
-    let addressed_to_nova = if names_nova {
+    let is_direct_chat = state.situation.starts_with("direct_chat") && state.speaker_role != "guest";
+    let addressed_to_nova = if state.channel == "stream_chat" {
+        if names_nova { 0.85 } else { 0.20 }
+    } else if names_nova {
         0.95
+    } else if is_direct_chat {
+        0.88
     } else if active_exchange || direct_pronoun_or_greeting {
         0.75
     } else {
@@ -285,6 +301,10 @@ impl Operator {
             recent_exchange: recent,
             user_utterance: state.user_utterance.clone(),
             seconds_since_nova_spoke: state.seconds_since_nova_spoke,
+            situation: state.situation.clone(),
+            speaker_name: state.speaker_name.clone(),
+            speaker_role: state.speaker_role.clone(),
+            channel: state.channel.clone(),
         };
         json!({
             "model": self.cfg.model,
@@ -300,10 +320,10 @@ impl Operator {
                 },
                 "addressed_to_nova": {
                     "type": "noul",
-                    "instructions": "Is `user_utterance` directed at Nova rather than at friends on voice chat, teammates, or read aloud from something?",
+                    "instructions": "Is `user_utterance` directed at Nova rather than at friends on voice/video call, teammates, or read aloud? Check `situation`, `speaker_role`, and `channel`.",
                     "criteria": {
-                        "true": "The speaker names Nova, asks Nova a question, or directly continues an active back-and-forth with Nova (check `seconds_since_nova_spoke` and `recent_exchange`).",
-                        "false": "The speaker is talking to friends in voice chat (Mumble/Discord), making game callouts, muttering to themselves, or reading unrelated text."
+                        "true": "The speaker names Nova, is in `direct_chat` with Nova as owner, or directly continues an active back-and-forth with Nova (check `seconds_since_nova_spoke` and `recent_exchange`).",
+                        "false": "The speaker is talking to friends in voice/video chat (Mumble/Discord), making game callouts, muttering to themselves, or a `stream_chat` viewer talking to chat generally."
                     }
                 },
                 "comedic_opening": {
@@ -386,7 +406,10 @@ impl Operator {
             ("local", "local".into(), None, local_evaluate(state), None)
         };
 
-        let turn_action = decide_turn(&self.cfg, scores);
+        let mut turn_action = decide_turn(&self.cfg, scores);
+        if self.cfg.ignore_unknown_speakers && state.speaker_role == "guest" && !state.nova_currently_speaking {
+            turn_action = TurnAction::Ignore("other_speaker");
+        }
         let overlap_action = decide_overlap(&self.cfg, scores);
         let action_label = if state.nova_currently_speaking {
             json!(overlap_action)
@@ -434,7 +457,31 @@ mod tests {
             recent_exchange: vec!["Them: hi".into(), "Nova: hello!".into()],
             user_utterance: utterance.into(),
             seconds_since_nova_spoke: Some(3.0),
+            situation: String::new(),
+            speaker_name: "Host".into(),
+            speaker_role: "owner".into(),
+            channel: "mic".into(),
         }
+    }
+
+    #[test]
+    fn local_operator_adapts_between_direct_chat_voice_call_and_guest() {
+        let cfg = OperatorConfig::default();
+
+        let mut direct = st("checking the build logs right now", false);
+        direct.seconds_since_nova_spoke = Some(60.0);
+        direct.situation = "direct_chat".into();
+        assert_eq!(decide_turn(&cfg, local_evaluate(&direct)), TurnAction::ReplyNow);
+
+        let mut call = st("checking the build logs right now", false);
+        call.seconds_since_nova_spoke = Some(60.0);
+        call.situation = "voice_call (Mumble)".into();
+        assert_eq!(decide_turn(&cfg, local_evaluate(&call)), TurnAction::Ignore("not_addressed"));
+
+        let mut chat = st("lol that whiff was insane!", false);
+        chat.channel = "stream_chat".into();
+        chat.speaker_role = "chat_viewer".into();
+        assert_eq!(decide_turn(&cfg, local_evaluate(&chat)), TurnAction::ChimeIn);
     }
 
     #[test]

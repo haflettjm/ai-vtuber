@@ -133,7 +133,15 @@ details summary{cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink)
     <span>Speech</span><div class="bar p"><i id="prob"></i></div><span class="val" id="prob-v">0%</span>
   </div>
   <div class="controls">
+    <select id="situation-select" aria-label="Situation mode" title="Conversation situation">
+      <option value="auto">Auto (detect)</option>
+      <option value="direct">Direct 1:1</option>
+      <option value="voice_call">Voice call</option>
+      <option value="video_call">Video call</option>
+      <option value="livestream">Livestream</option>
+    </select>
     <select id="voice-select" aria-label="Voice preset" title="Switch ElevenLabs voice"></select>
+    <button id="enroll-btn" type="button" title="Enroll last mic voice as Host">Enroll voice</button>
     <button id="mute" type="button" aria-pressed="false" title="Mute mic (M)">Mute mic</button>
     <button id="stop" type="button" title="Interrupt current turn">Stop</button>
     <span id="conn">connecting</span>
@@ -314,7 +322,16 @@ function onEvent(e){
   else if(e.type==='final_text'){
     turnCount++;$('a-n').textContent=turnCount+(turnCount===1?' turn':' turns');
     setLive('',false);$('m-rtf').textContent=fmt(d.rtf,'x');
-    addTurn('You','mic',d.text,[['whisper',fmt(d.asr_s)],['rtf',fmt(d.rtf,'x'),d.rtf>0.5]],'you');
+    const spk=d.speaker||{},who=spk.name||'Host',sim=spk.similarity!=null?' '+Math.round(spk.similarity*100)+'%':'';
+    addTurn(who,'mic'+sim,d.text,[['whisper',fmt(d.asr_s)],['rtf',fmt(d.rtf,'x'),d.rtf>0.5]],'you');
+  }
+  else if(e.type==='chat_message'){
+    addTurn(d.author||'viewer',d.platform||'chat',d.text,null,'you');
+  }
+  else if(e.type==='situation_change'){
+    if(d.mode)$('situation-select').value=d.mode;
+    const autoOpt=$('situation-select').querySelector('option[value="auto"]');
+    if(autoOpt&&d.mode==='auto'&&d.label)autoOpt.textContent=d.label;
   }
   else if(e.type==='operator_decision'){
     const act=formatGateAction(d.action),sc=d.scores||{};
@@ -361,6 +378,13 @@ async function loadVoices(){
   }catch(_){}
 }
 loadVoices();
+fetch('/situation').then(r=>r.ok?r.json():null).then(s=>{if(s&&s.mode)$('situation-select').value=s.mode;}).catch(()=>{});
+$('situation-select').addEventListener('change',async ev=>{
+  try{await fetch('/situation',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({mode:ev.target.value})});}catch(err){console.error(err);}
+});
+$('enroll-btn').addEventListener('click',async()=>{
+  try{await fetch('/speakers/enroll',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({name:'Host',role:'owner'})});}catch(err){console.error(err);}
+});
 $('voice-select').addEventListener('change',async ev=>{
   try{await fetch('/voice',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({voice:ev.target.value})});}catch(err){console.error(err);}
 });

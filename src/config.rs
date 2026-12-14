@@ -134,6 +134,8 @@ pub struct Config {
     pub operator: crate::operator::OperatorConfig,
     pub safety: crate::safety::SafetyConfig,
     pub audit: AuditConfig,
+    pub identity: crate::speaker_id::IdentityConfig,
+    pub situation: crate::situation::SituationConfig,
 }
 
 pub fn load(path: &Path) -> Result<Config> {

@@ -9,9 +9,24 @@ const USER_SURFACE: Color32 = Color32::from_rgb(21, 25, 33);
 pub(super) fn show(ui: &mut egui::Ui, m: &Model) {
     let mut empty = true;
     for e in &m.history {
-        let (name, tag, accent, bg) = match e.kind.as_str() {
-            events::TYPED_TEXT => ("You", "typed".to_string(), BLUE, USER_SURFACE),
-            events::FINAL_TEXT => ("You", "mic".to_string(), BLUE, USER_SURFACE),
+        let (name, tag, accent, bg): (&str, String, Color32, Color32) = match e.kind.as_str() {
+            events::TYPED_TEXT => ("Host", "typed".to_string(), BLUE, USER_SURFACE),
+            events::FINAL_TEXT => {
+                let spk_name = e.data["speaker"]["name"].as_str().unwrap_or("You");
+                let spk_role = e.data["speaker"]["role"].as_str().unwrap_or("owner");
+                let sim = e.data["speaker"]["similarity"].as_f64();
+                let badge = match sim {
+                    Some(s) => format!("mic {:.0}%", s * 100.0),
+                    None => "mic".to_string(),
+                };
+                let color = if spk_role == "guest" { ACCENT } else { BLUE };
+                (spk_name, badge, color, USER_SURFACE)
+            }
+            events::CHAT_MESSAGE => {
+                let author = e.data["author"].as_str().unwrap_or("viewer");
+                let plat = e.data["platform"].as_str().unwrap_or("chat");
+                (author, plat.to_string(), ACCENT, USER_SURFACE)
+            }
             events::REPLY if e.data["proactive"] == true => ("Nova", "proactive".to_string(), ACCENT, CARD),
             events::REPLY => ("Nova", String::new(), GREEN, CARD),
             events::LLM_ERROR | events::ERROR => ("System", "error".to_string(), RED, USER_SURFACE),

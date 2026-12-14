@@ -100,7 +100,7 @@ api_key_env = "ELEVENLABS_API_KEY"
 # chloe  = 1RgOAZT1cscKjTFOVVW6 (Chloe - Bright, Relatable)
 # sakura = Mre81FT5WrNgC4rax2Lu (Sakura - Clear, Warm, Japanese, narrator)
 # nya    = himC1tMkC8kwMzzibjH2 (Nya - Warm, Smooth)
-voice_id = "Mre81FT5WrNgC4rax2Lu"
+voice_id = "1RgOAZT1cscKjTFOVVW6"
 model_id = "eleven_v4_turbo"
 sample_rate = 24000
 sink = ""
@@ -125,6 +125,19 @@ interject_yes = 0.60
 comedic_yes = 0.72
 chime_in_cooldown_s = 25.0
 hold_extra_ms = 650
+
+[identity]
+enabled = true
+owner_name = "Host"
+model_path = "models/ecapa-any-length.onnx"
+match_threshold = 0.58
+auto_enroll_owner = true
+unknown_mic_policy = "tag"    # "tag" labels non-owner mic speech as Other voice; "ignore" drops it
+
+[situation]
+mode = "auto"                 # "auto" | "direct" | "voice_call" | "video_call" | "livestream"
+poll_interval_s = 4.0
+chat_cooldown_s = 8.0
 
 [safety]
 enabled = true
