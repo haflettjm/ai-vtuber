@@ -1,0 +1,57 @@
+# Nova's local VRM stage
+
+Run `cargo run --release --locked --bin listen -- --no-window` from the repository root with your usual audio and brain settings. Open [Avatar studio](http://127.0.0.1:8765/avatar) or use **3D Avatar** in the web console. No CDN, Node server, or VR app is needed. For a silent smoke test without models for ASR or an API key, run `cargo run --release --locked --example avatar_preview` and open the URL it prints. It cycles synthetic vowels, not audio.
+
+## OBS
+
+Add a Browser Source at 1920 x 1080, 60 FPS. Use `http://127.0.0.1:8765/avatar?transparent=1&cam=half`. `cam=bust` (default), `half`, and `full` are fixed framings. `hud=0` also enables transparent capture. Enable hardware acceleration in the browser source. The stage caps rendering at 60 FPS and pixel ratio at 1.5, with no shadow maps or postprocessing. Each open tab or OBS source renders independently.
+
+In studio, drag to orbit and scroll to zoom. Drop a self-contained VRM 0.x or 1.0 file or use the file picker. Drop a `.vrma` to loop its first animation; Stop returns to procedural motion. These changes are local to the tab, not uploads. Reload to restore the configured avatar.
+
+```toml
+[avatar]
+enabled = true
+backend = "dry-run"
+vrm_path = "assets/avatars/default.vrm"
+osc_addr = "127.0.0.1:9000"
+```
+
+Only the configured file is served at `/avatar/model.vrm`. If the default file is absent, the binary serves a bundled copy of [Polydancer (CC0)](AVATAR-MODEL.md). `scripts/fetch-avatar.sh` installs the same verified asset in the ignored directory. A missing custom path returns 404. Use a separate filename for your own model, change `vrm_path`, restart `listen` and refresh OBS. Only configure files you are comfortable exposing to local clients.
+
+The sample is a stylized humanoid with vowel shapes and blink. It shows mood through posture but lacks dedicated emotion presets. Use a VRM with happy, angry, sad, relaxed and surprised expressions, blink, vowels, eye tracking and spring bones for the full performance. Motions and facial expressions depend on the rig's bindings.
+
+## Performance
+
+`voice_start` and `voice_end` guide listening; `user_turn` and `reply` bracket thinking. Speech adds mood-driven cadence. The voice engine schedules 20 ms PCM windows when `pw-play` accepts them. `speech_viseme` carries `{viseme, weight, rms}` over `/events`. RMS is measured after ducking. Vowels use aligned characters, with an RMS jaw fallback. The estimated playhead excludes queued PCM but cannot measure PipeWire device latency. `FakeTts` approximates each word. Interruptions discard pending frames and clear mouth, speaking and movement. The stage ignores stale frames and closes the jaw after 220 ms without updates.
+
+Example line: `{gesture:wave} Hey! [chuckles] {look:away} I saw that.` Stage directions are stripped before subtitles and synthesis. Gestures: `wave`, `nod`, `shake`, `shrug`, `bow`, `point`, `laugh`, `think`. Gaze: `away`, `camera`. Explicit stage cues run at approved reply dispatch. Vocal cues use character progress with approximate timing when alignment is absent; normalization may shift their timing. Audio tags stay in the ElevenLabs request. Studio controls affect only that preview.
+
+## OSC
+
+Set `backend = "osc"` to mirror output while keeping the browser stage active. Start the receiving application on the same host and enable OSC input on UDP `127.0.0.1:9000`. In VRChat enable OSC in the action menu and check the avatar's generated OSC configuration and animator mappings. For Warudo or VNyan, map the same addresses in an OSC receiver. These are OSC messages, **not** a VMC skeleton stream or a virtual microphone.
+
+| OSC address | Payload |
+| --- | --- |
+| `/avatar/parameters/Expression` | int 0 through 9: neutral, happy, excited, teasing, sad, annoyed, surprised, shy, angry, calm |
+| `/avatar/parameters/Speaking` | bool |
+| `/avatar/parameters/Voice`, `/avatar/parameters/MouthOpen` | float 0..1, post-duck RMS and jaw weight respectively |
+| `/avatar/parameters/GazeX`, `/avatar/parameters/GazeY` | float |
+| `/avatar/parameters/Gesture` | string, for receivers supporting strings |
+| `/input/MoveForward`, `/input/MoveHorizontal`, `/input/LookHorizontal` | float -1..1, reset to zero on stop |
+| `/chatbox/input` | string, true |
+
+These are not universally writable VRChat parameters. Use a custom writable float such as `MouthOpen` for a jaw animator; VRChat's built-in `Voice` is audio-driven. Gesture strings require a receiver or bridge, not a VRChat expression parameter. UDP has no acknowledgement. Untrusted inputs cannot send chatbox, movement, trackers or arbitrary parameters. The PCM path has fixed destinations only. All HTTP controls remain loopback-only with `x-vtuber: 1` required for POST.
+
+For a local packet check, stop any receiver first, then run `NOVA_TEST_OSC_DEFAULT_PORT=1 cargo test --release --locked -- --test-threads=1`. The test binds the port before sending and checks the datagrams. Without that variable it uses an ephemeral loopback port.
+
+## Updating browser dependencies
+
+Maintainer-only, from the repository root. Commit the resulting file and review the bundled MIT notices in `src/ui/vendor/`. The app serves the compiled module directly.
+
+```sh
+d=$(mktemp -d)
+npm install --prefix "$d" --ignore-scripts --no-audit --no-fund three@0.180.0 @pixiv/three-vrm@3.6.1 @pixiv/three-vrm-animation@3.6.1 esbuild@0.28.2
+NODE_PATH="$d/node_modules" "$d/node_modules/.bin/esbuild" scripts/avatar-vendor.mjs --bundle --format=esm --minify --outfile=src/ui/vendor/avatar.js
+cp -f "$d/node_modules/three/LICENSE" src/ui/vendor/THREE-LICENSE
+cp -f "$d/node_modules/@pixiv/three-vrm/LICENSE" src/ui/vendor/VRM-LICENSE
+```

@@ -148,6 +148,7 @@ async fn listen(
     match ui::serve_with_brain(
         session.bus.clone(), session.meter.clone(), session.muted.clone(), status.clone(),
         cfg.ui.port, brain.clone(), cfg.audit.freshness_ttl_s, cfg.audit.label_retention_days,
+        cfg.avatar.vrm_path.clone().into(),
     ).await {
         Ok(url) => {
             eprintln!("Console URL: {url}");

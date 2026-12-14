@@ -1,8 +1,5 @@
-import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
-import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
+import * as THREE from '/avatar/vendor.js';
+const { OrbitControls, GLTFLoader, VRMLoaderPlugin, VRMUtils, VRMAnimationLoaderPlugin, createVRMAnimationClip } = THREE;
 
 const $ = id => document.getElementById(id);
 const studio = document.documentElement.classList.contains('studio');
@@ -23,7 +20,7 @@ rim.position.set(2, 2, -3);
 scene.add(key, rim, new THREE.HemisphereLight(0xffffff, 0xdbdbea, 1.65));
 const gaze = new THREE.Object3D();
 scene.add(gaze);
-let vrm, mixer, modelName, height, head, floor;
+let vrm, mixer, modelName, height, head, floor, facing;
 const presets = { bust: 0.37, half: 0.61, full: 1.13 };
 let preset = new URLSearchParams(location.search).get('cam');
 if (!Object.hasOwn(presets, preset)) preset = 'bust';
@@ -56,7 +53,8 @@ const bones = new Map();
 const delta = new THREE.Quaternion(), angles = new THREE.Euler();
 function rotate(name, x, y, z) {
   const bone = bones.get(name)?.node;
-  if (bone) bone.quaternion.multiply(delta.setFromEuler(angles.set(x, y, z, 'ZXY')));
+  // VRM 0 faces -Z before rotateVRM0; its normalized bones still use that local basis.
+  if (bone) bone.quaternion.multiply(delta.setFromEuler(angles.set(x * facing, y, z * facing, 'ZXY')));
 }
 function restorePose() {
   for (const { node, q, p } of bones.values()) {
@@ -68,6 +66,9 @@ function basePose(dt) {
   restorePose();
   if (!mixer) return;
   mixer.update(dt);
+  rememberPose();
+}
+function rememberPose() {
   for (const { node, q, p } of bones.values()) {
     q.copy(node.quaternion);
     p.copy(node.position);
@@ -84,6 +85,7 @@ const mouth = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
 let emotion = 'neutral', viseme = '', weight = 0, rms = 0, frameTime = -Infinity;
 let speaking = false, listening = false, thinking = false, energy = .55, valence = 0;
 let talk = 0, listen = 0, ponder = 0, cadence = 0, pauseAt = -Infinity;
+let lookX = 0, lookY = 0, squint = 0, smile = 0, surprise = 0;
 let blinkAt = 2, glanceAt = 0, glanceX = 0, glanceY = 0, gazeX = 0, gazeY = 0;
 function expression(name) {
   if (!Object.hasOwn(emotions, name)) return;
@@ -94,22 +96,27 @@ function silence() {
   frameTime = -Infinity;
   viseme = '';
   weight = rms = 0;
-  for (const vowel in mouth) mouth[vowel] = 0;
+  for (const vowel in mouth) {
+    mouth[vowel] = 0;
+    vrm?.expressionManager?.setValue(vowel, 0);
+  }
 }
 function face(t, dt) {
   const manager = vrm.expressionManager;
-  if (!manager) return;
   if (t > blinkAt + .155) blinkAt = t + 2 + Math.random() * 4;
   const blink = t < blinkAt ? 0 : sin((t - blinkAt) * PI / .155);
-  if (!mixer) manager.setValue('blink', blink);
+  if (!mixer || squint) manager?.setValue('blink', Math.max(blink, squint));
   for (const channel in affect) {
-    const target = emotions[emotion][channel] ?? 0;
-    affect[channel] = damp(affect[channel], target, 8, dt);
-    if (!mixer || speaking) manager.setValue(channel, affect[channel]);
+    let target = emotions[emotion][channel] ?? 0;
+    if (channel === 'happy') target += smile + .14 * Math.max(0, valence);
+    if (channel === 'sad') target += .14 * Math.max(0, -valence);
+    if (channel === 'surprised') target += surprise;
+    affect[channel] = damp(affect[channel], Math.min(1, target), 8, dt);
+    if (!mixer || speaking) manager?.setValue(channel, affect[channel]);
   }
   for (const vowel in mouth) {
     mouth[vowel] = damp(mouth[vowel], vowel === viseme ? weight : 0, 36, dt);
-    if (!mixer || speaking) manager.setValue(vowel, mouth[vowel]);
+    if (!mixer || speaking) manager?.setValue(vowel, mouth[vowel]);
   }
 }
 function idle(t, dt) {
@@ -118,8 +125,10 @@ function idle(t, dt) {
     glanceX = (Math.random() - .5) * .16;
     glanceY = (Math.random() - .5) * .09;
   }
-  const x = gazeX * .45 + glanceX + ponder * .24;
-  const y = gazeY * .35 + glanceY + ponder * .12;
+  const x = (1 - listen) * gazeX * .45 + glanceX - ponder * .24;
+  const y = (1 - listen) * gazeY * .35 + glanceY + ponder * .12;
+  lookX = damp(lookX, x, 7, dt);
+  lookY = damp(lookY, y, 7, dt);
   gaze.position.x = damp(gaze.position.x, camera.position.x + height * x, 24, dt);
   gaze.position.y = damp(gaze.position.y, head.y + height * y, 24, dt);
   gaze.position.z = camera.position.z;
@@ -128,12 +137,13 @@ function idle(t, dt) {
   const breath = sin(t * 1.8) + .25 * sin(t * 3.4);
   const sway = sin(t * .81);
   const hips = bones.get('hips').node;
-  hips.position.x += height * .009 * sway;
+  hips.position.x += facing * height * .009 * sway;
   hips.position.y += height * .002 * breath;
   rotate('hips', 0, .025 * sway, -.014 * sway);
   rotate('spine', -.012 * breath + .055 * listen, .025 * sin(t * .67), .023 * sway);
   rotate('chest', -.017 * breath, 0, 0);
-  rotate('head', .025 * sin(t * 1.19) - .16 * y, .17 * x, .022 * sin(t * .9) + .09 * listen - .15 * ponder);
+  rotate('neck', -.09 * lookY, .12 * lookX, 0);
+  rotate('head', .025 * sin(t * 1.19) - .16 * lookY, .17 * lookX, .022 * sin(t * .9) + .09 * listen - .15 * ponder);
   for (const side of ['left', 'right']) {
     const sign = side === 'left' ? -1 : 1;
     rotate(side + 'UpperArm', 0, sign * (.1 + .04 * sway), sign * (1.32 + .025 * breath));
@@ -149,6 +159,11 @@ function conversation(t, dt) {
   const beat = talk * (.22 + .78 * energy) * (.44 + Math.min(.9, rms * 5) + weight * .35);
   const nod = t - pauseAt;
   const micro = nod >= 0 && nod < .52 ? .105 * sin(nod * PI / .52) ** 2 : 0;
+  // Posture carries the same affect on rigs that only have vowels and blink.
+  const { happy, sad, angry, relaxed, surprised } = affect;
+  rotate('head', .24 * sad + .12 * angry - .09 * happy - .23 * surprised,
+    -.18 * angry + .08 * relaxed, .14 * happy - .15 * sad - .08 * relaxed);
+  rotate('spine', .14 * sad - .11 * surprised + .07 * angry, 0, -.05 * happy);
   rotate('head', micro + beat * .085 * sin(cadence) - talk * valence * .045,
     .065 * beat * sin(cadence * .44), .04 * beat * sin(cadence * .68));
   rotate('spine', .03 * beat * sin(cadence - .65), .045 * beat * sin(cadence * .52), 0);
@@ -180,20 +195,35 @@ const gestures = {
     }
   }],
   laugh: [1.25, (a, u) => {
+    smile = .8 * a;
+    squint = .67 * a;
     const pulse = a * sin(u * PI * 9);
     rotate('head', -.19 * a + .09 * pulse, 0, .075 * a);
     rotate('chest', .075 * pulse, 0, 0);
   }],
   think: [2, a => { rotate('head', -.15 * a, .3 * a, -.19 * a); rotate('spine', 0, -.12 * a, 0); }],
-  sigh: [1.6, (a, u) => { rotate('spine', a * (u - .32) * .38, 0, 0); rotate('head', .23 * a, 0, 0); }],
-  scoff: [.9, a => rotate('head', -.13 * a, -.42 * a, .12 * a)],
-  gasp: [.8, a => { rotate('spine', -.14 * a, 0, 0); rotate('head', -.21 * a, 0, 0); }],
+  sigh: [1.6, (a, u) => {
+    rotate('leftShoulder', 0, 0, -.18 * a);
+    rotate('rightShoulder', 0, 0, .18 * a);
+    rotate('spine', a * (u - .32) * .38, 0, 0);
+    rotate('head', .23 * a, 0, 0);
+  }],
+  scoff: [.9, a => {
+    squint = Math.max(squint, .48 * a);
+    rotate('head', -.13 * a, -.42 * a, .12 * a);
+  }],
+  gasp: [.8, a => {
+    surprise = .95 * a;
+    rotate('chest', -.14 * a, 0, 0);
+    rotate('head', -.21 * a, 0, 0);
+  }],
 };
 const active = new Map();
 function gesture(name) {
   if (Object.hasOwn(gestures, name)) active.set(name, now());
 }
 function overlay(t) {
+  smile = squint = surprise = 0;
   for (const [name, start] of active) {
     const [duration, apply] = gestures[name];
     const u = (t - start) / duration;
@@ -264,10 +294,8 @@ function receive({ type, data, wall }) {
       break;
     }
     case 'avatar_state': command(data); break;
-    case 'speech_end': case 'speech_cancel': case 'turn_cancel':
-      stopSpeech();
-      if (type !== 'speech_end') thinking = false;
-      break;
+    case 'speech_end': stopSpeech(); break;
+    case 'speech_cancel': case 'turn_cancel': reset(); break;
     case 'session_end': reset(); break;
   }
 }
@@ -286,10 +314,7 @@ function stopClip() {
   vrm.humanoid.resetNormalizedPose();
   vrm.expressionManager?.resetValues();
   if (vrm.lookAt) vrm.lookAt.autoUpdate = true;
-  for (const { node, q, p } of bones.values()) {
-    q.copy(node.quaternion);
-    p.copy(node.position);
-  }
+  rememberPose();
   $('stop').hidden = true;
   status(modelName);
 }
@@ -297,6 +322,7 @@ function play(animation, name) {
   if (!animation) throw new Error('No VRM animation in this file.');
   stopClip();
   restorePose();
+  vrm.expressionManager?.resetValues();
   const clip = createVRMAnimationClip(animation, vrm);
   mixer = new THREE.AnimationMixer(vrm.scene);
   if (vrm.lookAt) vrm.lookAt.autoUpdate = false;
@@ -317,16 +343,17 @@ function install(model, name) {
   VRMUtils.rotateVRM0(model);
   const node = key => model.humanoid.getNormalizedBoneNode(key);
   const top = node('head').getWorldPosition(new THREE.Vector3());
-  const bottom = Math.min(...['leftFoot', 'rightFoot'].map(k => node(k).getWorldPosition(new THREE.Vector3()).y));
-  if (!(top.y > bottom)) throw new Error('Invalid humanoid height.');
+  const bounds = new THREE.Box3().setFromObject(model.scene);
+  if (!(top.y > bounds.min.y && Number.isFinite(bounds.max.y - bounds.min.y))) throw new Error('Invalid humanoid height.');
   disposeModel();
   vrm = model;
   scene.add(vrm.scene);
   head = top;
-  height = (top.y - bottom) * 1.21;
-  floor = bottom - height * .05;
-  for (const { node } of Object.values(vrm.humanoid.normalizedHumanBones)) {
-    bones.set(node.name, { node, q: node.quaternion.clone(), p: node.position.clone() });
+  height = bounds.max.y - bounds.min.y;
+  floor = bounds.min.y;
+  facing = vrm.meta.metaVersion === '0' ? -1 : 1;
+  for (const [key, { node }] of Object.entries(vrm.humanoid.normalizedHumanBones)) {
+    bones.set(key, { node, q: node.quaternion.clone(), p: node.position.clone() });
   }
   if (vrm.lookAt) vrm.lookAt.target = gaze;
   // A happy/surprised expression must not suppress audio-driven vowels.
@@ -428,11 +455,14 @@ function hud(t) {
 let request, previous = 0, next = 0;
 function animate(ms) {
   request = requestAnimationFrame(animate);
-  if (ms < next || !vrm) return;
-  next = Math.max(ms, next + 1000 / 60 - 1000 / 60) + 1000 / 60;
+  if (ms + .5 < next) return;
+  const interval = 1000 / 60;
+  next = (ms - next >= interval ? ms : next) + interval;
   const t = ms / 1000, dt = Math.min(t - previous, .05);
   previous = t;
-  if (viseme && t - frameTime > stale) silence();
+  if (frameTime !== -Infinity && t - frameTime > stale) silence();
+  if (studio) hud(t);
+  if (!vrm) return;
   basePose(dt);
   idle(t, dt);
   conversation(t, dt);
@@ -440,7 +470,6 @@ function animate(ms) {
   face(t, dt);
   vrm.update(dt);
   renderer.render(scene, camera);
-  if (studio) hud(t);
 }
 load();
 request = requestAnimationFrame(animate);

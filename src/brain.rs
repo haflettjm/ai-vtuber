@@ -574,7 +574,7 @@ impl Brain {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let rig = self.avatar.clone();
             handle.spawn(async move {
-                let _ = rig.emergency_stop().await;
+                let _ = rig.stop_cancelled().await;
             });
         }
     }
@@ -621,6 +621,7 @@ impl Brain {
             Overlap { seq: u64, text: String, is_final: bool, action: OverlapAction },
         }
 
+        let mut trips = self.kill.trips();
         let gap = Duration::from_millis(self.cfg.turn_gap_ms);
         let mut parts: Vec<String> = vec![];
         let mut turn_uids: Vec<u64> = vec![];
@@ -679,6 +680,11 @@ impl Brain {
             let speaking = self.user_speaking.load(Ordering::Relaxed);
             let ready = deadline.filter(|_| !speaking && pending_asr.is_empty() && !parts.is_empty());
             let ev = tokio::select! {
+                _ = trips.changed() => {
+                    // Motion can remain latched even when no speech is active.
+                    self.cancel_active_turn("kill switch");
+                    continue;
+                }
                 r = rx.recv() => r,
                 Some(op_res) = op_rx.recv() => {
                     match op_res {
@@ -1074,6 +1080,8 @@ impl Brain {
                     }
                 }
                 SESSION_END => {
+                    if let Some(token) = self.active_turn.lock().unwrap().as_ref() { token.cancel(); }
+                    let _ = self.avatar.emergency_stop().await;
                     self.think_cancel.cancel();
                     sit_stop.cancel();
                     break;
@@ -1303,11 +1311,31 @@ impl Brain {
         Ok((script, validation, tokens, llm_s))
     }
 
+    /// Called only after review/approval, before publishing subtitles or invoking TTS.
+    async fn perform(&self, script: &mut Script, trusted: bool) {
+        if let Some(first) = script.lines.first() {
+            let _ = self.avatar.apply(&AvatarCmd::Expression { emotion: first.emotion.clone() }, trusted).await;
+        }
+        for line in &mut script.lines {
+            let (text, cues) = script::performance(&line.text);
+            line.text = text;
+            for cue in cues {
+                let cmd = match cue {
+                    // Voiced lines schedule these against actual PCM, after outbound filtering.
+                    script::Cue::Vocal(..) if self.voice.is_some() => continue,
+                    script::Cue::Gesture(name) | script::Cue::Vocal(name, _) => AvatarCmd::Gesture { name: name.into() },
+                    script::Cue::LookAway(away) => AvatarCmd::Gaze { x: if away { 0.65 } else { 0.0 }, y: 0.0 },
+                };
+                let _ = self.avatar.apply(&cmd, trusted).await;
+            }
+        }
+    }
+
     async fn speak_with_voice(
         &self,
         voice: &dyn TtsEngine,
         lines: &[script::Line],
-        mood_hint: &str,
+        mood: &Mood,
         cancel: &CancelToken,
         filler: bool,
         emit_end: bool,
@@ -1320,10 +1348,33 @@ impl Brain {
             ew.ended_at = None;
         }
         self.speaking_audio.store(true, Ordering::Relaxed);
-        self.bus.publish(Event::new(SPEECH_START, json!({ "filler": filler, "lines": lines.len() })));
-        let _ = self.avatar.apply(&AvatarCmd::Speaking { on: true }, true).await;
-        let res = voice.speak(lines, mood_hint, cancel.clone()).await;
-        let _ = self.avatar.apply(&AvatarCmd::Speaking { on: false }, true).await;
+        self.bus.publish(Event::new(SPEECH_START, json!({
+            "filler": filler, "lines": lines.len(),
+            "mood": { "energy": mood.energy, "valence": mood.valence },
+        })));
+        self.avatar.start_speech(cancel).await;
+        let frames = crate::voice::SpeechFrames::default();
+        let mut playback = voice.speak_with_frames(lines, mood.delivery_hint(), cancel.clone(), frames.clone());
+        let mut clock = tokio::time::interval(crate::voice::FRAME);
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // No detached animator: returning or cancelling drops this call's entire FIFO.
+        let res = loop {
+            tokio::select! {
+                biased;
+                result = &mut playback => break result,
+                _ = clock.tick() => {
+                    if self.kill.is_tripped() { cancel.cancel(); }
+                    let now = Instant::now();
+                    while let Some(name) = frames.next_gesture(now) {
+                        if cancel.is_cancelled() { break; }
+                        // Audio cues never need elevated privileges, even for the owner.
+                        let _ = self.avatar.apply(&AvatarCmd::Gesture { name: name.into() }, false).await;
+                    }
+                    self.avatar.speech_frame(cancel, frames.at(now)).await;
+                }
+            }
+        };
+        self.avatar.end_speech(cancel).await;
         self.speaking_audio.store(false, Ordering::Relaxed);
         self.ducked.store(false, Ordering::Relaxed);
         {
@@ -1336,7 +1387,9 @@ impl Brain {
                 }
             }
         }
-        let outcome = res?;
+        let outcome = res.inspect_err(|_| {
+            self.publish_speech_end(filler, &crate::voice::SpeechOutcome { interrupted: true, ..Default::default() }, None);
+        })?;
         if emit_end {
             self.publish_speech_end(filler, &outcome, None);
         }
@@ -1544,11 +1597,10 @@ impl Brain {
             .add_turn_ext(&self.session, "ai", &spoken, Some(&serde_json::to_string(&script)?), Some(&ai_emb), false)
             .await?;
 
+        let mut script = script;
+        self.perform(&mut script, meta.speaker.trusted).await;
         self.publish_reply(Some(ai_turn_id), &spoken, &script, proactive, &board, &mood, &validation, &facts, &past, &chosen, embed_ms, retrieve_ms, llm_s, tokens, start);
         self.audit_mark_dispatched(audit_key.as_deref()).await;
-        if let Some(first) = script.lines.first() {
-            let _ = self.avatar.apply(&AvatarCmd::Expression { emotion: first.emotion.clone() }, true).await;
-        }
         self.audit_mark_played(audit_key.as_deref(), &spoken, false).await;
         self.finish_turn(proactive, true);
         if is_addressed_user {
@@ -1586,7 +1638,7 @@ impl Brain {
             turn_key: meta.key.clone(),
             session: self.session.clone(),
             source: meta.source.to_string(),
-            trusted: true,
+            trusted: meta.speaker.trusted,
             utterance_ids: meta.uids.iter().map(|&u| utterance_id(&self.session, u)).collect(),
             raw_input: query.to_string(),
             assembled_text: query.to_string(),
@@ -1618,19 +1670,21 @@ impl Brain {
     }
 
     /// Speaks and records a script previously released from `ReviewQueue`.
-    pub async fn speak_released(&self, key: &str, script: Script) -> Result<()> {
+    pub async fn speak_released(&self, key: &str, mut script: Script) -> Result<()> {
         let _one_at_a_time = self.speaking.lock().await;
         let mood = self.mood().await?;
         let board = self.board().await;
+        let trusted = match &self.audit {
+            Some(q) => q.store().get_turn(key).await?.is_some_and(|record| record.trusted),
+            None => false,
+        };
+        self.perform(&mut script, trusted).await;
         let spoken = plain_text(&script);
-        if let Some(first) = script.lines.first() {
-            let _ = self.avatar.apply(&AvatarCmd::Expression { emotion: first.emotion.clone() }, true).await;
-        }
         if let Some((voice, _)) = self.voice.clone() {
             self.publish_reply(None, &spoken, &script, false, &board, &mood, &Validation::default(), &[], &[], &[], 0.0, 0.0, 0.0, (0, 0), Instant::now());
             let tok = CancelToken::new();
             self.set_active_turn(&tok);
-            let outcome = self.speak_with_voice(voice.as_ref(), &script.lines, mood.delivery_hint(), &tok, false, false).await?;
+            let outcome = self.speak_with_voice(voice.as_ref(), &script.lines, &mood, &tok, false, false).await?;
             self.clear_active_turn(&tok);
             let ai_emb = if outcome.spoken_text.is_empty() {
                 None
@@ -1727,10 +1781,10 @@ impl Brain {
                     let brain = self.clone();
                     let v = voice.clone();
                     let c = cancel.clone();
-                    let hint = mood.delivery_hint().to_string();
+                    let filler_mood = mood.clone();
                     filler_task = Some(tokio::spawn(async move {
                         let line = [script::Line { emotion: "neutral".into(), text: text.to_string() }];
-                        let _ = brain.speak_with_voice(v.as_ref(), &line, &hint, &c, true, true).await;
+                        let _ = brain.speak_with_voice(v.as_ref(), &line, &filler_mood, &c, true, true).await;
                     }));
                 }
                 _ = &mut timeout_sleep => {
@@ -1758,7 +1812,7 @@ impl Brain {
             }
             Step::TimedOut => {
                 let line = [script::Line { emotion: "neutral".into(), text: TIMEOUT_RECOVERY.into() }];
-                let _ = self.speak_with_voice(voice.as_ref(), &line, mood.delivery_hint(), &cancel, false, true).await;
+                let _ = self.speak_with_voice(voice.as_ref(), &line, &mood, &cancel, false, true).await;
                 self.touch();
                 return Ok(());
             }
@@ -1794,12 +1848,11 @@ impl Brain {
             return Ok(());
         };
 
+        let mut script = script;
+        self.perform(&mut script, meta.speaker.trusted).await;
         self.publish_reply(None, &plain_text(&script), &script, proactive, &board, &mood, &validation, &facts, &past, &chosen, embed_ms, retrieve_ms, llm_s, tokens, start);
         self.audit_mark_dispatched(audit_key.as_deref()).await;
-        if let Some(first) = script.lines.first() {
-            let _ = self.avatar.apply(&AvatarCmd::Expression { emotion: first.emotion.clone() }, true).await;
-        }
-        let outcome = self.speak_with_voice(voice.as_ref(), &script.lines, mood.delivery_hint(), &cancel, false, false).await?;
+        let outcome = self.speak_with_voice(voice.as_ref(), &script.lines, &mood, &cancel, false, false).await?;
         let want_resume = self.resume_on_cancel.swap(false, Ordering::Relaxed);
         if outcome.interrupted && want_resume {
             let rem = unspoken_tail(&plain_text(&script), &outcome.spoken_text);
@@ -2293,6 +2346,7 @@ fn speaker_system(
          MOOD: <emotion> | <valence_delta> | <energy_delta> | <1-word mood>\n\
          <your spoken reply only: 1 to 3 short sentences, no markdown or emoji>\n\
          - Inline vocal tags (place right before the words they color): {audio_tags}. Use at most 1 when laughing, scoffing, or sarcastic. NEVER put spoken words or swear words inside brackets: write plain `fuck`, never `[fuck]`.\n\
+         - Optional stage cue: {{gesture:wave}} (wave, nod, shake, shrug, bow, point, laugh, think) or {{look:away}} / {{look:camera}}. Use sparingly.\n\
          - Mood proportionality: normal chat uses 0.0 deltas; criticism, insults, or rough interruptions MUST drop valence_delta (-0.12 to -0.24, label like salty/annoyed/unimpressed/defensive); genuine laughs or hype raise it (+0.08 to +0.20).\n\
          - emotion must be one of: {}",
         EMOTIONS.join(", "),
@@ -2398,6 +2452,52 @@ mod tests {
 
     fn quiet() -> BrainConfig {
         BrainConfig { turn_gap_ms: 50, proactive: false, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn kill_switch_stops_motion_outside_speech() {
+        let s = setup(quiet()).await;
+        let mut rx = s.bus.subscribe();
+        let kill = s.brain.kill_switch();
+        let dry = Arc::new(DryRunAvatar::new());
+        let brain = s.brain.with_avatar(AvatarRig::new(dry.clone(), kill.clone(), s.bus.clone()));
+        tokio::spawn(brain.run(s.bus.subscribe()));
+        s.bus.publish(Event::new(TYPED_TEXT, json!({"text": "hello"})));
+        wait_for(&mut rx, REPLY).await;
+        kill.trip();
+        wait_for(&mut rx, TURN_CANCEL).await;
+        wait_for(&mut rx, crate::events::SPEECH_VISEME).await;
+        assert!(dry.recorded_commands().contains(&AvatarCmd::Move { forward: 0.0, strafe: 0.0, turn: 0.0 }));
+    }
+
+    #[tokio::test]
+    async fn released_performance_strips_cues_and_kill_silences_playback() {
+        let s = setup(quiet()).await;
+        let mut rx = s.bus.subscribe();
+        let dry = Arc::new(DryRunAvatar::new());
+        let tts = Arc::new(crate::voice::FakeTts::new(Duration::from_secs(2)));
+        let kill = s.brain.kill_switch();
+        let brain = s.brain.with_avatar(AvatarRig::new(dry.clone(), kill.clone(), s.bus.clone()))
+            .with_voice(tts.clone(), VoiceConfig::default());
+        let (script, _) = script::fallback("{gesture:nod} [gasps] hello {look:camera}");
+        let task = tokio::spawn(async move { brain.speak_released("test", script).await });
+        let reply = wait_for(&mut rx, REPLY).await;
+        assert_eq!(reply.data["text"], "hello");
+        assert_eq!(reply.data["lines"][0]["text"], "[gasps] hello");
+        let frame = wait_for(&mut rx, crate::events::SPEECH_VISEME).await;
+        assert_eq!(frame.data["viseme"], "ee");
+        assert_eq!(tts.logged(), ["[gasps] hello"]);
+        kill.trip();
+        let reset = wait_for(&mut rx, crate::events::SPEECH_VISEME).await;
+        assert_eq!(reset.data["viseme"], "neutral");
+        let end = wait_for(&mut rx, SPEECH_END).await;
+        assert_eq!(end.data["interrupted"], true);
+        task.await.unwrap().unwrap();
+        let commands = dry.recorded_commands();
+        assert!(commands.contains(&AvatarCmd::Gesture { name: "nod".into() }));
+        assert!(commands.contains(&AvatarCmd::Gesture { name: "gasp".into() }));
+        assert!(commands.contains(&AvatarCmd::Gaze { x: 0.0, y: 0.0 }));
+        assert_eq!(commands.last(), Some(&AvatarCmd::Speaking { on: false }));
     }
 
     #[tokio::test]

@@ -182,6 +182,8 @@ impl AvatarCmd {
 }
 
 pub trait AvatarBackend: Send + Sync {
+    // Recording every audio sample in the dry-run command history grows without bound.
+    fn streams_mouth(&self) -> bool { false }
     fn send(&self, cmd: &AvatarCmd) -> BoxFuture<'_, Result<String>>;
 }
 
@@ -231,6 +233,8 @@ impl OscAvatar {
 }
 
 impl AvatarBackend for OscAvatar {
+    fn streams_mouth(&self) -> bool { true }
+
     fn send(&self, cmd: &AvatarCmd) -> BoxFuture<'_, Result<String>> {
         let cmd = cmd.clone();
         Box::pin(async move {
@@ -330,7 +334,7 @@ impl AvatarRig {
     // Arbitrary ParamFloat commands still require trust in apply().
     async fn mouth(&self, frame: Viseme) -> Result<()> {
         self.bus.publish(Event::new(SPEECH_VISEME, json!(frame)));
-        if !self.enabled { return Ok(()); }
+        if !self.enabled || !self.backend.streams_mouth() { return Ok(()); }
         let voice = self.backend.send(&AvatarCmd::ParamFloat { name: "Voice".into(), value: frame.rms }).await;
         let jaw = self.backend.send(&AvatarCmd::ParamFloat { name: "MouthOpen".into(), value: frame.weight }).await;
         voice.and(jaw).map(|_| ())
@@ -362,7 +366,19 @@ impl AvatarRig {
 
     /// Serialize resets with frame delivery so no old pose can follow a stop.
     pub async fn emergency_stop(&self) -> Result<()> {
+        self.stop(false).await
+    }
+
+    /// A spawned barge-in reset must not interrupt a newer, uncancelled turn.
+    pub(crate) async fn stop_cancelled(&self) -> Result<()> {
+        self.stop(true).await
+    }
+
+    async fn stop(&self, cancelled_only: bool) -> Result<()> {
         let mut active = self.speech.lock().await;
+        if cancelled_only && active.as_ref().is_some_and(|token| !token.is_cancelled()) {
+            return Ok(());
+        }
         if let Some(token) = active.take() { token.cancel(); }
         let speech = self.silence("emergency_stop").await;
         let movement = self.stop_command(
@@ -411,11 +427,17 @@ mod tests {
     #[tokio::test]
     async fn speech_udp_is_fixed_scope_and_emergency_invalidates_pending_frames() {
         assert_eq!(AvatarConfig::default().vrm_path, "assets/avatars/default.vrm");
-        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut cfg = AvatarConfig { backend: "osc".into(), ..Default::default() };
+        // Bind before sending, never inject test commands into a running VR client.
+        let rx = if std::env::var_os("NOVA_TEST_OSC_DEFAULT_PORT").is_some() {
+            UdpSocket::bind(&cfg.osc_addr).unwrap()
+        } else {
+            UdpSocket::bind("127.0.0.1:0").unwrap()
+        };
         rx.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
-        let backend = OscAvatar::new(rx.local_addr().unwrap().to_string()).unwrap();
+        cfg.osc_addr = rx.local_addr().unwrap().to_string();
         let kill = KillSwitch::new();
-        let rig = AvatarRig::new(Arc::new(backend), kill.clone(), Bus::new());
+        let rig = AvatarRig::new(backend_from_config(&cfg).unwrap(), kill.clone(), Bus::new());
         let token = CancelToken::new();
         for name in ["Voice", "MouthOpen"] {
             let cmd = AvatarCmd::ParamFloat { name: name.into(), value: 1.0 };
@@ -437,8 +459,14 @@ mod tests {
         expect("Voice", OscArg::Float(0.0));
         expect("MouthOpen", OscArg::Float(0.0));
         expect("Speaking", OscArg::Bool(false));
-        for _ in 0..3 { rx.recv(&mut [0; 256]).unwrap(); }
+        for address in ["/input/MoveForward", "/input/MoveHorizontal", "/input/LookHorizontal"] {
+            expect(address, OscArg::Float(0.0));
+        }
         kill.clear();
+        rig.apply(&AvatarCmd::Chatbox { text: "hello".into() }, true).await.unwrap();
+        let mut buf = [0; 256];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], encode_osc("/chatbox/input", &[OscArg::Str("hello".into()), OscArg::Bool(true)]));
         rig.speech_frame(&token, frame).await;
         assert!(token.is_cancelled());
         rx.set_nonblocking(true).unwrap();

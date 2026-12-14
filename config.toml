@@ -87,6 +87,7 @@ allow_tier3_input = false
 allow_windows = []
 
 [avatar]
+vrm_path = "assets/avatars/default.vrm"
 enabled = true
 backend = "dry-run"
 osc_addr = "127.0.0.1:9000"

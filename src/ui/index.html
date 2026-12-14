@@ -124,6 +124,7 @@ details summary{cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink)
 <body>
 <header>
   <div class="brand">
+    <a href="/avatar" target="_blank" rel="noopener" style="color:var(--blue)">3D Avatar</a>
     <h1>Nova</h1>
     <span class="pill"><span class="dot" id="dot"></span><span id="state-label">Connecting</span></span>
     <span id="brain">checking...</span>
@@ -314,6 +315,7 @@ function addReply(d){
 
 let turnCount=0;
 function onEvent(e){
+  if(e.type==='speech_viseme')return; // High-rate frames belong to the 3D stage, not the log.
   const d=e.data||{};
   if(e.type==='avatar_state'){rig.accept(d);}
   else if(e.type==='voice_start'){setLive('',true);$('state-label').textContent='Listening';$('dot').className='dot listen';}

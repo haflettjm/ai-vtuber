@@ -93,9 +93,61 @@ impl Viseme {
 /// Per-call FIFO of audio accepted by the player, not the HTTP download clock.
 /// Each frame is inserted and discarded once. Space is proportional to audio ahead.
 #[derive(Clone, Default)]
-pub struct SpeechFrames(Arc<Mutex<VecDeque<(Instant, Viseme)>>>);
+pub struct SpeechFrames(
+    Arc<Mutex<VecDeque<(Instant, Viseme)>>>,
+    Arc<Mutex<VecDeque<(Instant, &'static str)>>>,
+);
+
+/// Match vocal directions to spoken characters, ignoring the tags themselves.
+/// If alignment is missing, use a rough 15 characters/s instead of firing all at once.
+#[derive(Default)]
+struct VocalTrack {
+    cues: VecDeque<(usize, &'static str)>,
+    index: usize,
+    spoken: usize,
+    in_tag: bool,
+}
+
+impl VocalTrack {
+    fn new(tagged: &str) -> Self {
+        let cues = crate::script::performance(tagged).1.into_iter().filter_map(|cue| match cue {
+            crate::script::Cue::Vocal(name, pos) => Some((pos, name)),
+            _ => None,
+        }).collect();
+        Self { cues, ..Self::default() }
+    }
+
+    fn advance(&mut self, chars: &[(String, f64)], midpoint: f64) {
+        while let Some((text, end)) = chars.get(self.index) {
+            if *end > midpoint { break; }
+            for c in text.chars() {
+                match c {
+                    '[' => self.in_tag = true,
+                    ']' => self.in_tag = false,
+                    _ if !self.in_tag && !c.is_whitespace() => self.spoken += 1,
+                    _ => (),
+                }
+            }
+            self.index += 1;
+        }
+    }
+
+    fn schedule(&mut self, frames: &SpeechFrames, position: usize, duration: Duration) {
+        while self.cues.front().is_some_and(|&(pos, _)| pos <= position) {
+            let (_, name) = self.cues.pop_front().unwrap();
+            let start = Instant::now() + frames.pending().saturating_sub(duration);
+            frames.1.lock().unwrap().push_back((start, name));
+        }
+    }
+}
 
 impl SpeechFrames {
+    pub(crate) fn next_gesture(&self, now: Instant) -> Option<&'static str> {
+        let mut queue = self.1.lock().unwrap();
+        if queue.front()?.0 > now { return None; }
+        queue.pop_front().map(|(_, name)| name)
+    }
+
     fn push(&self, now: Instant, duration: Duration, frame: Viseme) {
         let mut queue = self.0.lock().unwrap();
         while queue.front().is_some_and(|(end, _)| *end <= now) {
@@ -103,6 +155,12 @@ impl SpeechFrames {
         }
         let start = queue.back().map_or(now, |&(end, _)| end);
         queue.push_back((start + duration, frame));
+    }
+
+    fn pending(&self) -> Duration {
+        self.0.lock().unwrap().back().map_or(Duration::ZERO, |(end, _)| {
+            end.saturating_duration_since(Instant::now())
+        })
     }
 
     pub(crate) fn at(&self, now: Instant) -> Viseme {
@@ -221,6 +279,7 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
 #[serde(default)]
 struct Alignment {
     characters: Vec<String>,
+    character_start_times_seconds: Vec<f64>,
     character_end_times_seconds: Vec<f64>,
 }
 
@@ -421,22 +480,19 @@ impl ElevenLabsTts {
 
         let mut buf = Vec::new();
         let mut child: Option<tokio::process::Child> = None;
-        let mut playback_start = None;
         let mut chars = Vec::new();
         let mut pcm = Vec::new();
         let rate = self.cfg.sample_rate.max(1);
         let frame_bytes = (rate / 50).max(1) as usize * 2;
         let mut samples = 0usize;
-
+        let mut vocals = VocalTrack::new(tagged_text);
+        // Never credit queued, not-yet-written, or stalled audio as heard.
+        let played = |n: usize| n as f64 / rate as f64 - frames.pending().as_secs_f64();
         loop {
             let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok((prefix_at(&chars, played(samples)), true)),
                 c = resp.chunk() => c?,
-                _ = cancel.cancelled() => {
-                    if let Some(mut c) = child.take() {
-                        let _ = c.kill().await;
-                    }
-                    return Ok((prefix_at(&chars, playback_start), true));
-                }
             };
             let eof = chunk.is_none();
             if let Some(bytes) = chunk { buf.extend_from_slice(&bytes); } else { buf.push(b'\n'); }
@@ -455,7 +511,6 @@ impl ElevenLabsTts {
             if ready > 0 && child.is_none() {
                 ttfa_ms.get_or_insert_with(|| overall_start.elapsed().as_secs_f64() * 1000.0);
                 child = Some(self.spawn_pw_play()?);
-                playback_start = Some(Instant::now());
             }
             for sub in pcm[..ready].chunks_mut(frame_bytes) {
                 if self.is_ducked() { scale_s16le_pcm(sub, DUCK_SCALE); }
@@ -465,7 +520,12 @@ impl ElevenLabsTts {
                 let writer = child.as_mut().and_then(|c| c.stdin.as_mut()).context("missing pw-play stdin")?;
                 if !write_frame(writer, sub, cancel, frames, duration, &chars, midpoint).await? {
                     // The child is kill_on_drop, including when the pipe is full.
-                    return Ok((prefix_at(&chars, playback_start), true));
+                    return Ok((prefix_at(&chars, played(samples)), true));
+                }
+                if !vocals.cues.is_empty() {
+                    vocals.advance(&chars, midpoint);
+                    let pos = if chars.is_empty() { (midpoint * 15.0) as usize } else { vocals.spoken };
+                    vocals.schedule(frames, pos, duration);
                 }
                 samples += count;
             }
@@ -474,10 +534,10 @@ impl ElevenLabsTts {
         }
         if let Some(mut c) = child {
             tokio::select! {
-                _ = c.wait() => {}
-                _ = cancel.cancelled() => {
-                    let _ = c.kill().await;
-                    return Ok((prefix_at(&chars, playback_start), true));
+                biased;
+                _ = cancel.cancelled() => return Ok((prefix_at(&chars, played(samples)), true)),
+                status = c.wait() => {
+                    if !status?.success() { bail!("pw-play failed during speech playback"); }
                 }
             }
         }
@@ -487,18 +547,21 @@ impl ElevenLabsTts {
     fn push_alignment(dst: &mut Vec<(String, f64)>, aln: Option<Alignment>, offset: f64) {
         let Some(a) = aln else { return };
         // Some streams restart timestamps at each chunk, others use line-relative time.
-        let first = a.character_end_times_seconds.first().copied().unwrap_or_default();
-        let base = if first < offset { offset } else { 0.0 };
-        for (ch, end) in a.characters.into_iter().zip(a.character_end_times_seconds) {
-            if dst.last().is_none_or(|(_, last)| *last <= base + end) {
-                dst.push((ch, base + end));
+        let first = a.character_start_times_seconds.first().or(a.character_end_times_seconds.first());
+        let base = if first.is_some_and(|&t| t + 0.001 < offset && t < offset / 2.0) { offset } else { 0.0 };
+        for (i, (ch, end)) in a.characters.into_iter().zip(a.character_end_times_seconds).enumerate() {
+            let last = dst.last().map_or(0.0, |&(_, t)| t);
+            if base + end < last { continue; }
+            let start = a.character_start_times_seconds.get(i).map_or(offset, |t| base + t);
+            if last < start && start < base + end {
+                dst.push((String::new(), start)); // No aligned character: fall back to RMS.
             }
+            dst.push((ch, base + end));
         }
     }
 }
 
-fn prefix_at(chars: &[(String, f64)], start: Option<Instant>) -> String {
-    let elapsed = start.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+fn prefix_at(chars: &[(String, f64)], elapsed: f64) -> String {
     let raw: String = chars
         .iter()
         .take_while(|(_, end)| *end <= elapsed)
@@ -610,6 +673,8 @@ impl TtsEngine for FakeTts {
                 let tagged = to_elevenlabs_text(&safe);
                 self.spoken_log.lock().unwrap().push(tagged.clone());
                 let plain = plain_text_str(&tagged);
+                let mut vocals = VocalTrack::new(&tagged);
+                let mut position = 0;
                 for word in plain.split_whitespace() {
                     if cancel.is_cancelled() {
                         interrupted = true;
@@ -622,6 +687,8 @@ impl TtsEngine for FakeTts {
                     }
                     let vowel = word.chars().find(|c| "aeiouAEIOU".contains(*c)).unwrap_or('a');
                     frames.push(Instant::now(), self.per_word, viseme(&sample, &[(vowel.to_string(), 1.0)], 0.0));
+                    vocals.schedule(&frames, position, self.per_word);
+                    position += word.chars().count();
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
@@ -659,6 +726,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vocal_gestures_wait_for_the_queued_pcm() {
+        let frames = SpeechFrames::default();
+        let start = Instant::now();
+        let mut vocals = VocalTrack::new("hi [laughs] you");
+        frames.push(start, Duration::from_secs(1), Viseme::NEUTRAL);
+        frames.push(start, FRAME, Viseme::NEUTRAL);
+        vocals.advance(&[("hi".into(), 1.0)], 1.01);
+        vocals.schedule(&frames, vocals.spoken, FRAME);
+        assert_eq!(frames.next_gesture(start), None);
+        assert_eq!(frames.next_gesture(start + Duration::from_millis(1010)), Some("laugh"));
+        assert_eq!(frames.next_gesture(start + Duration::from_secs(2)), None);
+    }
+
+    #[test]
     fn fast_pcm_download_follows_playhead_and_ducking() {
         let frames = SpeechFrames::default();
         let start = Instant::now();
@@ -676,6 +757,23 @@ mod tests {
         assert_eq!(frames.at(start + FRAME * 2).weight, 0.0);
         assert_eq!(viseme(&pcm, &[], 0.0).viseme, "aa");
         assert_eq!(viseme(&[0; 16], &chars, 0.0).viseme, "neutral");
+    }
+
+    #[test]
+    fn alignment_handles_chunk_local_times_and_rms_gaps() {
+        let mut chars = Vec::new();
+        for (offset, start, end) in [(0.0, 0.0, 0.04), (0.1, 0.0, 0.04), (0.2, 0.2, 0.24)] {
+            ElevenLabsTts::push_alignment(&mut chars, Some(Alignment {
+                characters: vec!["u".into()],
+                character_start_times_seconds: vec![start],
+                character_end_times_seconds: vec![end],
+            }), offset);
+        }
+        let pcm = 10_000i16.to_le_bytes();
+        assert_eq!(viseme(&pcm, &chars, 0.07).viseme, "aa");
+        assert_eq!(viseme(&pcm, &chars, 0.11).viseme, "ou");
+        assert_eq!(viseme(&pcm, &chars, 0.22).viseme, "ou");
+        assert_eq!(prefix_at(&chars, 0.15), "uu");
     }
 
     #[tokio::test]

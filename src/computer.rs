@@ -167,15 +167,20 @@ impl Policy {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct KillSwitch(Arc<AtomicBool>);
+pub struct KillSwitch(Arc<AtomicBool>, tokio::sync::watch::Sender<()>);
 
 impl KillSwitch {
     pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self::default()
+    }
+
+    pub(crate) fn trips(&self) -> tokio::sync::watch::Receiver<()> {
+        self.1.subscribe()
     }
 
     pub fn trip(&self) {
         self.0.store(true, Ordering::SeqCst);
+        self.1.send_replace(());
     }
 
     pub fn clear(&self) {

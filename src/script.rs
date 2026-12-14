@@ -161,6 +161,7 @@ fn map_legacy_tag(tag: &str) -> Option<&'static str> {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Cue {
     Gesture(&'static str),
+    Vocal(&'static str, usize),
     LookAway(bool),
 }
 
@@ -170,9 +171,11 @@ const GESTURES: [&str; 8] = ["wave", "nod", "shake", "shrug", "bow", "point", "l
 /// including unsupported values. Only literal allowlisted cues can drive the rig.
 pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
     let mut cues = Vec::new();
+    let mut spoken_chars = 0;
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find(['{', '[', '<']) {
+        spoken_chars += rest[..pos].chars().filter(|c| !c.is_whitespace()).count();
         out.push_str(&rest[..pos]);
         rest = &rest[pos..];
         let open = rest.as_bytes()[0];
@@ -208,7 +211,7 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
             "gasps" => "gasp",
             _ => continue,
         };
-        cues.push(Cue::Gesture(name));
+        cues.push(Cue::Vocal(name, spoken_chars));
     }
     out.push_str(rest);
     (collapse_ws(&out), cues)
@@ -350,9 +353,9 @@ mod tests {
         assert_eq!(clean, "Hi [giggles] there");
         assert_eq!(to_elevenlabs_text(text), clean);
         assert_eq!(plain_text_str(text), "Hi there");
-        assert_eq!(cues, [Cue::Gesture("wave"), Cue::Gesture("laugh"), Cue::LookAway(true), Cue::LookAway(false)]);
+        assert_eq!(cues, [Cue::Gesture("wave"), Cue::Vocal("laugh", 2), Cue::LookAway(true), Cue::LookAway(false)]);
         let (_, cues) = performance("<chuckle> [laughs] [sighs] [groans] [scoffs] [deadpan] [gasps]");
-        assert_eq!(cues, ["laugh", "laugh", "sigh", "sigh", "scoff", "scoff", "gasp"].map(Cue::Gesture));
+        assert_eq!(cues, ["laugh", "laugh", "sigh", "sigh", "scoff", "scoff", "gasp"].map(|name| Cue::Vocal(name, 0)));
     }
 
     #[test]

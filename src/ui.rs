@@ -31,6 +31,7 @@ struct AppState {
     brain: Option<Arc<Brain>>,
     freshness_ttl_s: f64,
     label_retention_days: u32,
+    vrm_path: std::path::PathBuf,
 }
 
 fn now_wall() -> f64 {
@@ -63,7 +64,8 @@ pub async fn serve(
     status: Arc<Mutex<Value>>,
     port: u16,
 ) -> anyhow::Result<String> {
-    serve_with_brain(bus, meter, muted, status, port, None, 45.0, 30).await
+    serve_with_brain(bus, meter, muted, status, port, None, 45.0, 30,
+        crate::avatar::AvatarConfig::default().vrm_path.into()).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -76,8 +78,16 @@ pub async fn serve_with_brain(
     brain: Option<Arc<Brain>>,
     freshness_ttl_s: f64,
     label_retention_days: u32,
+    vrm_path: std::path::PathBuf,
 ) -> anyhow::Result<String> {
+    let js = [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")];
     let app = Router::new()
+        .route("/avatar", get(|| async { Html(include_str!("ui/avatar.html")) }))
+        .route("/avatar.js", get(move || async move { (js, include_str!("ui/avatar.js")) }))
+        .route("/avatar/vendor.js", get(|| async {
+            ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/vendor/avatar.js"))
+        }))
+        .route("/avatar/model.vrm", get(avatar_model))
         .route("/", get(|| async { Html(PAGE) }))
         .route("/bones.js", get(|| async {
             ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/bones.js"))
@@ -102,7 +112,7 @@ pub async fn serve_with_brain(
         .route("/audit/skip/{key}", post(audit_skip))
         .route("/audit/label/{key}", post(audit_label))
         .route("/interrupt", post(interrupt))
-        .with_state(AppState { bus, meter, muted, status, brain, freshness_ttl_s, label_retention_days });
+        .with_state(AppState { bus, meter, muted, status, brain, freshness_ttl_s, label_retention_days, vrm_path });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let url = format!("http://{}/", listener.local_addr()?);
     tokio::spawn(async move {
@@ -515,6 +525,20 @@ async fn post_chat(
     StatusCode::NO_CONTENT.into_response()
 }
 
+// No user-controlled filenames and no directory serving. A fresh checkout works offline.
+async fn avatar_model(State(s): State<AppState>) -> Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    let headers = [(CONTENT_TYPE, "model/gltf-binary"), (CACHE_CONTROL, "no-store")];
+    match tokio::fs::read(&s.vrm_path).await {
+        Ok(bytes) => (headers, bytes).into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            && s.vrm_path == std::path::Path::new(&crate::avatar::AvatarConfig::default().vrm_path) => {
+                (headers, &include_bytes!("ui/vendor/polydancer.vrm")[..]).into_response()
+            }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn events(
     axum::extract::State(s): axum::extract::State<AppState>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
@@ -559,6 +583,30 @@ mod tests {
     use crate::voice::{FakeTts, VoiceConfig};
 
     #[tokio::test]
+    async fn avatar_stage_serves_local_assets_and_only_configured_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("sample.vrm");
+        let url = serve_with_brain(
+            Bus::new(), Default::default(), Default::default(), Default::default(),
+            0, None, 45.0, 30, model.clone(),
+        ).await.unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+        let get = |path: &str| reqwest::get(format!("{url}{path}"));
+        assert!(get("avatar").await.unwrap().text().await.unwrap().contains("/avatar.js"));
+        for path in ["avatar.js", "avatar/vendor.js"] {
+            let response = get(path).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], "text/javascript; charset=utf-8");
+        }
+        assert_eq!(get("avatar/model.vrm").await.unwrap().status(), StatusCode::NOT_FOUND);
+        std::fs::write(model, b"glTF-test").unwrap();
+        let response = get("avatar/model.vrm?path=config.toml").await.unwrap();
+        assert_eq!(response.headers()["content-type"], "model/gltf-binary");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"glTF-test");
+        assert_eq!(get("avatar/config.toml").await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn audit_routes_enforce_csrf_header_and_drive_review_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
         let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
@@ -594,6 +642,7 @@ mod tests {
             Some(brain.clone()),
             45.0,
             30,
+            Default::default(),
         )
         .await
         .unwrap();

@@ -10,9 +10,6 @@
   const query = new URLSearchParams(location.search);
   if (query.get('transparent') !== '1' && query.get('hud') !== '0') document.documentElement.className = 'studio';
 </script>
-<script type="importmap">
-{"imports":{"three":"/avatar/three.js","three/addons/":"/avatar/addons/","@pixiv/three-vrm":"/avatar/vrm.js","@pixiv/three-vrm-animation":"/avatar/animation.js"}}
-</script>
 <style>
 * { box-sizing:border-box }
 :root { --accent:#38BDF8; --line:#303641; --panel:#171A20; --muted:#a4b0c1; color:#edf3fa; font:14px/1.45 system-ui,sans-serif }
