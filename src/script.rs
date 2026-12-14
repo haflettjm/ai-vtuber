@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 /// Sound tags Orpheus can perform.
 pub const TAGS: [&str; 8] = ["laugh", "chuckle", "sigh", "cough", "sniffle", "groan", "yawn", "gasp"];
 /// Inline audio tags supported by ElevenLabs Eleven v4 Turbo.
-pub const AUDIO_TAGS: [&str; 12] = [
-    "laughs", "chuckles", "sighs", "whispers", "gasps", "sarcastic", "excited", "curious", "coughs", "groans",
-    "yawns", "pause",
+pub const AUDIO_TAGS: [&str; 16] = [
+    "laughs", "chuckles", "giggles", "snorts", "scoffs", "sighs", "whispers", "gasps",
+    "sarcastic", "excited", "curious", "coughs", "groans", "yawns", "deadpan", "pause",
 ];
 pub const EMOTIONS: [&str; 10] =
     ["neutral", "happy", "excited", "teasing", "sad", "annoyed", "surprised", "shy", "angry", "calm"];
@@ -82,6 +82,8 @@ pub fn clean_tags(text: &str) -> (String, Vec<String>) {
                         out.push('[');
                         out.push_str(&name);
                         out.push(']');
+                    } else if is_spoken_bracket_word(inner) {
+                        out.push_str(inner.trim());
                     } else {
                         removed.push(inner.to_string());
                     }
@@ -98,6 +100,45 @@ pub fn clean_tags(text: &str) -> (String, Vec<String>) {
         }
     }
     (collapse_ws(&out), removed)
+}
+
+fn is_spoken_bracket_word(inner: &str) -> bool {
+    let words: Vec<&str> = inner.split_whitespace().collect();
+    if words.is_empty() || words.len() > 4 {
+        return false;
+    }
+    words.iter().any(|w| {
+        let clean = w.trim_matches(|c: char| c.is_ascii_punctuation()).to_ascii_lowercase();
+        matches!(
+            clean.as_str(),
+            "fuck"
+                | "fucking"
+                | "fucked"
+                | "fucker"
+                | "motherfucker"
+                | "shit"
+                | "bullshit"
+                | "shitty"
+                | "damn"
+                | "goddamn"
+                | "hell"
+                | "ass"
+                | "asshole"
+                | "bitch"
+                | "bastard"
+                | "crap"
+                | "piss"
+                | "dick"
+                | "cock"
+                | "wtf"
+                | "stfu"
+                | "lmao"
+                | "lmfao"
+                | "bruh"
+                | "bro"
+                | "dude"
+        )
+    })
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -299,5 +340,16 @@ mod tests {
         assert!((m.valence_delta - (-0.20)).abs() < 1e-5);
         assert!((m.energy_delta - 0.10).abs() < 1e-5);
         assert_eq!(m.label, "salty");
+    }
+
+    #[test]
+    fn bracketed_swears_unwrap_to_spoken_words_while_unknown_stage_tags_drop() {
+        let (t1, r1) = clean_tags("[fuck] there, you happy now?");
+        assert_eq!(t1, "fuck there, you happy now?");
+        assert!(r1.is_empty());
+
+        let (t2, r2) = clean_tags("[What the fuck!] [scoffs] [bogus]");
+        assert_eq!(t2, "What the fuck! [scoffs]");
+        assert_eq!(r2, vec!["bogus"]);
     }
 }
