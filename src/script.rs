@@ -273,9 +273,8 @@ fn normalize_emotion(raw: &str, v: &mut Validation) -> String {
     }
 }
 
-fn parse_compact(raw: &str) -> Option<(Script, Validation)> {
-    let mut non_empty = raw.lines().map(str::trim).filter(|l| !l.is_empty());
-    let header = non_empty.next()?;
+pub fn parse_mood_header(header_line: &str) -> Option<(String, crate::persona::MoodChange, Validation)> {
+    let header = header_line.trim();
     let rest = if header.len() >= 5 && header[..5].eq_ignore_ascii_case("MOOD:") {
         header[5..].trim()
     } else {
@@ -296,6 +295,82 @@ fn parse_compact(raw: &str) -> Option<(Script, Validation)> {
         let rsn = parts.get(4).map(|s| s.to_string()).unwrap_or_default();
         (e, lbl, rsn)
     };
+    Some((
+        emotion,
+        crate::persona::MoodChange {
+            valence_delta,
+            energy_delta,
+            label,
+            reason,
+        },
+        v,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EarlyClause {
+    pub emotion: String,
+    pub mood: crate::persona::MoodChange,
+    pub clause_text: String,
+    pub validation: Validation,
+    /// Byte offset into the post-newline raw body where the remaining text begins.
+    pub body_rest_offset: usize,
+}
+
+fn has_balanced_tags(s: &str) -> bool {
+    let mut sq = 0usize;
+    let mut cu = 0usize;
+    let mut an = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '[' => sq += 1,
+            ']' => sq = sq.saturating_sub(1),
+            '{' => cu += 1,
+            '}' => cu = cu.saturating_sub(1),
+            '<' => an += 1,
+            '>' => an = an.saturating_sub(1),
+            _ => {}
+        }
+    }
+    sq == 0 && cu == 0 && an == 0
+}
+
+/// Extracts the first speakable clause once `MOOD:` and the start of clause 2 have streamed in.
+pub fn split_early_clause(streamed_raw: &str) -> Option<EarlyClause> {
+    let trimmed = streamed_raw.trim_start();
+    if trimmed.starts_with("<think>") && !trimmed.contains("</think>") {
+        return None;
+    }
+    let cleaned = strip_fences(streamed_raw);
+    let (header, after_nl) = cleaned.split_once('\n')?;
+    let (emotion, mood, mut validation) = parse_mood_header(header.trim())?;
+    let clauses = crate::safety::split_clauses(after_nl);
+    if clauses.len() < 2 {
+        return None;
+    }
+    let first = &clauses[0];
+    if !has_balanced_tags(first) {
+        return None;
+    }
+    let (clause_cleaned, removed) = clean_tags(first);
+    if plain_text_str(&clause_cleaned).split_whitespace().count() < 3 {
+        return None;
+    }
+    let pos = after_nl.find(first)? + first.len();
+    validation.removed_tags.extend(removed);
+    Some(EarlyClause {
+        emotion,
+        mood,
+        clause_text: clause_cleaned,
+        validation,
+        body_rest_offset: pos,
+    })
+}
+
+fn parse_compact(raw: &str) -> Option<(Script, Validation)> {
+    let mut non_empty = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let header = non_empty.next()?;
+    let (emotion, mood, mut v) = parse_mood_header(header)?;
     let body = non_empty.collect::<Vec<_>>().join(" ");
     let (text, removed) = clean_tags(&body);
     v.removed_tags.extend(removed);
@@ -305,12 +380,7 @@ fn parse_compact(raw: &str) -> Option<(Script, Validation)> {
     Some((
         Script {
             lines: vec![Line { emotion, text }],
-            mood: Some(crate::persona::MoodChange {
-                valence_delta,
-                energy_delta,
-                label,
-                reason,
-            }),
+            mood: Some(mood),
         },
         v,
     ))
@@ -422,5 +492,18 @@ mod tests {
         let (t2, r2) = clean_tags("[What the fuck!] [scoffs] [bogus]");
         assert_eq!(t2, "What the fuck! [scoffs]");
         assert_eq!(r2, vec!["bogus"]);
+    }
+
+    #[test]
+    fn split_early_clause_waits_for_second_clause_and_preserves_rest() {
+        assert!(split_early_clause("MOOD: teasing | 0.0 | 0.0 | smug\nStill typing clause one.").is_none());
+
+        let streamed = "MOOD: teasing | 0.1 | 0.05 | smug\n[chuckles] {gesture:wave} First clause lands fast! Second";
+        let early = split_early_clause(streamed).expect("early clause");
+        assert_eq!(early.emotion, "teasing");
+        assert_eq!(early.clause_text, "[chuckles] {gesture:wave} First clause lands fast!");
+        let (_, after_nl) = streamed.split_once('\n').unwrap();
+        let full_rem = format!("{} clause finishes.", &after_nl[early.body_rest_offset..]);
+        assert_eq!(full_rem.trim(), "Second clause finishes.");
     }
 }

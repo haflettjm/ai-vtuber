@@ -222,7 +222,11 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
             Err(e) => off(format!("{e:#}")),
         };
     }
-    let llm = match OpenAiCompat::from_env(&cfg.llm) {
+    let mut speaker_cfg = cfg.llm.clone();
+    if speaker_cfg.slot_id.is_none() {
+        speaker_cfg.slot_id = Some(0);
+    }
+    let llm = match OpenAiCompat::from_env(&speaker_cfg) {
         Ok(l) => l,
         Err(e) => return off(e.to_string()),
     };
@@ -363,7 +367,8 @@ async fn finish_brain(
 fn thinker_cfg(cfg: &config::Config) -> vtuber::llm::LlmConfig {
     vtuber::llm::LlmConfig {
         reasoning_effort: cfg.brain.thinker_effort.clone(),
-        max_tokens: cfg.llm.max_tokens.max(1500),
+        max_tokens: 450,
+        slot_id: Some(1),
         ..cfg.llm.clone()
     }
 }

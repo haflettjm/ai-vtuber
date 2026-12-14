@@ -713,7 +713,7 @@ impl Brain {
                                         .is_none_or(|t| t.elapsed().as_secs_f64() >= cooldown_s);
                                     if cooled {
                                         turn_chime_in = true;
-                                        let floor = tokio::time::Instant::now() + Duration::from_millis(100);
+                                        let floor = tokio::time::Instant::now();
                                         deadline = Some(deadline.map_or(floor, |d| d.min(floor)));
                                     } else {
                                         let ignored = parts.join(" ");
@@ -728,7 +728,7 @@ impl Brain {
                                 }
                                 TurnAction::ReplyNow => {
                                     turn_chime_in = false;
-                                    let floor = tokio::time::Instant::now() + Duration::from_millis(100);
+                                    let floor = tokio::time::Instant::now();
                                     deadline = Some(deadline.map_or(floor, |d| d.min(floor)));
                                 }
                                 TurnAction::WaitMore(extra_ms) => {
@@ -979,6 +979,7 @@ impl Brain {
                     turn_source = "mic";
                     turn_speaker = tag.clone();
                     parts.push(text);
+                    self.think_cancel.cancel();
                     deadline = Some(tokio::time::Instant::now() + gap);
                     self.touch();
                     if let Some(op) = &self.operator {
@@ -1270,7 +1271,7 @@ impl Brain {
                 break;
             }
             let chat_res = tokio::select! {
-                res = self.speaker.chat(msgs.clone(), true) => Some(res),
+                res = self.speaker.chat(msgs.clone(), false) => Some(res),
                 _ = cancel.cancelled() => None,
                 _ = self.cancel.cancelled() => None,
             };
@@ -1313,20 +1314,83 @@ impl Brain {
 
     /// Called only after review/approval, before publishing subtitles or invoking TTS.
     async fn perform(&self, script: &mut Script, trusted: bool) {
-        if let Some(first) = script.lines.first() {
-            let _ = self.avatar.apply(&AvatarCmd::Expression { emotion: first.emotion.clone() }, trusted).await;
+        for (i, line) in script.lines.iter_mut().enumerate() {
+            self.perform_line(line, i == 0, trusted).await;
         }
-        for line in &mut script.lines {
-            let (text, cues) = script::performance(&line.text);
-            line.text = text;
-            for cue in cues {
-                let cmd = match cue {
-                    // Voiced lines schedule these against actual PCM, after outbound filtering.
-                    script::Cue::Vocal(..) if self.voice.is_some() => continue,
-                    script::Cue::Gesture(name) | script::Cue::Vocal(name, _) => AvatarCmd::Gesture { name: name.into() },
-                    script::Cue::LookAway(away) => AvatarCmd::Gaze { x: if away { 0.65 } else { 0.0 }, y: 0.0 },
-                };
-                let _ = self.avatar.apply(&cmd, trusted).await;
+    }
+
+    async fn perform_line(&self, line: &mut script::Line, set_expression: bool, trusted: bool) {
+        if set_expression {
+            let _ = self.avatar.apply(&AvatarCmd::Expression { emotion: line.emotion.clone() }, trusted).await;
+        }
+        let (text, cues) = script::performance(&line.text);
+        line.text = text;
+        for cue in cues {
+            let cmd = match cue {
+                // Voiced lines schedule these against actual PCM, after outbound filtering.
+                script::Cue::Vocal(..) if self.voice.is_some() => continue,
+                script::Cue::Gesture(name) | script::Cue::Vocal(name, _) => AvatarCmd::Gesture { name: name.into() },
+                script::Cue::LookAway(away) => AvatarCmd::Gaze { x: if away { 0.65 } else { 0.0 }, y: 0.0 },
+            };
+            let _ = self.avatar.apply(&cmd, trusted).await;
+        }
+    }
+
+    async fn open_speech_session(&self, planned_text: String, filler: bool, lines_count: usize, mood: &Mood, cancel: &CancelToken) {
+        {
+            let mut ew = self.echo_window.lock().unwrap();
+            ew.text = planned_text;
+            ew.active = true;
+            ew.ended_at = None;
+        }
+        self.speaking_audio.store(true, Ordering::Relaxed);
+        self.bus.publish(Event::new(SPEECH_START, json!({
+            "filler": filler, "lines": lines_count,
+            "mood": { "energy": mood.energy, "valence": mood.valence },
+        })));
+        self.avatar.start_speech(cancel).await;
+    }
+
+    async fn close_speech_session(&self, spoken_text: Option<&str>, cancel: &CancelToken) {
+        self.avatar.end_speech(cancel).await;
+        self.speaking_audio.store(false, Ordering::Relaxed);
+        self.ducked.store(false, Ordering::Relaxed);
+        let mut ew = self.echo_window.lock().unwrap();
+        ew.active = false;
+        ew.ended_at = Some(Instant::now());
+        if let Some(s) = spoken_text {
+            if !s.is_empty() {
+                ew.text = s.to_string();
+            }
+        }
+    }
+
+    async fn play_voice_segment(
+        &self,
+        voice: &dyn TtsEngine,
+        lines: &[script::Line],
+        mood: &Mood,
+        cancel: &CancelToken,
+    ) -> Result<crate::voice::SpeechOutcome> {
+        let frames = crate::voice::SpeechFrames::default();
+        let mut playback = voice.speak_with_frames(lines, mood.delivery_hint(), cancel.clone(), frames.clone());
+        let mut clock = tokio::time::interval(crate::voice::FRAME);
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // No detached animator: returning or cancelling drops this call's entire FIFO.
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut playback => return result,
+                _ = clock.tick() => {
+                    if self.kill.is_tripped() { cancel.cancel(); }
+                    let now = Instant::now();
+                    while let Some(name) = frames.next_gesture(now) {
+                        if cancel.is_cancelled() { break; }
+                        // Audio cues never need elevated privileges, even for the owner.
+                        let _ = self.avatar.apply(&AvatarCmd::Gesture { name: name.into() }, false).await;
+                    }
+                    self.avatar.speech_frame(cancel, frames.at(now)).await;
+                }
             }
         }
     }
@@ -1341,52 +1405,9 @@ impl Brain {
         emit_end: bool,
     ) -> Result<crate::voice::SpeechOutcome> {
         let planned_text = lines.iter().map(|l| plain_text_str(&l.text)).collect::<Vec<_>>().join(" ");
-        {
-            let mut ew = self.echo_window.lock().unwrap();
-            ew.text = planned_text;
-            ew.active = true;
-            ew.ended_at = None;
-        }
-        self.speaking_audio.store(true, Ordering::Relaxed);
-        self.bus.publish(Event::new(SPEECH_START, json!({
-            "filler": filler, "lines": lines.len(),
-            "mood": { "energy": mood.energy, "valence": mood.valence },
-        })));
-        self.avatar.start_speech(cancel).await;
-        let frames = crate::voice::SpeechFrames::default();
-        let mut playback = voice.speak_with_frames(lines, mood.delivery_hint(), cancel.clone(), frames.clone());
-        let mut clock = tokio::time::interval(crate::voice::FRAME);
-        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // No detached animator: returning or cancelling drops this call's entire FIFO.
-        let res = loop {
-            tokio::select! {
-                biased;
-                result = &mut playback => break result,
-                _ = clock.tick() => {
-                    if self.kill.is_tripped() { cancel.cancel(); }
-                    let now = Instant::now();
-                    while let Some(name) = frames.next_gesture(now) {
-                        if cancel.is_cancelled() { break; }
-                        // Audio cues never need elevated privileges, even for the owner.
-                        let _ = self.avatar.apply(&AvatarCmd::Gesture { name: name.into() }, false).await;
-                    }
-                    self.avatar.speech_frame(cancel, frames.at(now)).await;
-                }
-            }
-        };
-        self.avatar.end_speech(cancel).await;
-        self.speaking_audio.store(false, Ordering::Relaxed);
-        self.ducked.store(false, Ordering::Relaxed);
-        {
-            let mut ew = self.echo_window.lock().unwrap();
-            ew.active = false;
-            ew.ended_at = Some(Instant::now());
-            if let Ok(o) = &res {
-                if !o.spoken_text.is_empty() {
-                    ew.text = o.spoken_text.clone();
-                }
-            }
-        }
+        self.open_speech_session(planned_text, filler, lines.len(), mood, cancel).await;
+        let res = self.play_voice_segment(voice, lines, mood, cancel).await;
+        self.close_speech_session(res.as_ref().ok().map(|o| o.spoken_text.as_str()), cancel).await;
         let outcome = res.inspect_err(|_| {
             self.publish_speech_end(filler, &crate::voice::SpeechOutcome { interrupted: true, ..Default::default() }, None);
         })?;
@@ -1501,10 +1522,11 @@ impl Brain {
         };
 
         let sit_block = self.current_situation().prompt_block(&meta.speaker, &self.owner_name());
-        let mut msgs = vec![Msg::system(speaker_system(&persona, &mood, &board, &facts, &past, &chosen, &ctx, pending_resume.as_ref(), &sit_block))];
+        let mut msgs = vec![Msg::system(speaker_static_system(&persona))];
         for r in &recent {
             push_history_msg(&mut msgs, r.speaker == "ai", format_turn_text(r));
         }
+        msgs.push(Msg::system(speaker_turn_context(&mood, &board, &facts, &past, &chosen, &ctx, pending_resume.as_ref(), &sit_block)));
         let current_msg = match &input {
             Input::User(t) => t.clone(),
             Input::ChimeIn(t) => format!(
@@ -1739,8 +1761,7 @@ impl Brain {
         start: Instant,
         cancel: CancelToken,
     ) -> Result<()> {
-        let speaker_fut = self.call_speaker(msgs, &cancel);
-        tokio::pin!(speaker_fut);
+        self.think_cancel.cancel();
         let timeout_sleep = tokio::time::sleep(Duration::from_secs(vcfg.speaker_timeout_s.max(1)));
         tokio::pin!(timeout_sleep);
         let filler_eligible = !proactive
@@ -1754,6 +1775,284 @@ impl Brain {
         tokio::pin!(filler_sleep);
         let mut filler_fired = !filler_eligible;
         let mut filler_task: Option<tokio::task::JoinHandle<()>> = None;
+
+        if self.audit.is_none() {
+            let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let spk = self.speaker.clone();
+            let msgs_stream = msgs.clone();
+            let mut llm_task = tokio::spawn(async move {
+                spk.chat_stream(
+                    msgs_stream,
+                    false,
+                    Box::new(move |d| {
+                        let _ = delta_tx.send(d.to_string());
+                    }),
+                )
+                .await
+            });
+
+            let mut streamed_raw = String::new();
+            let mut early: Option<script::EarlyClause> = None;
+            let mut llm_done: Option<Result<crate::llm::ChatReply>> = None;
+            let mut timed_out = false;
+            let mut cancelled = false;
+
+            loop {
+                tokio::select! {
+                    maybe_d = delta_rx.recv() => {
+                        match maybe_d {
+                            Some(d) => {
+                                streamed_raw.push_str(&d);
+                                if let Some(ec) = script::split_early_clause(&streamed_raw) {
+                                    early = Some(ec);
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = &mut filler_sleep, if !filler_fired => {
+                        filler_fired = true;
+                        let text = self.next_filler();
+                        *self.last_filler.lock().unwrap() = Some(Instant::now());
+                        self.bus.publish(Event::new(SPEECH_FILLER, json!({ "text": text })));
+                        let brain = self.clone();
+                        let v = voice.clone();
+                        let c = cancel.clone();
+                        let filler_mood = mood.clone();
+                        filler_task = Some(tokio::spawn(async move {
+                            let line = [script::Line { emotion: "neutral".into(), text: text.to_string() }];
+                            let _ = brain.speak_with_voice(v.as_ref(), &line, &filler_mood, &c, true, true).await;
+                        }));
+                    }
+                    _ = &mut timeout_sleep => {
+                        timed_out = true;
+                        break;
+                    }
+                    _ = cancel.cancelled() => {
+                        cancelled = true;
+                        break;
+                    }
+                }
+            }
+
+            if cancelled || cancel.is_cancelled() || self.cancel.is_cancelled() {
+                llm_task.abort();
+                if let Some(h) = filler_task.take() {
+                    let _ = h.await;
+                }
+                if !proactive {
+                    self.think_bell.notify_one();
+                }
+                return Ok(());
+            }
+            if timed_out {
+                llm_task.abort();
+                if let Some(h) = filler_task.take() {
+                    let _ = h.await;
+                }
+                let line = [script::Line { emotion: "neutral".into(), text: TIMEOUT_RECOVERY.into() }];
+                let _ = self.speak_with_voice(voice.as_ref(), &line, &mood, &cancel, false, true).await;
+                self.touch();
+                return Ok(());
+            }
+
+            if let Some(ec) = early {
+                if let Some(h) = filler_task.take() {
+                    let _ = h.await;
+                }
+                if cancel.is_cancelled() || self.cancel.is_cancelled() {
+                    llm_task.abort();
+                    if !proactive {
+                        self.think_bell.notify_one();
+                    }
+                    return Ok(());
+                }
+                let mut mood = mood;
+                if ec.mood.valence_delta.abs() > 1e-4 || ec.mood.energy_delta.abs() > 1e-4 || !ec.mood.label.trim().is_empty() {
+                    mood = mood.apply(&ec.mood, &self.mood_cfg, wall());
+                    mood.session = self.session.clone();
+                    let _ = self.mem.set_state("mood", &serde_json::to_string(&mood)?).await;
+                }
+                let mut line1 = script::Line { emotion: ec.emotion.clone(), text: ec.clause_text.clone() };
+                self.perform_line(&mut line1, true, meta.speaker.trusted).await;
+                let speech_start = Instant::now();
+                self.open_speech_session(plain_text_str(&line1.text), false, 1, &mood, &cancel).await;
+                let seg1_res = self.play_voice_segment(voice.as_ref(), &[line1.clone()], &mood, &cancel).await;
+                let seg1 = match seg1_res {
+                    Ok(o) => o,
+                    Err(e) => {
+                        self.close_speech_session(None, &cancel).await;
+                        self.publish_speech_end(false, &crate::voice::SpeechOutcome { interrupted: true, ..Default::default() }, None);
+                        llm_task.abort();
+                        return Err(e);
+                    }
+                };
+
+                let full_reply = if seg1.interrupted || cancel.is_cancelled() || self.cancel.is_cancelled() {
+                    llm_task.abort();
+                    None
+                } else {
+                    tokio::select! {
+                        r = &mut llm_task => r.ok().and_then(|res| res.ok()),
+                        _ = &mut timeout_sleep => { llm_task.abort(); None }
+                        _ = cancel.cancelled() => { llm_task.abort(); None }
+                    }
+                };
+
+                let mut validation = ec.validation.clone();
+                let mut line2_opt: Option<script::Line> = None;
+                let mut tokens = (0u64, 0u64);
+                let mut llm_s = start.elapsed().as_secs_f64();
+                if let Some(rep) = full_reply {
+                    tokens = (rep.prompt_tokens, rep.completion_tokens);
+                    llm_s = rep.secs;
+                    let cleaned_full = crate::llm::strip_think_and_fences(&rep.text);
+                    if let Some((_, after_nl)) = cleaned_full.split_once('\n') {
+                        if ec.body_rest_offset < after_nl.len() {
+                            let rem_raw = after_nl[ec.body_rest_offset..].trim();
+                            if !rem_raw.is_empty() {
+                                let (rem_clean, rem_removed) = script::clean_tags(rem_raw);
+                                validation.removed_tags.extend(rem_removed);
+                                if !plain_text_str(&rem_clean).is_empty() {
+                                    line2_opt = Some(script::Line { emotion: ec.emotion.clone(), text: rem_clean });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut lines = vec![line1];
+                let mut seg2_interrupted = false;
+                let mut spoken_parts = Vec::new();
+                if !seg1.spoken_text.is_empty() {
+                    spoken_parts.push(seg1.spoken_text.clone());
+                }
+
+                if let Some(mut line2) = line2_opt {
+                    if !seg1.interrupted && !cancel.is_cancelled() && !self.cancel.is_cancelled() {
+                        self.perform_line(&mut line2, false, meta.speaker.trusted).await;
+                        lines.push(line2.clone());
+                        let full_script = Script { lines: lines.clone(), mood: Some(ec.mood.clone()) };
+                        let full_plain = plain_text(&full_script);
+                        self.echo_window.lock().unwrap().text = full_plain.clone();
+                        self.publish_reply(None, &full_plain, &full_script, proactive, &board, &mood, &validation, &facts, &past, &chosen, embed_ms, retrieve_ms, llm_s, tokens, start);
+                        let seg2_res = self.play_voice_segment(voice.as_ref(), &[line2], &mood, &cancel).await;
+                        match seg2_res {
+                            Ok(seg2) => {
+                                seg2_interrupted = seg2.interrupted;
+                                if !seg2.spoken_text.is_empty() {
+                                    spoken_parts.push(seg2.spoken_text);
+                                }
+                            }
+                            Err(e) => {
+                                self.close_speech_session(None, &cancel).await;
+                                self.publish_speech_end(false, &crate::voice::SpeechOutcome { interrupted: true, ..Default::default() }, None);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        let (_, _) = script::performance(&line2.text);
+                        line2.text = script::performance(&line2.text).0;
+                        lines.push(line2);
+                        let full_script = Script { lines: lines.clone(), mood: Some(ec.mood.clone()) };
+                        self.publish_reply(None, &plain_text(&full_script), &full_script, proactive, &board, &mood, &validation, &facts, &past, &chosen, embed_ms, retrieve_ms, llm_s, tokens, start);
+                    }
+                } else {
+                    let full_script = Script { lines: lines.clone(), mood: Some(ec.mood.clone()) };
+                    self.publish_reply(None, &plain_text(&full_script), &full_script, proactive, &board, &mood, &validation, &facts, &past, &chosen, embed_ms, retrieve_ms, llm_s, tokens, start);
+                }
+
+                let outcome = crate::voice::SpeechOutcome {
+                    spoken_text: spoken_parts.join(" "),
+                    interrupted: seg1.interrupted || seg2_interrupted,
+                    ttfa_ms: seg1.ttfa_ms,
+                    playback_s: speech_start.elapsed().as_secs_f64(),
+                };
+                self.close_speech_session(Some(&outcome.spoken_text), &cancel).await;
+                let final_script = Script { lines, mood: Some(ec.mood) };
+                return self.finalize_voiced_turn(&final_script, &outcome, proactive, None, &cancel).await;
+            }
+
+            if llm_done.is_none() {
+                llm_done = tokio::select! {
+                    r = &mut llm_task => Some(r.map_err(|e| anyhow::anyhow!("llm stream task: {e}")).and_then(|x| x)),
+                    _ = &mut filler_sleep, if !filler_fired => {
+                        let text = self.next_filler();
+                        *self.last_filler.lock().unwrap() = Some(Instant::now());
+                        self.bus.publish(Event::new(SPEECH_FILLER, json!({ "text": text })));
+                        let brain = self.clone();
+                        let v = voice.clone();
+                        let c = cancel.clone();
+                        let filler_mood = mood.clone();
+                        filler_task = Some(tokio::spawn(async move {
+                            let line = [script::Line { emotion: "neutral".into(), text: text.to_string() }];
+                            let _ = brain.speak_with_voice(v.as_ref(), &line, &filler_mood, &c, true, true).await;
+                        }));
+                        tokio::select! {
+                            r = &mut llm_task => Some(r.map_err(|e| anyhow::anyhow!("llm stream task: {e}")).and_then(|x| x)),
+                            _ = &mut timeout_sleep => { llm_task.abort(); None }
+                            _ = cancel.cancelled() => { llm_task.abort(); None }
+                        }
+                    }
+                    _ = &mut timeout_sleep => { llm_task.abort(); None }
+                    _ = cancel.cancelled() => { llm_task.abort(); None }
+                };
+            }
+
+            if let Some(h) = filler_task.take() {
+                let _ = h.await;
+            }
+            if cancel.is_cancelled() || self.cancel.is_cancelled() {
+                if !proactive {
+                    self.think_bell.notify_one();
+                }
+                return Ok(());
+            }
+            let (script, validation, tokens, llm_s) = match llm_done {
+                Some(Ok(r)) => {
+                    let toks = (r.prompt_tokens, r.completion_tokens);
+                    let secs = r.secs;
+                    if let Some((s, v)) = script::parse(&r.text) {
+                        (s, v, toks, secs)
+                    } else {
+                        let body = crate::llm::strip_think_and_fences(&r.text).trim();
+                        if !body.is_empty() && !body.starts_with('{') && extract_json(body).is_none() {
+                            let (s, v) = script::fallback(body);
+                            (s, v, toks, secs)
+                        } else {
+                            self.call_speaker(msgs, &cancel).await?
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    self.error("speaker", &e);
+                    self.call_speaker(msgs, &cancel).await?
+                }
+                None => {
+                    let line = [script::Line { emotion: "neutral".into(), text: TIMEOUT_RECOVERY.into() }];
+                    let _ = self.speak_with_voice(voice.as_ref(), &line, &mood, &cancel, false, true).await;
+                    self.touch();
+                    return Ok(());
+                }
+            };
+            let mut mood = mood;
+            if let Some(mc) = &script.mood {
+                if mc.valence_delta.abs() > 1e-4 || mc.energy_delta.abs() > 1e-4 || !mc.label.trim().is_empty() {
+                    mood = mood.apply(mc, &self.mood_cfg, wall());
+                    mood.session = self.session.clone();
+                    let _ = self.mem.set_state("mood", &serde_json::to_string(&mood)?).await;
+                }
+            }
+            let mut script = script;
+            self.perform(&mut script, meta.speaker.trusted).await;
+            self.publish_reply(None, &plain_text(&script), &script, proactive, &board, &mood, &validation, &facts, &past, &chosen, embed_ms, retrieve_ms, llm_s, tokens, start);
+            let outcome = self.speak_with_voice(voice.as_ref(), &script.lines, &mood, &cancel, false, false).await?;
+            return self.finalize_voiced_turn(&script, &outcome, proactive, None, &cancel).await;
+        }
+
+        let speaker_fut = self.call_speaker(msgs, &cancel);
+        tokio::pin!(speaker_fut);
 
         enum Step {
             Ready(Script, Validation, (u64, u64), f64),
@@ -1853,9 +2152,20 @@ impl Brain {
         self.publish_reply(None, &plain_text(&script), &script, proactive, &board, &mood, &validation, &facts, &past, &chosen, embed_ms, retrieve_ms, llm_s, tokens, start);
         self.audit_mark_dispatched(audit_key.as_deref()).await;
         let outcome = self.speak_with_voice(voice.as_ref(), &script.lines, &mood, &cancel, false, false).await?;
+        self.finalize_voiced_turn(&script, &outcome, proactive, audit_key.as_deref(), &cancel).await
+    }
+
+    async fn finalize_voiced_turn(
+        &self,
+        script: &Script,
+        outcome: &crate::voice::SpeechOutcome,
+        proactive: bool,
+        audit_key: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<()> {
         let want_resume = self.resume_on_cancel.swap(false, Ordering::Relaxed);
         if outcome.interrupted && want_resume {
-            let rem = unspoken_tail(&plain_text(&script), &outcome.spoken_text);
+            let rem = unspoken_tail(&plain_text(script), &outcome.spoken_text);
             if rem.split_whitespace().count() >= 3 {
                 *self.interrupted_speech.lock().unwrap() = Some(InterruptedSpeech {
                     spoken: outcome.spoken_text.clone(),
@@ -1875,14 +2185,14 @@ impl Brain {
                 &self.session,
                 "ai",
                 &outcome.spoken_text,
-                Some(&serde_json::to_string(&script)?),
+                Some(&serde_json::to_string(script)?),
                 ai_emb.as_deref(),
                 outcome.interrupted,
             )
             .await?;
-        self.clear_active_turn(&cancel);
-        self.publish_speech_end(false, &outcome, Some(ai_turn_id));
-        self.audit_mark_played(audit_key.as_deref(), &outcome.spoken_text, outcome.interrupted).await;
+        self.clear_active_turn(cancel);
+        self.publish_speech_end(false, outcome, Some(ai_turn_id));
+        self.audit_mark_played(audit_key, &outcome.spoken_text, outcome.interrupted).await;
 
         self.finish_turn(proactive, !outcome.interrupted);
         if !proactive {
@@ -2261,9 +2571,27 @@ fn format_age(secs: f64) -> String {
     }
 }
 
+fn speaker_static_system(persona: &str) -> String {
+    let audio_tags = AUDIO_TAGS.iter().map(|t| format!("[{t}]")).collect::<Vec<_>>().join(", ");
+    format!(
+        "You are the character below, live on a voice call. Stay in character.\n\n{persona}\n\n\
+         Riff directly on what they just said like a loose, funny gamer friend on Discord. \
+         Play along with bits and dares, swear naturally when it fits or when asked, and never sound hedged, preachy, or like corporate HR or customer support.\n\
+         \n## How to answer\n\
+         Their words come from speech-to-text, so expect missing punctuation and misheard words.\n\
+         Output EXACTLY two lines:\n\
+         MOOD: <emotion> | <valence_delta> | <energy_delta> | <1-word mood>\n\
+         <your spoken reply only: 1 to 3 short sentences, no markdown or emoji>\n\
+         - Inline vocal tags (place right before the words they color): {audio_tags}. Use at most 1 when laughing, scoffing, or sarcastic. NEVER put spoken words or swear words inside brackets: write plain `fuck`, never `[fuck]`.\n\
+         - Optional stage cue: {{gesture:wave}} (wave, nod, shake, shrug, bow, point, laugh, think) or {{look:away}} / {{look:camera}}. Use sparingly.\n\
+         - Mood proportionality: normal chat uses 0.0 deltas; criticism, insults, or rough interruptions MUST drop valence_delta (-0.12 to -0.24, label like salty/annoyed/unimpressed/defensive); genuine laughs or hype raise it (+0.08 to +0.20).\n\
+         - emotion must be one of: {}",
+        EMOTIONS.join(", "),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-fn speaker_system(
-    persona: &str,
+fn speaker_turn_context(
     mood: &Mood,
     board: &Board,
     facts: &[Hit],
@@ -2274,8 +2602,7 @@ fn speaker_system(
     situation_block: &str,
 ) -> String {
     let mut s = format!(
-        "You are the character below, live on a voice call. Stay in character.\n\n{persona}\n\n\
-         {situation_block}\n\
+        "{situation_block}\n\
          ## Right now\nYour mood: {}. Delivery: {}. Let it colour how you speak; don't announce it.\n",
         mood.describe(),
         ctx.delivery_hint,
@@ -2316,10 +2643,6 @@ fn speaker_system(
             ir.spoken, ir.remainder, ir.remainder
         ));
     }
-    s.push_str(
-        "Riff directly on what they just said like a loose, funny gamer friend on Discord. \
-         Play along with bits and dares, swear naturally when it fits or when asked, and never sound hedged, preachy, or like corporate HR or customer support.\n",
-    );
     if !facts.is_empty() {
         s.push_str("\n## What you remember (\"I\" = you, \"the user\" = them)\n");
         facts.iter().for_each(|h| s.push_str(&format!("- {}\n", h.text)));
@@ -2337,20 +2660,6 @@ fn speaker_system(
     for (name, body) in skills {
         s.push_str(&format!("\n## Skill: {name}\n{body}\n"));
     }
-    let audio_tags = AUDIO_TAGS.iter().map(|t| format!("[{t}]")).collect::<Vec<_>>().join(", ");
-    s.push_str(&format!(
-        "\n## How to answer\n\
-         Their words come from speech-to-text, so expect missing punctuation and misheard words.\n\
-         Keep any internal thinking under 20 words: figure out what they meant and pick a sharp angle.\n\
-         Output EXACTLY two lines:\n\
-         MOOD: <emotion> | <valence_delta> | <energy_delta> | <1-word mood>\n\
-         <your spoken reply only: 1 to 3 short sentences, no markdown or emoji>\n\
-         - Inline vocal tags (place right before the words they color): {audio_tags}. Use at most 1 when laughing, scoffing, or sarcastic. NEVER put spoken words or swear words inside brackets: write plain `fuck`, never `[fuck]`.\n\
-         - Optional stage cue: {{gesture:wave}} (wave, nod, shake, shrug, bow, point, laugh, think) or {{look:away}} / {{look:camera}}. Use sparingly.\n\
-         - Mood proportionality: normal chat uses 0.0 deltas; criticism, insults, or rough interruptions MUST drop valence_delta (-0.12 to -0.24, label like salty/annoyed/unimpressed/defensive); genuine laughs or hype raise it (+0.08 to +0.20).\n\
-         - emotion must be one of: {}",
-        EMOTIONS.join(", "),
-    ));
     s
 }
 
@@ -2412,7 +2721,8 @@ mod tests {
         let prompts = Arc::new(Mutex::new(vec![]));
         let p = prompts.clone();
         let speaker = FakeLlm(move |msgs: &[Msg], _| {
-            p.lock().unwrap().push(msgs[0].content.clone());
+            let sys = msgs.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
+            p.lock().unwrap().push(sys);
             let last = &msgs.last().unwrap().content;
             if last.starts_with("(Nobody") {
                 r#"{"lines":[{"emotion":"calm","text":"So, how's the build going?"}]}"#.into()
@@ -2580,7 +2890,8 @@ mod tests {
         let prompts = Arc::new(Mutex::new(vec![]));
         let p2 = prompts.clone();
         let speaker = FakeLlm(move |msgs: &[Msg], _| {
-            p2.lock().unwrap().push(msgs[0].content.clone());
+            let sys = msgs.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
+            p2.lock().unwrap().push(sys);
             r#"{"lines":[{"emotion":"excited","text":"Let's go!"}]}"#.into()
         });
         let thinker_prompts = Arc::new(Mutex::new(vec![]));
@@ -3204,7 +3515,8 @@ mod tests {
         let prompts = Arc::new(Mutex::new(vec![]));
         let p2 = prompts.clone();
         let speaker = FakeLlm(move |msgs: &[Msg], _| {
-            p2.lock().unwrap().push(msgs[0].content.clone());
+            let sys = msgs.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
+            p2.lock().unwrap().push(sys);
             "MOOD: teasing | 0.0 | 0.0 | chill\nfirst second third fourth fifth sixth seventh eighth".into()
         });
         let tts = Arc::new(crate::voice::FakeTts::new(Duration::from_millis(60)));
@@ -3372,7 +3684,8 @@ mod tests {
         let prompts = Arc::new(Mutex::new(vec![]));
         let p2 = prompts.clone();
         let speaker = FakeLlm(move |msgs: &[Msg], _| {
-            p2.lock().unwrap().push(msgs[0].content.clone());
+            let sys = msgs.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
+            p2.lock().unwrap().push(sys);
             "MOOD: chill | 0.0 | 0.0 | chill\nEngine is humming nicely.".into()
         });
         let thinker = FakeLlm(|_, _| json!({"goal": "chat about rust", "why": "fresh session"}).to_string());
@@ -3421,7 +3734,8 @@ mod tests {
         let prompts = Arc::new(Mutex::new(vec![]));
         let p2 = prompts.clone();
         let speaker = FakeLlm(move |msgs: &[Msg], _| {
-            p2.lock().unwrap().push(msgs[0].content.clone());
+            let sys = msgs.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
+            p2.lock().unwrap().push(sys);
             "MOOD: teasing | 0.0 | 0.0 | teasing\nGood shot, viewer.".into()
         });
         let bus = Bus::new();
@@ -3467,5 +3781,66 @@ mod tests {
         assert!(sp.contains("Livestream"), "missing livestream scene: {sp}");
         assert!(sp.contains("pixel_kat"), "missing viewer name: {sp}");
         assert!(sp.contains("untrusted"), "missing untrusted tag: {sp}");
+    }
+
+    #[tokio::test]
+    async fn streaming_speaker_starts_first_clause_tts_before_second_clause_finishes() {
+        struct TwoClauseStreamLlm;
+        impl Llm for TwoClauseStreamLlm {
+            fn chat(&self, _messages: Vec<Msg>, _json: bool) -> futures::future::BoxFuture<'_, Result<crate::llm::ChatReply>> {
+                Box::pin(async { unreachable!("chat_stream should be used") })
+            }
+            fn chat_stream(
+                &self,
+                _messages: Vec<Msg>,
+                _json: bool,
+                mut on_delta: Box<dyn FnMut(&str) + Send>,
+            ) -> futures::future::BoxFuture<'_, Result<crate::llm::ChatReply>> {
+                Box::pin(async move {
+                    let p1 = "MOOD: teasing | 0.0 | 0.0 | smug\nFirst clause lands fast. Second";
+                    on_delta(p1);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let p2 = " clause finishes while speaking.";
+                    on_delta(p2);
+                    Ok(crate::llm::ChatReply {
+                        text: format!("{p1}{p2}"),
+                        prompt_tokens: 100,
+                        completion_tokens: 20,
+                        secs: 0.25,
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
+        let skills = dir.path().join("skills");
+        std::fs::create_dir(&skills).unwrap();
+        let bus = Bus::new();
+        let mut rx = bus.subscribe();
+        let tts = Arc::new(crate::voice::FakeTts::new(Duration::from_millis(10)));
+        let brain = Brain::new(
+            BrainConfig { turn_gap_ms: 10, proactive: false, skills_dir: skills.to_str().unwrap().into(), ..Default::default() },
+            MoodConfig::default(),
+            Arc::new(TwoClauseStreamLlm),
+            Arc::new(FakeLlm(|_, _| "{}".into())),
+            Arc::new(FakeEmbed),
+            mem,
+            "s1".into(),
+            bus.clone(),
+        )
+        .with_voice(tts, VoiceConfig { enabled: true, ..Default::default() });
+        tokio::spawn(brain.run(bus.subscribe()));
+
+        let t0 = Instant::now();
+        bus.publish(Event::new(TYPED_TEXT, json!({"text": "go"})));
+        wait_for(&mut rx, SPEECH_START).await;
+        assert!(t0.elapsed() < Duration::from_millis(150), "TTS waited for second clause: {:?}", t0.elapsed());
+
+        let rep = wait_for(&mut rx, REPLY).await;
+        assert_eq!(rep.data["text"], "First clause lands fast. Second clause finishes while speaking.");
+        let end = wait_for(&mut rx, SPEECH_END).await;
+        assert_eq!(end.data["spoken_text"], "First clause lands fast. Second clause finishes while speaking.");
+        assert_eq!(end.data["interrupted"], false);
     }
 }
