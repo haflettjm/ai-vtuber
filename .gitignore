@@ -11,6 +11,7 @@
 runs/
 data/
 models/
+/assets/avatars/
 
 # Build artifacts
 /target

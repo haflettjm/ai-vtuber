@@ -2,7 +2,9 @@
 //! bus state events, safety gating, and emergency stop.
 
 use crate::computer::KillSwitch;
-use crate::events::{Bus, Event, AVATAR_STATE};
+use crate::events::{Bus, Event, AVATAR_STATE, SPEECH_VISEME};
+use crate::harness::CancelToken;
+use crate::voice::Viseme;
 use crate::script::EMOTIONS;
 use anyhow::{bail, Result};
 use futures::future::BoxFuture;
@@ -17,6 +19,7 @@ pub struct AvatarConfig {
     pub enabled: bool,
     pub backend: String,
     pub osc_addr: String,
+    pub vrm_path: String,
 }
 
 impl Default for AvatarConfig {
@@ -25,6 +28,7 @@ impl Default for AvatarConfig {
             enabled: true,
             backend: "dry-run".into(),
             osc_addr: "127.0.0.1:9000".into(),
+            vrm_path: "assets/avatars/default.vrm".into(),
         }
     }
 }
@@ -260,11 +264,12 @@ pub struct AvatarRig {
     kill: KillSwitch,
     bus: Bus,
     enabled: bool,
+    speech: Arc<tokio::sync::Mutex<Option<CancelToken>>>,
 }
 
 impl AvatarRig {
     pub fn new(backend: Arc<dyn AvatarBackend>, kill: KillSwitch, bus: Bus) -> Self {
-        Self { backend, kill, bus, enabled: true }
+        Self { backend, kill, bus, enabled: true, speech: Default::default() }
     }
 
     pub fn with_enabled(mut self, enabled: bool) -> Self {
@@ -304,20 +309,66 @@ impl AvatarRig {
         Ok(d)
     }
 
-    /// Zeroes movement and stops speaking even when the kill switch is tripped.
-    pub async fn emergency_stop(&self) -> Result<()> {
-        let cmds = [
-            AvatarCmd::Move { forward: 0.0, strafe: 0.0, turn: 0.0 },
-            AvatarCmd::Speaking { on: false },
-        ];
-        for cmd in &cmds {
-            let result = self.backend.send(cmd).await?;
-            self.bus.publish(Event::new(
-                AVATAR_STATE,
-                json!({"cmd": cmd, "kind": cmd.kind(), "allowed": true, "reason": "emergency_stop", "result": result}),
-            ));
+    pub(crate) async fn start_speech(&self, token: &CancelToken) {
+        let mut active = self.speech.lock().await;
+        *active = Some(token.clone());
+        if self.kill.is_tripped() { token.cancel(); }
+        if !token.is_cancelled() {
+            let _ = self.apply(&AvatarCmd::Speaking { on: true }, false).await;
         }
+    }
+
+    pub(crate) async fn speech_frame(&self, token: &CancelToken, frame: Viseme) {
+        let active = self.speech.lock().await;
+        if !active.as_ref().is_some_and(|t| t.ptr_eq(token)) { return; }
+        if self.kill.is_tripped() { token.cancel(); }
+        if token.is_cancelled() { return; }
+        let _ = self.mouth(frame).await;
+    }
+
+    // Only internally generated PCM levels can take this fixed-address path.
+    // Arbitrary ParamFloat commands still require trust in apply().
+    async fn mouth(&self, frame: Viseme) -> Result<()> {
+        self.bus.publish(Event::new(SPEECH_VISEME, json!(frame)));
+        if !self.enabled { return Ok(()); }
+        let voice = self.backend.send(&AvatarCmd::ParamFloat { name: "Voice".into(), value: frame.rms }).await;
+        let jaw = self.backend.send(&AvatarCmd::ParamFloat { name: "MouthOpen".into(), value: frame.weight }).await;
+        voice.and(jaw).map(|_| ())
+    }
+
+    async fn stop_command(&self, cmd: AvatarCmd, reason: &str) -> Result<()> {
+        if !self.enabled { return Ok(()); }
+        let result = self.backend.send(&cmd).await?;
+        self.bus.publish(Event::new(
+            AVATAR_STATE,
+            json!({"cmd": cmd, "kind": cmd.kind(), "allowed": true, "reason": reason, "result": result}),
+        ));
         Ok(())
+    }
+
+    async fn silence(&self, reason: &str) -> Result<()> {
+        let mouth = self.mouth(Viseme::NEUTRAL).await;
+        let speaking = self.stop_command(AvatarCmd::Speaking { on: false }, reason).await;
+        mouth.and(speaking)
+    }
+
+    pub(crate) async fn end_speech(&self, token: &CancelToken) {
+        let mut active = self.speech.lock().await;
+        if active.as_ref().is_some_and(|t| t.ptr_eq(token)) {
+            *active = None;
+            let _ = self.silence("speech_end").await;
+        }
+    }
+
+    /// Serialize resets with frame delivery so no old pose can follow a stop.
+    pub async fn emergency_stop(&self) -> Result<()> {
+        let mut active = self.speech.lock().await;
+        if let Some(token) = active.take() { token.cancel(); }
+        let speech = self.silence("emergency_stop").await;
+        let movement = self.stop_command(
+            AvatarCmd::Move { forward: 0.0, strafe: 0.0, turn: 0.0 }, "emergency_stop",
+        ).await;
+        speech.and(movement)
     }
 }
 
@@ -355,6 +406,43 @@ mod tests {
         let mut buf = [0u8; 256];
         let (n, _) = rx.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], encode_osc("/avatar/parameters/Expression", &[OscArg::Int(1)]).as_slice());
+    }
+
+    #[tokio::test]
+    async fn speech_udp_is_fixed_scope_and_emergency_invalidates_pending_frames() {
+        assert_eq!(AvatarConfig::default().vrm_path, "assets/avatars/default.vrm");
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let backend = OscAvatar::new(rx.local_addr().unwrap().to_string()).unwrap();
+        let kill = KillSwitch::new();
+        let rig = AvatarRig::new(Arc::new(backend), kill.clone(), Bus::new());
+        let token = CancelToken::new();
+        for name in ["Voice", "MouthOpen"] {
+            let cmd = AvatarCmd::ParamFloat { name: name.into(), value: 1.0 };
+            assert!(!rig.apply(&cmd, false).await.unwrap().allowed);
+        }
+        let expect = |name: &str, arg| {
+            let mut buf = [0; 256];
+            let n = rx.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], encode_osc(&param_addr(name), &[arg]));
+        };
+        rig.start_speech(&token).await;
+        expect("Speaking", OscArg::Bool(true));
+        let frame = Viseme { viseme: "aa", weight: 0.75, rms: 0.25 };
+        rig.speech_frame(&token, frame).await;
+        expect("Voice", OscArg::Float(0.25));
+        expect("MouthOpen", OscArg::Float(0.75));
+        kill.trip();
+        rig.emergency_stop().await.unwrap();
+        expect("Voice", OscArg::Float(0.0));
+        expect("MouthOpen", OscArg::Float(0.0));
+        expect("Speaking", OscArg::Bool(false));
+        for _ in 0..3 { rx.recv(&mut [0; 256]).unwrap(); }
+        kill.clear();
+        rig.speech_frame(&token, frame).await;
+        assert!(token.is_cancelled());
+        rx.set_nonblocking(true).unwrap();
+        assert_eq!(rx.recv(&mut [0; 256]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]

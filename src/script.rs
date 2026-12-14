@@ -158,9 +158,65 @@ fn map_legacy_tag(tag: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum Cue {
+    Gesture(&'static str),
+    LookAway(bool),
+}
+
+const GESTURES: [&str; 8] = ["wave", "nod", "shake", "shrug", "bow", "point", "laugh", "think"];
+
+/// Preserve vocal tags for the synthesizer, but never speak stage directions,
+/// including unsupported values. Only literal allowlisted cues can drive the rig.
+pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
+    let mut cues = Vec::new();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(['{', '[', '<']) {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let open = rest.as_bytes()[0];
+        let close = match open { b'{' => '}', b'[' => ']', _ => '>' };
+        let Some(end) = rest.find(close) else {
+            out.push_str(&rest[..1]);
+            rest = &rest[1..];
+            continue;
+        };
+        let tag = rest[1..end].trim().to_ascii_lowercase();
+        let raw = &rest[..=end];
+        rest = &rest[end + 1..];
+        if open == b'{' {
+            match tag.split_once(':').map(|(k, v)| (k.trim(), v.trim())) {
+                Some(("gesture", name)) => {
+                    if let Some(name) = GESTURES.into_iter().find(|&g| g == name) {
+                        cues.push(Cue::Gesture(name));
+                    }
+                }
+                Some(("look", "away")) => cues.push(Cue::LookAway(true)),
+                Some(("look", "camera")) => cues.push(Cue::LookAway(false)),
+                Some(("look", _)) => (),
+                _ => out.push_str(raw),
+            }
+            continue;
+        }
+        out.push_str(raw);
+        let vocal = if open == b'<' { map_legacy_tag(&tag).unwrap_or("") } else { &tag };
+        let name = match vocal {
+            "laughs" | "chuckles" | "giggles" => "laugh",
+            "sighs" | "groans" => "sigh",
+            "scoffs" | "deadpan" => "scoff",
+            "gasps" => "gasp",
+            _ => continue,
+        };
+        cues.push(Cue::Gesture(name));
+    }
+    out.push_str(rest);
+    (collapse_ws(&out), cues)
+}
+
 /// Converts `<tag>` markers to ElevenLabs `[tag]` audio tags and keeps valid `[..]` tags.
 pub fn to_elevenlabs_text(text: &str) -> String {
-    let (cleaned, _) = clean_tags(text);
+    let (cleaned, _) = clean_tags(&performance(text).0);
     let mut out = String::with_capacity(cleaned.len());
     let mut rest = cleaned.as_str();
     while let Some(pos) = rest.find('<') {
@@ -187,7 +243,7 @@ pub fn plain_text_str(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_angle = false;
     let mut in_square = false;
-    for c in text.chars() {
+    for c in performance(text).0.chars() {
         match c {
             '<' if !in_square => in_angle = true,
             '>' if in_angle => in_angle = false,
@@ -286,6 +342,18 @@ pub fn fallback(reply: &str) -> (Script, Validation) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_directions_never_reach_subtitles_or_synthesis() {
+        let text = "{gesture:wave} Hi [giggles] {look:away} there {gesture:move} {look:camera}";
+        let (clean, cues) = performance(text);
+        assert_eq!(clean, "Hi [giggles] there");
+        assert_eq!(to_elevenlabs_text(text), clean);
+        assert_eq!(plain_text_str(text), "Hi there");
+        assert_eq!(cues, [Cue::Gesture("wave"), Cue::Gesture("laugh"), Cue::LookAway(true), Cue::LookAway(false)]);
+        let (_, cues) = performance("<chuckle> [laughs] [sighs] [groans] [scoffs] [deadpan] [gasps]");
+        assert_eq!(cues, ["laugh", "laugh", "sigh", "sigh", "scoff", "scoff", "gasp"].map(Cue::Gesture));
+    }
 
     #[test]
     fn keeps_known_tags_and_drops_unknown() {

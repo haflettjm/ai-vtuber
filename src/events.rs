@@ -34,6 +34,8 @@ pub const LLM_ERROR: &str = "llm_error";
 pub const TURN_CANCEL: &str = "turn_cancel";
 pub const SPEECH_START: &str = "speech_start";
 pub const SPEECH_END: &str = "speech_end";
+/// Current playback mouth pose: {viseme, weight, rms}, including a final neutral frame.
+pub const SPEECH_VISEME: &str = "speech_viseme";
 pub const SPEECH_FILLER: &str = "speech_filler";
 pub const ECHO_DROPPED: &str = "echo_dropped";
 pub const EPISODE_SUMMARY: &str = "episode_summary";

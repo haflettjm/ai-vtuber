@@ -2624,7 +2624,11 @@ mod tests {
 
         // Turn 1: 1-word backchannel "yeah" while speaking does NOT cancel.
         bus.publish(Event::new(TYPED_TEXT, json!({"text": "tell me"})));
-        wait_for(&mut rx, SPEECH_START).await;
+        let start = wait_for(&mut rx, SPEECH_START).await;
+        assert!(start.data["mood"]["energy"].is_number());
+        assert!(start.data["mood"]["valence"].is_number());
+        let frame = wait_for(&mut rx, crate::events::SPEECH_VISEME).await;
+        assert!(frame.data["weight"].as_f64().unwrap() > 0.0);
         tokio::time::sleep(Duration::from_millis(70)).await;
         bus.publish(Event::new(PARTIAL_TEXT, json!({"utterance_id": 1, "text": "yeah"})));
         let end1 = wait_for(&mut rx, SPEECH_END).await;
@@ -2639,6 +2643,8 @@ mod tests {
         bus.publish(Event::new(PARTIAL_TEXT, json!({"utterance_id": 2, "text": "hold on"})));
         let tc = wait_for(&mut rx, TURN_CANCEL).await;
         assert_eq!(tc.data["reason"], "barge_in");
+        let stop = wait_for(&mut rx, crate::events::SPEECH_VISEME).await;
+        assert_eq!(stop.data["viseme"], "neutral");
         let end2 = wait_for(&mut rx, SPEECH_END).await;
         assert!(cancel_at.elapsed() < Duration::from_millis(50), "slow cancel: {:?}", cancel_at.elapsed());
         assert_eq!(end2.data["interrupted"], true);
