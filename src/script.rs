@@ -1,0 +1,303 @@
+//! Performance scripts from the actor pass: parse, keep only Orpheus's sound tags and
+//! known emotion labels, and fall back to plain text so a reply is never lost.
+
+use serde::{Deserialize, Serialize};
+
+/// Sound tags Orpheus can perform.
+pub const TAGS: [&str; 8] = ["laugh", "chuckle", "sigh", "cough", "sniffle", "groan", "yawn", "gasp"];
+/// Inline audio tags supported by ElevenLabs Eleven v4 Turbo.
+pub const AUDIO_TAGS: [&str; 12] = [
+    "laughs", "chuckles", "sighs", "whispers", "gasps", "sarcastic", "excited", "curious", "coughs", "groans",
+    "yawns", "pause",
+];
+pub const EMOTIONS: [&str; 10] =
+    ["neutral", "happy", "excited", "teasing", "sad", "annoyed", "surprised", "shy", "angry", "calm"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Line {
+    pub emotion: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Script {
+    pub lines: Vec<Line>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mood: Option<crate::persona::MoodChange>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Validation {
+    pub removed_tags: Vec<String>,
+    pub fixed_emotions: usize,
+    pub fallback: bool,
+}
+
+/// Keeps known `<tag>` and `[audio_tag]` markers, dropping unknown or malformed brackets.
+pub fn clean_tags(text: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(text.len());
+    let mut removed = vec![];
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some(pos) = rest.find(['<', '[', ']']) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let ch = rest.as_bytes()[pos];
+        let after = &rest[pos + 1..];
+        match ch {
+            b'<' => {
+                if let Some(end) = after.find('>') {
+                    let inner = &after[..end];
+                    if inner.contains('<') {
+                        removed.push("<".into());
+                        rest = after;
+                        continue;
+                    }
+                    let name = inner.trim().trim_start_matches('/').to_lowercase();
+                    if TAGS.contains(&name.as_str()) && !inner.starts_with('/') {
+                        out.push('<');
+                        out.push_str(&name);
+                        out.push('>');
+                    } else {
+                        removed.push(inner.to_string());
+                    }
+                    rest = &after[end + 1..];
+                } else {
+                    removed.push("<".into());
+                    rest = after;
+                }
+            }
+            b'[' => {
+                if let Some(end) = after.find(']') {
+                    let inner = &after[..end];
+                    if inner.contains('[') {
+                        removed.push("[".into());
+                        rest = after;
+                        continue;
+                    }
+                    let name = inner.trim().to_lowercase();
+                    if AUDIO_TAGS.contains(&name.as_str()) {
+                        out.push('[');
+                        out.push_str(&name);
+                        out.push(']');
+                    } else {
+                        removed.push(inner.to_string());
+                    }
+                    rest = &after[end + 1..];
+                } else {
+                    removed.push("[".into());
+                    rest = after;
+                }
+            }
+            _ => {
+                removed.push("]".into());
+                rest = after;
+            }
+        }
+    }
+    (collapse_ws(&out), removed)
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn map_legacy_tag(tag: &str) -> Option<&'static str> {
+    match tag {
+        "laugh" => Some("laughs"),
+        "chuckle" => Some("chuckles"),
+        "sigh" | "sniffle" => Some("sighs"),
+        "cough" => Some("coughs"),
+        "gasp" => Some("gasps"),
+        "groan" => Some("groans"),
+        "yawn" => Some("yawns"),
+        _ => None,
+    }
+}
+
+/// Converts `<tag>` markers to ElevenLabs `[tag]` audio tags and keeps valid `[..]` tags.
+pub fn to_elevenlabs_text(text: &str) -> String {
+    let (cleaned, _) = clean_tags(text);
+    let mut out = String::with_capacity(cleaned.len());
+    let mut rest = cleaned.as_str();
+    while let Some(pos) = rest.find('<') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if let Some(end) = after.find('>') {
+            let tag = &after[..end];
+            if let Some(mapped) = map_legacy_tag(tag) {
+                out.push('[');
+                out.push_str(mapped);
+                out.push(']');
+            }
+            rest = &after[end + 1..];
+        } else {
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    collapse_ws(&out)
+}
+
+/// Strips both `<..>` and `[..]` inline tags, leaving only spoken words.
+pub fn plain_text_str(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_angle = false;
+    let mut in_square = false;
+    for c in text.chars() {
+        match c {
+            '<' if !in_square => in_angle = true,
+            '>' if in_angle => in_angle = false,
+            '[' if !in_angle => in_square = true,
+            ']' if in_square => in_square = false,
+            _ if !in_angle && !in_square => out.push(c),
+            _ => {}
+        }
+    }
+    collapse_ws(&out)
+}
+
+fn strip_fences(s: &str) -> &str {
+    crate::llm::strip_think_and_fences(s)
+}
+
+fn normalize_emotion(raw: &str, v: &mut Validation) -> String {
+    let e = raw.trim().to_lowercase();
+    if EMOTIONS.contains(&e.as_str()) {
+        e
+    } else {
+        v.fixed_emotions += 1;
+        "neutral".into()
+    }
+}
+
+fn parse_compact(raw: &str) -> Option<(Script, Validation)> {
+    let mut non_empty = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let header = non_empty.next()?;
+    let rest = if header.len() >= 5 && header[..5].eq_ignore_ascii_case("MOOD:") {
+        header[5..].trim()
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = rest.split('|').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let mut v = Validation::default();
+    let emotion = normalize_emotion(parts[0], &mut v);
+    let valence_delta = parts[1].parse::<f32>().unwrap_or(0.0);
+    let (energy_delta, label, reason) = if parts.len() == 3 {
+        (0.0, parts[2].to_string(), String::new())
+    } else {
+        let e = parts[2].parse::<f32>().unwrap_or(0.0);
+        let lbl = parts[3].to_string();
+        let rsn = parts.get(4).map(|s| s.to_string()).unwrap_or_default();
+        (e, lbl, rsn)
+    };
+    let body = non_empty.collect::<Vec<_>>().join(" ");
+    let (text, removed) = clean_tags(&body);
+    v.removed_tags.extend(removed);
+    if text.is_empty() {
+        return None;
+    }
+    Some((
+        Script {
+            lines: vec![Line { emotion, text }],
+            mood: Some(crate::persona::MoodChange {
+                valence_delta,
+                energy_delta,
+                label,
+                reason,
+            }),
+        },
+        v,
+    ))
+}
+
+/// Parses actor output (JSON or compact `MOOD:` format). On failure returns None.
+pub fn parse(raw: &str) -> Option<(Script, Validation)> {
+    let cleaned = strip_fences(raw);
+    if let Ok(mut script) = serde_json::from_str::<Script>(cleaned) {
+        let mut v = Validation::default();
+        for line in &mut script.lines {
+            let (text, removed) = clean_tags(&line.text);
+            line.text = text;
+            v.removed_tags.extend(removed);
+            line.emotion = normalize_emotion(&line.emotion, &mut v);
+        }
+        script.lines.retain(|l| !l.text.is_empty());
+        return (!script.lines.is_empty()).then_some((script, v));
+    }
+    parse_compact(cleaned)
+}
+
+/// Plain reply spoken as-is when the actor pass fails twice.
+pub fn fallback(reply: &str) -> (Script, Validation) {
+    let (text, removed) = clean_tags(reply);
+    (
+        Script { lines: vec![Line { emotion: "neutral".into(), text }], mood: None },
+        Validation { removed_tags: removed, fixed_emotions: 0, fallback: true },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_known_tags_and_drops_unknown() {
+        let (t, removed) = clean_tags("No way <laugh> that's <whisper>wild</whisper> <GASP>");
+        assert_eq!(t, "No way <laugh> that's wild <gasp>");
+        assert_eq!(removed, vec!["whisper", "/whisper"]);
+    }
+
+    #[test]
+    fn parses_fenced_json_and_fixes_emotions() {
+        let raw = "```json\n{\"lines\":[{\"emotion\":\"Excited\",\"text\":\"Hi! <chuckle>\"},{\"emotion\":\"smug\",\"text\":\"ok\"}],\
+                   \"mood\":{\"valence_delta\":0.1,\"energy_delta\":0.2,\"label\":\"playful\",\"reason\":\"fun chat\"}}\n```";
+        let (s, v) = parse(raw).unwrap();
+        assert_eq!(s.lines[0], Line { emotion: "excited".into(), text: "Hi! <chuckle>".into() });
+        assert_eq!(s.lines[1].emotion, "neutral");
+        assert_eq!(v.fixed_emotions, 1);
+        assert!(s.mood.is_some());
+    }
+
+    #[test]
+    fn bad_json_is_none_and_fallback_keeps_reply() {
+        assert!(parse("not json").is_none());
+        assert!(parse("{\"lines\":[]}").is_none());
+        let (s, v) = fallback("Sure thing <wink>");
+        assert_eq!(s.lines[0].text, "Sure thing");
+        assert!(v.fallback);
+    }
+
+    #[test]
+    fn square_tags_mapping_and_plain_text_stripping() {
+        let (t, removed) = clean_tags("[WHISPERS] secret [bogus] [pause] [unclosed");
+        assert_eq!(t, "[whispers] secret [pause] unclosed");
+        assert_eq!(removed, vec!["bogus", "["]);
+
+        let mapped = to_elevenlabs_text("Hey <laugh> <sniffle> [whispers] look <gasp> [unknown]");
+        assert_eq!(mapped, "Hey [laughs] [sighs] [whispers] look [gasps]");
+
+        assert_eq!(
+            plain_text_str("Hey <laugh> [whispers] look <gasp> [pause] here"),
+            "Hey look here"
+        );
+    }
+
+    #[test]
+    fn parses_compact_mood_header_and_tagged_speech() {
+        let raw = "MOOD: Annoyed | -0.20 | 0.10 | salty\n[sighs] Bro that joke was cooked.";
+        let (s, v) = parse(raw).unwrap();
+        assert_eq!(s.lines[0].emotion, "annoyed");
+        assert_eq!(s.lines[0].text, "[sighs] Bro that joke was cooked.");
+        assert_eq!(v.fixed_emotions, 0);
+        let m = s.mood.unwrap();
+        assert!((m.valence_delta - (-0.20)).abs() < 1e-5);
+        assert!((m.energy_delta - 0.10).abs() < 1e-5);
+        assert_eq!(m.label, "salty");
+    }
+}

@@ -1,0 +1,633 @@
+//! Semantic turn-taking and overlap operator (TypeSafe Jev `jev-1.14.0` with local fallback).
+//! Supplements acoustic VAD/transcripts; never replaces them and never logs API keys.
+
+use crate::events::{Bus, Event, OPERATOR_DECISION};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OperatorConfig {
+    pub enabled: bool,
+    /// "auto" = Jev when api_key_env is set, else local; "local" = local only; "jev" = Jev with local fallback.
+    pub backend: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: String,
+    pub timeout_ms: u64,
+    pub turn_complete_yes: f64,
+    pub turn_complete_no: f64,
+    pub addressed_yes: f64,
+    pub addressed_no: f64,
+    pub wants_floor_yes: f64,
+    pub wants_floor_no: f64,
+    pub interject_yes: f64,
+    pub comedic_yes: f64,
+    pub chime_in_cooldown_s: f64,
+    pub hold_extra_ms: u64,
+}
+
+impl Default for OperatorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            backend: "auto".into(),
+            base_url: "https://api.typesafe.ai".into(),
+            model: "jev-1.14.0".into(),
+            api_key_env: "TYPESAFE_API_KEY".into(),
+            timeout_ms: 350,
+            turn_complete_yes: 0.70,
+            turn_complete_no: 0.30,
+            addressed_yes: 0.65,
+            addressed_no: 0.30,
+            wants_floor_yes: 0.70,
+            wants_floor_no: 0.35,
+            interject_yes: 0.60,
+            comedic_yes: 0.72,
+            chime_in_cooldown_s: 25.0,
+            hold_extra_ms: 650,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OperatorState {
+    pub nova_currently_speaking: bool,
+    pub nova_current_line: String,
+    pub recent_exchange: Vec<String>,
+    pub user_utterance: String,
+    #[serde(default)]
+    pub seconds_since_nova_spoke: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct OperatorScores {
+    pub turn_complete: f64,
+    pub addressed_to_nova: f64,
+    pub comedic_opening: f64,
+    pub user_wants_floor: f64,
+    pub same_topic_interjection: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum TurnAction {
+    Ignore(&'static str),
+    ChimeIn,
+    ReplyNow,
+    WaitMore(u64),
+    DefaultGap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum OverlapAction {
+    CancelAndYield,
+    InterjectAndResume,
+    UnduckAndContinue,
+    FallbackLexical,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OperatorDecision {
+    pub source: &'static str,
+    pub model: String,
+    pub usage: Option<Value>,
+    pub scores: OperatorScores,
+    pub turn_action: TurnAction,
+    pub overlap_action: OverlapAction,
+    pub latency_ms: f64,
+    pub fallback_reason: Option<String>,
+}
+
+pub fn decide_turn(cfg: &OperatorConfig, scores: OperatorScores) -> TurnAction {
+    if scores.addressed_to_nova < cfg.addressed_no {
+        if scores.turn_complete >= cfg.turn_complete_yes
+            && scores.comedic_opening >= cfg.comedic_yes
+        {
+            return TurnAction::ChimeIn;
+        }
+        return TurnAction::Ignore("not_addressed");
+    }
+    if scores.turn_complete >= cfg.turn_complete_yes {
+        return TurnAction::ReplyNow;
+    }
+    if scores.turn_complete <= cfg.turn_complete_no {
+        return TurnAction::WaitMore(cfg.hold_extra_ms);
+    }
+    TurnAction::DefaultGap
+}
+
+pub fn decide_overlap(cfg: &OperatorConfig, scores: OperatorScores) -> OverlapAction {
+    if scores.user_wants_floor >= cfg.wants_floor_yes {
+        if scores.same_topic_interjection >= cfg.interject_yes {
+            return OverlapAction::InterjectAndResume;
+        }
+        return OverlapAction::CancelAndYield;
+    }
+    if scores.user_wants_floor <= cfg.wants_floor_no {
+        return OverlapAction::UnduckAndContinue;
+    }
+    OverlapAction::FallbackLexical
+}
+
+const TRAILING_INCOMPLETE: [&str; 13] = [
+    "and", "but", "because", "so", "or", "if", "like", "um", "uh", "that", "to", "the", "a",
+];
+const KNOWN_COMPLETE_SHORT: [&str; 28] = [
+    "yes", "yeah", "yep", "no", "nope", "ok", "okay", "sure", "thanks", "thank you", "hi", "hey", "hello",
+    "bye", "good", "nice", "cool", "wait", "stop", "hold on", "please", "sorry", "what", "why", "who",
+    "when", "where", "how",
+];
+const STOP_WORDS: [&str; 4] = ["wait", "stop", "no", "but"];
+const HARD_STOP_WORDS: [&str; 10] = [
+    "wait", "stop", "no", "shut", "nevermind", "anyway", "forget", "wrong", "switch", "change",
+];
+const BACKCHANNELS: [&str; 17] = [
+    "yeah", "mm", "uh-huh", "ok", "okay", "right", "nice", "haha", "wow", "mhm", "thanks", "lol", "lmao",
+    "true", "real", "yep", "yup",
+];
+
+fn clean_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'').to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
+    let trimmed = state.user_utterance.trim();
+    let words = clean_words(trimmed);
+    let joined = words.join(" ");
+
+    let turn_complete = if trimmed.ends_with(['?', '.', '!']) {
+        0.85
+    } else if words.last().is_some_and(|w| TRAILING_INCOMPLETE.contains(&w.as_str())) {
+        0.20
+    } else if words.len() >= 4 {
+        0.85
+    } else if (1..=2).contains(&words.len()) {
+        if KNOWN_COMPLETE_SHORT.contains(&joined.as_str()) {
+            0.85
+        } else {
+            0.35
+        }
+    } else {
+        0.50
+    };
+
+    let has_stop = words.iter().any(|w| STOP_WORDS.contains(&w.as_str()))
+        || joined.contains("hold on")
+        || joined.contains("hang on");
+    let non_backchannels = words.iter().filter(|w| !BACKCHANNELS.contains(&w.as_str())).count();
+    let user_wants_floor = if has_stop || non_backchannels >= 2 {
+        0.85
+    } else if joined == "thank you" || (words.len() == 1 && BACKCHANNELS.contains(&words[0].as_str())) {
+        0.15
+    } else {
+        0.50
+    };
+
+    let has_hard_stop = words.iter().any(|w| HARD_STOP_WORDS.contains(&w.as_str()))
+        || joined.contains("hold on")
+        || joined.contains("hang on")
+        || joined.contains("never mind")
+        || joined.contains("new topic");
+    let same_topic_interjection = if user_wants_floor >= 0.70 {
+        if !has_hard_stop && words.len() <= 7 { 0.80 } else { 0.15 }
+    } else {
+        0.0
+    };
+
+    let names_nova = words.iter().any(|w| w == "nova");
+    let direct_pronoun_or_greeting = words.iter().any(|w| {
+        matches!(w.as_str(), "you" | "your" | "you're" | "hi" | "hey" | "hello")
+    });
+    let active_exchange = state.seconds_since_nova_spoke.is_some_and(|s| s <= 25.0);
+    let addressed_to_nova = if names_nova {
+        0.95
+    } else if active_exchange || direct_pronoun_or_greeting {
+        0.75
+    } else {
+        0.20
+    };
+
+    let comedic_cue = words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "whiffed" | "choked" | "exploded" | "threw" | "oops" | "wtf" | "unlucky"
+        )
+    }) || joined.contains("no way")
+        || joined.contains("skill issue")
+        || joined.contains("i'm dead")
+        || (trimmed.ends_with('!') && words.len() >= 4);
+    let comedic_opening = if addressed_to_nova < 0.30 && turn_complete >= 0.70 && comedic_cue {
+        0.78
+    } else {
+        0.15
+    };
+
+    OperatorScores {
+        turn_complete,
+        addressed_to_nova,
+        comedic_opening,
+        user_wants_floor,
+        same_topic_interjection,
+    }
+}
+
+pub struct Operator {
+    cfg: OperatorConfig,
+    api_key: Option<String>,
+    http: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct SystemOneResp {
+    model: Option<String>,
+    #[serde(default)]
+    answers: HashMap<String, NoulAnswer>,
+    usage: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NoulAnswer {
+    noul: Option<f64>,
+}
+
+impl Operator {
+    pub fn from_config(cfg: OperatorConfig) -> Self {
+        let api_key = if cfg.backend != "local" && !cfg.api_key_env.trim().is_empty() {
+            crate::config::env_var(&cfg.api_key_env)
+        } else {
+            None
+        };
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(cfg.timeout_ms.max(1) + 50))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { cfg, api_key, http }
+    }
+
+    pub fn config(&self) -> &OperatorConfig {
+        &self.cfg
+    }
+
+    pub fn build_request_body(&self, state: &OperatorState) -> Value {
+        let mut recent = state.recent_exchange.clone();
+        if recent.len() > 3 {
+            recent = recent[recent.len() - 3..].to_vec();
+        }
+        let minimal = OperatorState {
+            nova_currently_speaking: state.nova_currently_speaking,
+            nova_current_line: state.nova_current_line.clone(),
+            recent_exchange: recent,
+            user_utterance: state.user_utterance.clone(),
+            seconds_since_nova_spoke: state.seconds_since_nova_spoke,
+        };
+        json!({
+            "model": self.cfg.model,
+            "state": minimal,
+            "questions": {
+                "turn_complete": {
+                    "type": "noul",
+                    "instructions": "Has the speaker in `user_utterance` finished expressing a complete thought or question?",
+                    "criteria": {
+                        "true": "The speaker completed a statement, question or reaction.",
+                        "false": "The speaker stopped mid-clause, trailed off after a conjunction or filler word, or is still mid-sentence."
+                    }
+                },
+                "addressed_to_nova": {
+                    "type": "noul",
+                    "instructions": "Is `user_utterance` directed at Nova rather than at friends on voice chat, teammates, or read aloud from something?",
+                    "criteria": {
+                        "true": "The speaker names Nova, asks Nova a question, or directly continues an active back-and-forth with Nova (check `seconds_since_nova_spoke` and `recent_exchange`).",
+                        "false": "The speaker is talking to friends in voice chat (Mumble/Discord), making game callouts, muttering to themselves, or reading unrelated text."
+                    }
+                },
+                "comedic_opening": {
+                    "type": "noul",
+                    "instructions": "Even if `user_utterance` is NOT directed at Nova, is this a clear, natural comedic opening where a brief, punchy one-line quip or roast from Nova would genuinely land?",
+                    "criteria": {
+                        "true": "A funny blunder, roastable brag, absurd statement, or awkward moment where one quick joke lands.",
+                        "false": "Routine side-talk, callouts, logistics, mumbles, or serious chat where jumping in uninvited would be annoying."
+                    }
+                },
+                "user_wants_floor": {
+                    "type": "noul",
+                    "instructions": "Does the speaker in `user_utterance` want Nova to stop talking and let them speak?",
+                    "criteria": {
+                        "true": "The speaker asks a new question, disagrees, corrects Nova, or asks Nova to wait or stop.",
+                        "false": "The speaker gives a brief listener reaction such as yeah, uh-huh, nice, or laughs while Nova finishes `nova_current_line`."
+                    }
+                },
+                "same_topic_interjection": {
+                    "type": "noul",
+                    "instructions": "If the speaker interrupted Nova, is `user_utterance` a brief reaction, laugh, or banter quip on `nova_current_line` rather than telling Nova to stop or changing topics?",
+                    "criteria": {
+                        "true": "Brief same-topic banter, laugh, or quip where Nova should react and then finish her cut-off thought.",
+                        "false": "Explicit stop, correction, or topic change where Nova should drop her previous line."
+                    }
+                }
+            }
+        })
+    }
+
+    async fn call_jev(&self, state: &OperatorState, key: &str) -> Result<(OperatorScores, String, Option<Value>)> {
+        let url = format!("{}/v1/systemone", self.cfg.base_url.trim_end_matches('/'));
+        let body = self.build_request_body(state);
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+            .await
+            .context("sending systemone request")?;
+        let status = resp.status();
+        let parsed: SystemOneResp = resp.json().await.context("parsing systemone response")?;
+        if !status.is_success() {
+            bail!("systemone returned {status}");
+        }
+        let get = |k: &str| {
+            parsed
+                .answers
+                .get(k)
+                .and_then(|a| a.noul)
+                .ok_or_else(|| anyhow!("missing noul answer for {k}"))
+        };
+        let scores = OperatorScores {
+            turn_complete: get("turn_complete")?,
+            addressed_to_nova: get("addressed_to_nova")?,
+            comedic_opening: parsed.answers.get("comedic_opening").and_then(|a| a.noul).unwrap_or(0.0),
+            user_wants_floor: get("user_wants_floor")?,
+            same_topic_interjection: parsed.answers.get("same_topic_interjection").and_then(|a| a.noul).unwrap_or(0.0),
+        };
+        let model = parsed.model.unwrap_or_else(|| self.cfg.model.clone());
+        Ok((scores, model, parsed.usage))
+    }
+
+    pub async fn evaluate(&self, state: &OperatorState, bus: &Bus) -> OperatorDecision {
+        let start = Instant::now();
+        let wants_jev = self.cfg.backend == "jev" || (self.cfg.backend == "auto" && self.api_key.is_some());
+        let (source, model, usage, scores, fallback_reason) = if wants_jev {
+            if let Some(key) = &self.api_key {
+                let deadline = Duration::from_millis(self.cfg.timeout_ms.max(1));
+                match tokio::time::timeout(deadline, self.call_jev(state, key)).await {
+                    Ok(Ok((sc, model, usage))) => ("jev", model, usage, sc, None),
+                    Ok(Err(e)) => ("local", "local".into(), None, local_evaluate(state), Some(format!("{e:#}"))),
+                    Err(_) => ("local", "local".into(), None, local_evaluate(state), Some("timeout".into())),
+                }
+            } else {
+                ("local", "local".into(), None, local_evaluate(state), Some("missing api key".into()))
+            }
+        } else {
+            ("local", "local".into(), None, local_evaluate(state), None)
+        };
+
+        let turn_action = decide_turn(&self.cfg, scores);
+        let overlap_action = decide_overlap(&self.cfg, scores);
+        let action_label = if state.nova_currently_speaking {
+            json!(overlap_action)
+        } else {
+            json!(turn_action)
+        };
+        let latency_ms = (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+
+        bus.publish(Event::new(
+            OPERATOR_DECISION,
+            json!({
+                "source": source,
+                "model": model,
+                "usage": usage,
+                "scores": scores,
+                "action": action_label,
+                "latency_ms": latency_ms,
+                "fallback_reason": fallback_reason,
+            }),
+        ));
+
+        OperatorDecision {
+            source,
+            model,
+            usage,
+            scores,
+            turn_action,
+            overlap_action,
+            latency_ms,
+            fallback_reason,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn st(utterance: &str, speaking: bool) -> OperatorState {
+        OperatorState {
+            nova_currently_speaking: speaking,
+            nova_current_line: "I was just explaining the pipeline.".into(),
+            recent_exchange: vec!["Them: hi".into(), "Nova: hello!".into()],
+            user_utterance: utterance.into(),
+            seconds_since_nova_spoke: Some(3.0),
+        }
+    }
+
+    #[test]
+    fn truth_tables_cover_every_band() {
+        let cfg = OperatorConfig::default();
+
+        // Turn table
+        assert_eq!(
+            decide_turn(&cfg, OperatorScores { turn_complete: 0.9, addressed_to_nova: 0.2, comedic_opening: 0.2, user_wants_floor: 0.1, same_topic_interjection: 0.0 }),
+            TurnAction::Ignore("not_addressed")
+        );
+        assert_eq!(
+            decide_turn(&cfg, OperatorScores { turn_complete: 0.9, addressed_to_nova: 0.2, comedic_opening: 0.80, user_wants_floor: 0.1, same_topic_interjection: 0.0 }),
+            TurnAction::ChimeIn
+        );
+        assert_eq!(
+            decide_turn(&cfg, OperatorScores { turn_complete: 0.70, addressed_to_nova: 0.30, comedic_opening: 0.0, user_wants_floor: 0.1, same_topic_interjection: 0.0 }),
+            TurnAction::ReplyNow
+        );
+        assert_eq!(
+            decide_turn(&cfg, OperatorScores { turn_complete: 0.30, addressed_to_nova: 0.85, comedic_opening: 0.0, user_wants_floor: 0.1, same_topic_interjection: 0.0 }),
+            TurnAction::WaitMore(cfg.hold_extra_ms)
+        );
+        assert_eq!(
+            decide_turn(&cfg, OperatorScores { turn_complete: 0.50, addressed_to_nova: 0.85, comedic_opening: 0.0, user_wants_floor: 0.1, same_topic_interjection: 0.0 }),
+            TurnAction::DefaultGap
+        );
+
+        // Overlap table (low addressed never cancels by itself)
+        assert_eq!(
+            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.70, same_topic_interjection: 0.20 }),
+            OverlapAction::CancelAndYield
+        );
+        assert_eq!(
+            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.70, same_topic_interjection: 0.60 }),
+            OverlapAction::InterjectAndResume
+        );
+        assert_eq!(
+            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.35, same_topic_interjection: 0.0 }),
+            OverlapAction::UnduckAndContinue
+        );
+        assert_eq!(
+            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.50, same_topic_interjection: 0.0 }),
+            OverlapAction::FallbackLexical
+        );
+    }
+
+    #[test]
+    fn local_operator_separates_mumble_sidetalk_from_comedic_opening() {
+        let cfg = OperatorConfig::default();
+        let mut side = st("push mid bro he is low", false);
+        side.seconds_since_nova_spoke = Some(60.0);
+        assert_eq!(decide_turn(&cfg, local_evaluate(&side)), TurnAction::Ignore("not_addressed"));
+
+        let mut blunder = st("no way i just whiffed that point blank", false);
+        blunder.seconds_since_nova_spoke = Some(60.0);
+        assert_eq!(decide_turn(&cfg, local_evaluate(&blunder)), TurnAction::ChimeIn);
+    }
+
+    #[test]
+    fn interject_and_resume_separates_banter_from_hard_stop_and_backchannel() {
+        let cfg = OperatorConfig::default();
+        assert_eq!(decide_overlap(&cfg, local_evaluate(&st("not bad, right?", true))), OverlapAction::InterjectAndResume);
+        assert_eq!(decide_overlap(&cfg, local_evaluate(&st("wait, stop", true))), OverlapAction::CancelAndYield);
+        assert_eq!(decide_overlap(&cfg, local_evaluate(&st("haha", true))), OverlapAction::UnduckAndContinue);
+    }
+
+    #[test]
+    fn local_operator_trailing_word_and_barge_in_rules() {
+        let cfg = OperatorConfig::default();
+
+        let trailing = local_evaluate(&st("so what do you think about because", false));
+        assert_eq!(decide_turn(&cfg, trailing), TurnAction::WaitMore(cfg.hold_extra_ms));
+
+        let complete = local_evaluate(&st("what do you think about rust?", false));
+        assert_eq!(decide_turn(&cfg, complete), TurnAction::ReplyNow);
+
+        let backchannel = local_evaluate(&st("yeah", true));
+        assert_eq!(decide_overlap(&cfg, backchannel), OverlapAction::UnduckAndContinue);
+
+        let interrupt = local_evaluate(&st("wait, stop", true));
+        assert_eq!(decide_overlap(&cfg, interrupt), OverlapAction::CancelAndYield);
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = vec![0u8; 8192];
+        let mut total = 0usize;
+        loop {
+            let n = stream.read(&mut buf[total..]).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+            let text = String::from_utf8_lossy(&buf[..total]);
+            if let Some(hdr_end) = text.find("\r\n\r\n") {
+                let headers = &text[..hdr_end];
+                let cl = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+                    })
+                    .unwrap_or(0);
+                if total >= hdr_end + 4 + cl {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf[..total]).to_string()
+    }
+
+    #[tokio::test]
+    async fn mock_jev_single_batched_post_and_event_fields() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_cap = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rc = req_cap.clone();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut sock).await;
+            rc.lock().unwrap().push(req);
+            let body = r#"{"model":"jev-1.14.0","answers":{"turn_complete":{"type":"noul","noul":0.91},"addressed_to_nova":{"type":"noul","noul":0.88},"user_wants_floor":{"type":"noul","noul":0.12}},"usage":{"input_tokens":42,"output_tokens":0}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let cfg = OperatorConfig {
+            backend: "jev".into(),
+            base_url: format!("http://{addr}"),
+            model: "jev-1.14.0".into(),
+            ..Default::default()
+        };
+        let op = Operator { cfg, api_key: Some("secret-test-key".into()), http: reqwest::Client::new() };
+        let bus = Bus::new();
+        let mut rx = bus.subscribe();
+
+        let dec = op.evaluate(&st("sounds cool, keep going", false), &bus).await;
+        assert_eq!(dec.source, "jev");
+        assert_eq!(dec.model, "jev-1.14.0");
+        assert_eq!(dec.turn_action, TurnAction::ReplyNow);
+
+        let raw_reqs = req_cap.lock().unwrap();
+        assert_eq!(raw_reqs.len(), 1);
+        let raw = &raw_reqs[0];
+        assert!(raw.starts_with("POST /v1/systemone "));
+        assert!(raw.to_ascii_lowercase().contains("authorization: bearer secret-test-key"));
+        let (_, json_str) = raw.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(json_str).unwrap();
+        assert_eq!(body["model"], "jev-1.14.0");
+        assert_eq!(body["questions"]["turn_complete"]["type"], "noul");
+        assert_eq!(body["questions"]["addressed_to_nova"]["type"], "noul");
+        assert_eq!(body["questions"]["comedic_opening"]["type"], "noul");
+        assert_eq!(body["questions"]["user_wants_floor"]["type"], "noul");
+        assert_eq!(body["questions"]["same_topic_interjection"]["type"], "noul");
+
+        let ev = rx.recv().await.unwrap();
+        assert_eq!(ev.kind, OPERATOR_DECISION);
+        assert_eq!(ev.data["source"], "jev");
+        assert_eq!(ev.data["model"], "jev-1.14.0");
+        assert_eq!(ev.data["usage"]["input_tokens"], 42);
+        assert!(!ev.data.to_string().contains("secret-test-key"));
+    }
+
+    #[tokio::test]
+    async fn timeout_falls_back_to_local_without_delaying() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let _ = read_http_request(&mut sock).await;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+        });
+
+        let cfg = OperatorConfig {
+            backend: "jev".into(),
+            base_url: format!("http://{addr}"),
+            timeout_ms: 150,
+            ..Default::default()
+        };
+        let op = Operator { cfg, api_key: Some("k".into()), http: reqwest::Client::new() };
+        let bus = Bus::new();
+        let t0 = Instant::now();
+        let dec = op.evaluate(&st("so what do you think about because", false), &bus).await;
+        let elapsed = t0.elapsed();
+        assert_eq!(dec.source, "local");
+        assert_eq!(dec.fallback_reason.as_deref(), Some("timeout"));
+        assert_eq!(dec.turn_action, TurnAction::WaitMore(650));
+        assert!(elapsed < Duration::from_millis(300), "took {elapsed:?}");
+    }
+}

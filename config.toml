@@ -1,0 +1,138 @@
+# AI VTuber harness config. Secrets never go here: they come from environment variables.
+
+[audio]
+# PipeWire source name; leave empty for the system default mic.
+# List them with: cargo run --release --bin listen -- --list-mics
+device = ""
+sample_rate = 16000
+frame_samples = 512   # 32 ms at 16 kHz (what Silero VAD expects)
+record_session = true # keep runs/<session>/session.wav for replay and tuning
+
+[vad]
+start_prob = 0.5      # speech probability that counts as talking
+end_prob = 0.35       # below this counts as silence
+start_frames = 3      # this many speech frames in a row starts an utterance (~96 ms)
+speaking_start_prob = 0.75   # stricter speech probability while Nova is speaking (rejects speaker bleed)
+speaking_start_frames = 6    # consecutive loud frames needed to barge in while Nova speaks (~192 ms)
+end_ms = 700          # this much silence ends it
+preroll_ms = 300      # audio kept from just before the start, so first words aren't cut
+max_utterance_s = 30  # Whisper works on 30 s windows; longer talk is split
+tail_keep_ms = 250    # silence kept at the end; the rest is trimmed before Whisper
+min_speech_frames = 4 # fewer confident speech frames = noise (cough, scratch); not transcribed
+min_peak = 0.014      # reject near-silent room clicks (-37 dBFS) before Whisper
+
+[asr]
+model_path = "models/ggml-large-v3-turbo-q5_0.bin"   # get it with scripts/fetch-models.sh large-v3-turbo-q5_0
+partial_interval_s = 0.3   # GPU transcribes in ~0.2 s, so live text can refresh fast
+threads = 8
+final_beam_size = 5   # final pass compares 5 candidates; partials use the fastest guess
+normalize_audio = true
+initial_prompt = "Nova, an AI VTuber built in Rust. Hey Nova, are you here? Tell me how you are feeling. Voice, model, gamer, stream, chat."
+
+[ui]
+port = 8765           # the window is served on 127.0.0.1 only
+
+[llm]
+# Default: local llama-server (Qwen4-35B-A3B-Uncensored Q4_K_M on RX 9070 XT).
+# Start it with: scripts/start-local-brain.sh chat|vr|status|stop
+# backend = "api": any OpenAI-compatible API; localhost/127.0.0.1 needs no key.
+# backend = "codex-cli": optional CLI fallback (see commented lines below).
+backend = "api"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen4-35b-a3b-uncensored"
+api_key_env = ""
+reasoning_effort = "low"  # speaker: fast micro-thinking (<20 words); thinker overrides to [brain] thinker_effort
+temperature = 0.8
+max_tokens = 260
+timeout_s = 30
+# Codex CLI fallback:
+# backend = "codex-cli"
+# base_url = "https://api.x.ai/v1"
+# model = "gpt-6.3-astra"
+# api_key_env = "XAI_API_KEY"
+# reasoning_effort = "low"
+
+[brain]
+enabled = true
+memory_db = "data/memory.db"     # Turso file, git-ignored
+persona_path = "persona/actor.md" # re-read every turn
+skills_dir = "skills"
+turn_gap_ms = 600          # wait after your last sentence in case you keep talking
+recent_turns = 12          # chat history sent each turn
+k_facts = 6                # remembered facts retrieved per turn
+k_past_turns = 2           # lines from earlier sessions retrieved per turn
+max_memory_distance = 0.38 # cosine distance cut-off (tight so unrelated past turns stay out)
+max_skills = 2
+min_skill_similarity = 0.72  # measured: real matches 0.75-1.0, small talk up to 0.69
+fact_merge_distance = 0.08 # a new fact this close to an old one replaces it
+thinker_effort = "off"     # disable reasoning on single-GPU local llama-server so Thinker never starves Speaker
+proactive = true           # may speak on its own after a silence (once, then waits for you)
+idle_s = 25                # silence before the thinker considers saying something
+proactive_cooldown_s = 90  # minimum gap between things it says on its own
+summarize_every_turns = 16 # turns between automatic episode summaries
+
+[mood]
+baseline_valence = 0.05    # -1 unhappy .. 1 happy (chill baseline so negative hits cross < 0 right away)
+baseline_energy = 0.55     # 0 calm .. 1 excited
+baseline_label = "chill"
+half_life_s = 600          # mood drifts halfway back to baseline every 10 min
+max_step = 0.24            # responsive mood swings on roasts, complaints, or hype
+
+[computer]
+enabled = true
+backend = "dry-run"
+allow_tier2_bridges = false
+allow_targets = []
+allow_tier3_input = false
+allow_windows = []
+
+[avatar]
+enabled = true
+backend = "dry-run"
+osc_addr = "127.0.0.1:9000"
+
+[voice]
+enabled = true
+backend = "elevenlabs"
+api_key_env = "ELEVENLABS_API_KEY"
+# Hot-swappable while listen is running (./scripts/swap-voice.sh [emma|chloe|sakura|nya|list])
+# emma   = khRJR4biCazcMtaSblGC (Emma - Natural UGC Storyteller)
+# chloe  = 1RgOAZT1cscKjTFOVVW6 (Chloe - Bright, Relatable)
+# sakura = Mre81FT5WrNgC4rax2Lu (Sakura - Clear, Warm, Japanese, narrator)
+# nya    = himC1tMkC8kwMzzibjH2 (Nya - Warm, Smooth)
+voice_id = "Mre81FT5WrNgC4rax2Lu"
+model_id = "eleven_v4_turbo"
+sample_rate = 24000
+sink = ""
+filler_after_ms = 2800
+filler_cooldown_s = 45.0
+speaker_timeout_s = 10
+
+[operator]
+enabled = true
+backend = "auto"           # auto = Jev if TYPESAFE_API_KEY is set else local; local = local only; jev = Jev with local fallback
+base_url = "https://api.typesafe.ai"
+model = "jev-1.14.0"       # pinned version (never jev-latest)
+api_key_env = "TYPESAFE_API_KEY"
+timeout_ms = 350
+turn_complete_yes = 0.70
+turn_complete_no = 0.30
+addressed_yes = 0.65
+addressed_no = 0.30
+wants_floor_yes = 0.70
+wants_floor_no = 0.35
+interject_yes = 0.60
+comedic_yes = 0.72
+chime_in_cooldown_s = 25.0
+hold_extra_ms = 650
+
+[safety]
+enabled = true
+blocked_terms = []
+replacement = "Filtered."
+
+[audit]
+enabled = false
+db_path = "data/audit.db"
+freshness_ttl_s = 45.0
+label_retention_days = 30
