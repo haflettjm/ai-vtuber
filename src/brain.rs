@@ -109,6 +109,8 @@ struct InterruptedSpeech {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Board {
+    /// Session ID that owns this working-memory board; stale boards from prior sessions are ignored.
+    pub session: String,
     /// What the AI wants out of this conversation right now.
     pub goal: String,
     pub why: String,
@@ -699,7 +701,6 @@ impl Brain {
             };
             match e.kind.as_str() {
                 VOICE_START => {
-                    self.think_cancel.cancel();
                     self.user_speaking.store(true, Ordering::Relaxed);
                     if self.speaking_audio.load(Ordering::Relaxed) {
                         self.ducked.store(true, Ordering::Relaxed);
@@ -847,7 +848,6 @@ impl Brain {
                     }
                 }
                 TYPED_TEXT => {
-                    self.think_cancel.cancel();
                     self.resume_on_cancel.store(false, Ordering::Relaxed);
                     *self.interrupted_speech.lock().unwrap() = None;
                     if self.speaking_audio.load(Ordering::Relaxed) {
@@ -874,7 +874,10 @@ impl Brain {
                         let _ = self.avatar.emergency_stop().await;
                     }
                 }
-                SESSION_END => break,
+                SESSION_END => {
+                    self.think_cancel.cancel();
+                    break;
+                }
                 _ => {}
             }
         }
@@ -934,6 +937,7 @@ impl Brain {
             return None;
         }
         let item = board.queue.remove(idx);
+        board.session = self.session.clone();
         let _ = self.mem.set_state("board", &serde_json::to_string(&board).unwrap_or_default()).await;
         self.touch();
         Some(item.what)
@@ -984,7 +988,10 @@ impl Brain {
 
     async fn board(&self) -> Board {
         match self.mem.get_state("board").await {
-            Ok(Some(j)) => serde_json::from_str(&j).unwrap_or_default(),
+            Ok(Some(j)) => serde_json::from_str::<Board>(&j)
+                .ok()
+                .filter(|b| b.session == self.session)
+                .unwrap_or_default(),
             _ => Board::default(),
         }
     }
@@ -1007,7 +1014,7 @@ impl Brain {
             .into_iter()
             .filter(|o| o.distance <= max_d)
             .collect();
-        let episode = self.mem.recent_episodes(&self.session, 1).await?.into_iter().next();
+        let episode = self.mem.recent_episodes("", 1).await?.into_iter().next();
         let goals = self.mem.active_goals(5).await?;
         Ok(PromptContext { opinions, episode, goals, delivery_hint: mood.delivery_hint() })
     }
@@ -1159,10 +1166,11 @@ impl Brain {
             self.mem.search_facts(&emb, self.cfg.k_facts).await?.into_iter().filter(|h| h.distance <= max_d).collect();
         let past: Vec<Hit> = self
             .mem
-            .search_turns(&emb, self.cfg.k_past_turns, &self.session)
+            .search_turns(&emb, self.cfg.k_past_turns.saturating_mul(3), &self.session)
             .await?
             .into_iter()
-            .filter(|h| h.distance <= max_d)
+            .filter(|h| h.distance <= max_d && h.text.split_whitespace().count() >= 6)
+            .take(self.cfg.k_past_turns.max(0) as usize)
             .collect();
         let recent = self.mem.recent(&self.session, self.cfg.recent_turns).await?;
         let persona = load_persona(std::path::Path::new(&self.cfg.persona_path));
@@ -1713,13 +1721,16 @@ impl Brain {
         let msgs = vec![Msg::system(thinker_system(&persona, &ctx)), Msg::user(user)];
         let r = tokio::select! {
             res = self.thinker.chat(msgs, true) => res?,
-            _ = self.think_cancel.cancelled() => return Ok(()),
-            _ = self.cancel.cancelled() => return Ok(()),
+            _ = self.think_cancel.cancelled() => {
+                self.think_state.lock().unwrap().pending_after_exchange = true;
+                return Ok(());
+            }
         };
         let thought: Thought = serde_json::from_str(&extract_json(&r.text).unwrap_or(r.text.clone()))
             .map_err(|e| anyhow::anyhow!("thinker returned unreadable JSON: {e}"))?;
 
         let mut nb = board.clone();
+        nb.session = self.session.clone();
         if !thought.goal.trim().is_empty() {
             nb.goal = thought.goal.trim().to_string();
             nb.why = thought.why.trim().to_string();
@@ -1935,6 +1946,18 @@ pub fn plain_text(s: &Script) -> String {
     plain_text_str(&joined)
 }
 
+fn format_age(secs: f64) -> String {
+    if secs < 60.0 {
+        "just now".into()
+    } else if secs < 3600.0 {
+        format!("{}m ago", (secs / 60.0).round() as u64)
+    } else if secs < 86_400.0 {
+        format!("{}h ago", (secs / 3600.0).round() as u64)
+    } else {
+        format!("{}d ago", (secs / 86_400.0).round() as u64)
+    }
+}
+
 fn speaker_system(
     persona: &str,
     mood: &Mood,
@@ -1996,10 +2019,12 @@ fn speaker_system(
         facts.iter().for_each(|h| s.push_str(&format!("- {}\n", h.text)));
     }
     if !past.is_empty() {
-        s.push_str("\n## From earlier conversations (only if relevant)\n");
+        let now = wall();
+        s.push_str("\n## Recalled from previous sessions (background memory only, NOT said in this call)\n");
         past.iter().for_each(|h| {
             let who = if h.speaker.as_deref() == Some("ai") { "you said" } else { "they said" };
-            s.push_str(&format!("- {who}: {}\n", h.text));
+            let age = h.wall.map(|w| format_age((now - w).max(0.0))).unwrap_or_else(|| "earlier".into());
+            s.push_str(&format!("- ({age}) {who}: \"{}\"\n", h.text));
         });
     }
     append_cognitive_context(&mut s, ctx);
@@ -2955,5 +2980,75 @@ mod tests {
         assert_eq!(dec3.data["action"], "ChimeIn");
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(speaker_calls.load(Ordering::Relaxed), 1, "cooldown should block second chime-in");
+    }
+
+    #[tokio::test]
+    async fn stale_board_from_prior_session_is_discarded_and_thinker_survives_turn_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
+        let skills = dir.path().join("skills");
+        std::fs::create_dir(&skills).unwrap();
+
+        let stale = Board {
+            session: "s0".into(),
+            goal: "stale s0 hook".into(),
+            queue: vec![Intention { what: "stale push".into(), urgency: "soon".into() }],
+            ..Default::default()
+        };
+        mem.set_state("board", &serde_json::to_string(&stale).unwrap()).await.unwrap();
+
+        let emb_short = FakeEmbed.embed("Hey how is the Rust voice engine").unwrap();
+        mem.add_turn("s0", "user", "I want to do something.", None, Some(&emb_short)).await.unwrap();
+        mem.add_turn(
+            "s0",
+            "user",
+            "We built a custom Rust voice engine on Vulkan.",
+            None,
+            Some(&emb_short),
+        )
+        .await
+        .unwrap();
+
+        let prompts = Arc::new(Mutex::new(vec![]));
+        let p2 = prompts.clone();
+        let speaker = FakeLlm(move |msgs: &[Msg], _| {
+            p2.lock().unwrap().push(msgs[0].content.clone());
+            "MOOD: chill | 0.0 | 0.0 | chill\nEngine is humming nicely.".into()
+        });
+        let thinker = FakeLlm(|_, _| json!({"goal": "chat about rust", "why": "fresh session"}).to_string());
+        let bus = Bus::new();
+        let mut rx = bus.subscribe();
+        let brain = Brain::new(
+            BrainConfig {
+                turn_gap_ms: 10,
+                proactive: false,
+                skills_dir: skills.to_str().unwrap().into(),
+                ..Default::default()
+            },
+            MoodConfig::default(),
+            Arc::new(speaker),
+            Arc::new(thinker),
+            Arc::new(FakeEmbed),
+            mem.clone(),
+            "s1".into(),
+            bus.clone(),
+        );
+        // Simulate left-over turn cancel from Stop/barge-in before any turn in s1.
+        brain.cancel_active_turn("ui_interrupt");
+
+        tokio::spawn(brain.run(bus.subscribe()));
+        bus.publish(Event::new(TYPED_TEXT, json!({"text": "Hey how is the Rust voice engine"})));
+        wait_for(&mut rx, REPLY).await;
+
+        let sp = prompts.lock().unwrap().last().unwrap().clone();
+        assert!(!sp.contains("stale s0 hook"), "stale board leaked: {sp}");
+        assert!(!sp.contains("I want to do something."), "short fragment leaked: {sp}");
+        assert!(sp.contains("Recalled from previous sessions"), "missing background header: {sp}");
+        assert!(sp.contains("We built a custom Rust voice engine on Vulkan."), "missing full recalled turn: {sp}");
+
+        wait_for(&mut rx, THOUGHT).await;
+        let saved: Board = serde_json::from_str(&mem.get_state("board").await.unwrap().unwrap()).unwrap();
+        assert_eq!(saved.session, "s1");
+        assert_eq!(saved.goal, "chat about rust");
     }
 }

@@ -80,6 +80,8 @@ pub struct Hit {
     /// Cosine distance (0 = identical meaning).
     pub distance: f64,
     pub speaker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall: Option<f64>,
 }
 
 pub struct Memory {
@@ -232,7 +234,7 @@ impl Memory {
     pub async fn search_turns(&self, emb: &[f32], k: i64, exclude_session: &str) -> Result<Vec<Hit>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, text, vector_distance_cos(emb, vector32(?1)) AS d, speaker FROM turns
+            "SELECT id, text, vector_distance_cos(emb, vector32(?1)) AS d, speaker, wall FROM turns
              WHERE emb IS NOT NULL AND session != ?2 ORDER BY d LIMIT ?3",
             (vec_lit(emb), exclude_session, k),
         ).await.map_err(e)?;
@@ -256,6 +258,7 @@ impl Memory {
                 text: as_text(&r.get_value(1).map_err(e)?),
                 distance: as_f64(&r.get_value(2).map_err(e)?),
                 speaker: with_speaker.then(|| r.get_value(3).map(|v| as_text(&v)).unwrap_or_default()),
+                wall: with_speaker.then(|| r.get_value(4).ok().map(|v| as_f64(&v))).flatten(),
             });
         }
         Ok(out)
