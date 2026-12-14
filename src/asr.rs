@@ -193,6 +193,7 @@ pub struct Transcriber {
     interval: Duration,
     final_beam: i32,
     bus: Bus,
+    speaker_registry: Option<Arc<crate::speaker_id::SpeakerRegistry>>,
 }
 
 impl Transcriber {
@@ -224,7 +225,12 @@ impl Transcriber {
             interval: Duration::from_secs_f32(cfg.partial_interval_s),
             final_beam: cfg.final_beam_size,
             bus,
+            speaker_registry: None,
         }
+    }
+
+    pub fn set_speaker_registry(&mut self, reg: Arc<crate::speaker_id::SpeakerRegistry>) {
+        self.speaker_registry = Some(reg);
     }
 
     fn submit(jobs: &std::sync::mpsc::Sender<Job>, audio: Vec<f32>, beam: i32) -> oneshot::Receiver<(Result<Transcript>, Timing)> {
@@ -272,25 +278,50 @@ impl Transcriber {
     pub fn voice_end(&mut self, uid: u64, audio: Vec<f32>) -> JoinHandle<()> {
         self.stop_partials();
         self.finished_uid.fetch_max(uid, Ordering::SeqCst);
-        let (jobs, bus, beam) = (self.jobs.clone(), self.bus.clone(), self.final_beam);
+        let (jobs, bus, beam, reg) = (
+            self.jobs.clone(),
+            self.bus.clone(),
+            self.final_beam,
+            self.speaker_registry.clone(),
+        );
         tokio::spawn(async move {
             let audio_s = audio.len() as f64 / RATE;
             if audio_s < MIN_AUDIO_S {
                 bus.publish(Event::new(VOICE_DISCARD, json!({"utterance_id": uid, "reason": "short"})));
                 return;
             }
-            let Ok((result, t)) = Self::submit(&jobs, audio, beam).await else { return };
+            let pcm_for_id = reg.as_ref().map(|_| audio.clone());
+            let id_fut = async move {
+                if let (Some(r), Some(pcm)) = (reg, pcm_for_id) {
+                    tokio::task::spawn_blocking(move || r.identify_mic(&pcm))
+                        .await
+                        .ok()
+                } else {
+                    None
+                }
+            };
+            let (asr_res, spk_res) = tokio::join!(Self::submit(&jobs, audio, beam), id_fut);
+            let Ok((result, t)) = asr_res else { return };
             match result {
-                Ok(tr) if !tr.text.is_empty() => bus.publish(Event::new(FINAL_TEXT, json!({
-                    "utterance_id": uid, "text": tr.text,
-                    "no_speech_prob": round3(tr.no_speech_prob as f64),
-                    "avg_token_prob": round3(tr.avg_token_prob as f64),
-                    "audio_s": round3(audio_s),
-                    "asr_s": round3(t.asr_s),
-                    "wait_s": round3(t.wait_s),
-                    "rtf": round3(t.asr_s / audio_s),
-                    "beam": beam,
-                }))),
+                Ok(tr) if !tr.text.is_empty() => {
+                    let mut payload = json!({
+                        "utterance_id": uid, "text": tr.text,
+                        "no_speech_prob": round3(tr.no_speech_prob as f64),
+                        "avg_token_prob": round3(tr.avg_token_prob as f64),
+                        "audio_s": round3(audio_s),
+                        "asr_s": round3(t.asr_s),
+                        "wait_s": round3(t.wait_s),
+                        "rtf": round3(t.asr_s / audio_s),
+                        "beam": beam,
+                    });
+                    if let Some((tag, auto_enrolled)) = spk_res {
+                        payload["speaker"] = json!(tag);
+                        if let Some(prof) = auto_enrolled {
+                            payload["auto_enrolled"] = json!(prof);
+                        }
+                    }
+                    bus.publish(Event::new(FINAL_TEXT, payload));
+                }
                 Ok(_) => bus.publish(Event::new(VOICE_DISCARD, json!({"utterance_id": uid, "reason": "empty"}))),
                 Err(e) => bus.publish(Event::new(ERROR, json!({"where": "asr.final", "message": e.to_string()}))),
             }

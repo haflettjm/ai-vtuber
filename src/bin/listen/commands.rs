@@ -15,6 +15,8 @@ pub enum Command {
     ToggleMute,
     Interrupt,
     SetVoice(String),
+    SetSituation(String),
+    EnrollOwnerVoice,
 }
 
 pub async fn serve(
@@ -42,6 +44,18 @@ pub async fn serve(
             Command::SetVoice(voice) => {
                 if let Err(e) = vtuber::voice::set_voice_id_in_file(std::path::Path::new("config.toml"), &voice) {
                     eprintln!("voice switch failed: {e}");
+                }
+            }
+            Command::SetSituation(mode) => {
+                if let Some(brain) = &brain {
+                    brain.set_situation_mode(&mode);
+                }
+            }
+            Command::EnrollOwnerVoice => {
+                if let Some(brain) = &brain {
+                    if let Err(e) = brain.enroll_last_speaker("Host", "owner").await {
+                        eprintln!("voice enroll failed: {e}");
+                    }
                 }
             }
         }

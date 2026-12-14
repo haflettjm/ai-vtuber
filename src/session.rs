@@ -32,6 +32,7 @@ pub struct Session {
     pub meter: Arc<Mutex<Meter>>,
     /// When set, mic audio is replaced with silence before anything processes or saves it.
     pub muted: Arc<AtomicBool>,
+    speaker_registry: Mutex<Option<Arc<crate::speaker_id::SpeakerRegistry>>>,
 }
 
 impl Default for Session {
@@ -75,7 +76,16 @@ impl Perf {
 
 impl Session {
     pub fn new() -> Self {
-        Self { bus: Bus::new(), meter: Arc::new(Mutex::new(Meter::default())), muted: Arc::new(AtomicBool::new(false)) }
+        Self {
+            bus: Bus::new(),
+            meter: Arc::new(Mutex::new(Meter::default())),
+            muted: Arc::new(AtomicBool::new(false)),
+            speaker_registry: Mutex::new(None),
+        }
+    }
+
+    pub fn set_speaker_registry(&self, reg: Arc<crate::speaker_id::SpeakerRegistry>) {
+        *self.speaker_registry.lock().unwrap() = Some(reg);
     }
 
     pub async fn run(
@@ -121,6 +131,9 @@ impl Session {
         });
 
         let mut transcriber = Transcriber::new(engine, &cfg.asr, bus.clone());
+        if let Some(reg) = self.speaker_registry.lock().unwrap().clone() {
+            transcriber.set_speaker_registry(reg);
+        }
         let mut seg = Segmenter::new(cfg.vad.clone(), vad).with_speaking_flag(nova_speaking);
         let utter = Arc::new(Mutex::new(Vec::<f32>::new()));
         let (mut frames, _child) = source.start(cfg.audio.frame_samples)?;

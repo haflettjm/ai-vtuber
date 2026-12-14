@@ -14,6 +14,8 @@ pub struct TurnRow {
     pub speaker: String,
     pub text: String,
     pub interrupted: bool,
+    pub speaker_name: String,
+    pub channel: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -145,14 +147,18 @@ impl Memory {
                status TEXT NOT NULL, priority INTEGER NOT NULL, next_step TEXT NOT NULL, updated REAL NOT NULL)",
             "CREATE TABLE IF NOT EXISTS action_log (id INTEGER PRIMARY KEY, session TEXT NOT NULL, wall REAL NOT NULL,
                kind TEXT NOT NULL, tier INTEGER NOT NULL, target TEXT NOT NULL, allowed INTEGER NOT NULL, reason TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS speakers (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL,
+               trusted INTEGER NOT NULL, samples INTEGER NOT NULL, updated REAL NOT NULL, emb_json TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS turns_session ON turns(session, id)",
             "CREATE INDEX IF NOT EXISTS episodes_session ON episodes(session, id)",
             "CREATE INDEX IF NOT EXISTS action_log_session ON action_log(session, id)",
         ] {
             conn.execute(sql, ()).await.map_err(e)?;
         }
-        // Existing databases created before interrupted existed ignore duplicate-column errors.
+        // Existing databases created before newer columns existed ignore duplicate-column errors.
         let _ = conn.execute("ALTER TABLE turns ADD COLUMN interrupted INTEGER DEFAULT 0", ()).await;
+        let _ = conn.execute("ALTER TABLE turns ADD COLUMN speaker_name TEXT DEFAULT ''", ()).await;
+        let _ = conn.execute("ALTER TABLE turns ADD COLUMN channel TEXT DEFAULT 'mic'", ()).await;
         Ok(Self {
             conn: tokio::sync::Mutex::new(conn),
         })
@@ -171,17 +177,33 @@ impl Memory {
         emb: Option<&[f32]>,
         interrupted: bool,
     ) -> Result<i64> {
+        self.add_turn_meta(session, speaker, "", "mic", text, script, emb, interrupted)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_turn_meta(
+        &self,
+        session: &str,
+        speaker: &str,
+        speaker_name: &str,
+        channel: &str,
+        text: &str,
+        script: Option<&str>,
+        emb: Option<&[f32]>,
+        interrupted: bool,
+    ) -> Result<i64> {
         let script = script.map(Value::from).unwrap_or(Value::Null);
         let intr = if interrupted { 1i64 } else { 0i64 };
         let conn = self.conn.lock().await;
         match emb {
             Some(v) => conn.execute(
-                "INSERT INTO turns (session, wall, speaker, text, script, emb, interrupted) VALUES (?1, ?2, ?3, ?4, ?5, vector32(?6), ?7)",
-                (session, now_wall(), speaker, text, script, vec_lit(v), intr),
+                "INSERT INTO turns (session, wall, speaker, speaker_name, channel, text, script, emb, interrupted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, vector32(?8), ?9)",
+                (session, now_wall(), speaker, speaker_name, channel, text, script, vec_lit(v), intr),
             ).await.map_err(e)?,
             None => conn.execute(
-                "INSERT INTO turns (session, wall, speaker, text, script, interrupted) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (session, now_wall(), speaker, text, script, intr),
+                "INSERT INTO turns (session, wall, speaker, speaker_name, channel, text, script, interrupted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (session, now_wall(), speaker, speaker_name, channel, text, script, intr),
             ).await.map_err(e)?,
         };
         Ok(conn.last_insert_rowid())
@@ -203,6 +225,8 @@ impl Memory {
                 speaker: as_text(&r.get_value(3).map_err(e)?),
                 text: as_text(&r.get_value(4).map_err(e)?),
                 interrupted: as_i64(&r.get_value(5).map_err(e)?) != 0,
+                speaker_name: as_text(&r.get_value(6).map_err(e)?),
+                channel: as_text(&r.get_value(7).map_err(e)?),
             });
         }
         Ok(out)
@@ -212,7 +236,7 @@ impl Memory {
     pub async fn recent(&self, session: &str, n: i64) -> Result<Vec<TurnRow>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, session, wall, speaker, text, COALESCE(interrupted, 0) FROM turns WHERE session = ?1 ORDER BY id DESC LIMIT ?2",
+            "SELECT id, session, wall, speaker, text, COALESCE(interrupted, 0), COALESCE(speaker_name, ''), COALESCE(channel, 'mic') FROM turns WHERE session = ?1 ORDER BY id DESC LIMIT ?2",
             (session, n),
         ).await.map_err(e)?;
         let mut out = Self::turn_rows(rows).await?;
@@ -224,7 +248,7 @@ impl Memory {
     pub async fn unsummarized_turns(&self, session: &str, after_id: i64, limit: i64) -> Result<Vec<TurnRow>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, session, wall, speaker, text, COALESCE(interrupted, 0) FROM turns WHERE session = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
+            "SELECT id, session, wall, speaker, text, COALESCE(interrupted, 0), COALESCE(speaker_name, ''), COALESCE(channel, 'mic') FROM turns WHERE session = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
             (session, after_id, limit),
         ).await.map_err(e)?;
         Self::turn_rows(rows).await
@@ -556,6 +580,51 @@ impl Memory {
             });
         }
         Ok(out)
+    }
+
+    // ---------- speakers ----------
+
+    pub async fn load_speakers(&self) -> Result<Vec<crate::speaker_id::SpeakerProfile>> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query("SELECT id, name, role, trusted, samples, emb_json FROM speakers ORDER BY id ASC", ())
+            .await
+            .map_err(e)?;
+        let mut out = vec![];
+        while let Some(r) = rows.next().await.map_err(e)? {
+            let emb_str = as_text(&r.get_value(5).map_err(e)?);
+            let emb: Vec<f32> = serde_json::from_str(&emb_str).unwrap_or_default();
+            out.push(crate::speaker_id::SpeakerProfile {
+                id: as_text(&r.get_value(0).map_err(e)?),
+                name: as_text(&r.get_value(1).map_err(e)?),
+                role: as_text(&r.get_value(2).map_err(e)?),
+                trusted: as_i64(&r.get_value(3).map_err(e)?) != 0,
+                samples: as_i64(&r.get_value(4).map_err(e)?).max(1) as u32,
+                emb,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn upsert_speaker(&self, p: &crate::speaker_id::SpeakerProfile) -> Result<()> {
+        let emb_json = serde_json::to_string(&p.emb)?;
+        let trusted = if p.trusted { 1i64 } else { 0i64 };
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO speakers (id, name, role, trusted, samples, updated, emb_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               role = excluded.role,
+               trusted = excluded.trusted,
+               samples = excluded.samples,
+               updated = excluded.updated,
+               emb_json = excluded.emb_json",
+            (p.id.as_str(), p.name.as_str(), p.role.as_str(), trusted, p.samples as i64, now_wall(), emb_json),
+        )
+        .await
+        .map_err(e)?;
+        Ok(())
     }
 }
 

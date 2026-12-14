@@ -13,9 +13,10 @@ use crate::avatar::{AvatarCmd, AvatarRig, DryRunAvatar};
 use crate::computer::{ComputerAction, ComputerBackend, ComputerConfig, DryRunComputer, KillSwitch, Policy};
 use crate::embed::Embed;
 use crate::events::{
-    Bus, Event, ECHO_DROPPED, FINAL_TEXT, GOAL_UPDATE, LLM_ERROR, MIC, OPINION_UPDATE, PARTIAL_TEXT,
-    REPLY, SESSION_END, SPEECH_END, SPEECH_FILLER, SPEECH_START, THOUGHT, TURN_CANCEL, TYPED_TEXT,
-    USER_TURN, VOICE_DISCARD, VOICE_END, VOICE_START,
+    Bus, Event, CHAT_MESSAGE, ECHO_DROPPED, FINAL_TEXT, GOAL_UPDATE, LLM_ERROR, MIC,
+    OPINION_UPDATE, PARTIAL_TEXT, REPLY, SESSION_END, SITUATION_CHANGE, SPEECH_END,
+    SPEECH_FILLER, SPEECH_START, THOUGHT, TURN_CANCEL, TYPED_TEXT, USER_TURN, VOICE_DISCARD,
+    VOICE_END, VOICE_START,
 };
 use crate::harness::{ActionRunner, CancelToken, Summarizer};
 use crate::llm::{extract_json, Llm, Msg};
@@ -23,6 +24,8 @@ use crate::memory::{EpisodeRow, GoalRow, Hit, Memory, OpinionHit};
 use crate::operator::{Operator, OperatorConfig, OperatorState, OverlapAction, TurnAction};
 use crate::persona::{load_persona, Mood, MoodChange, MoodConfig, Skills};
 use crate::script::{self, plain_text_str, Script, Validation, AUDIO_TAGS, EMOTIONS};
+use crate::situation::{probe_system_situation, SituationConfig, SituationSnapshot};
+use crate::speaker_id::{SpeakerProfile, SpeakerRegistry, SpeakerTag};
 use crate::voice::{TtsEngine, VoiceConfig};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -233,6 +236,11 @@ pub struct Brain {
     operator: Option<Arc<Operator>>,
     audit: Option<Arc<ReviewQueue>>,
     audit_seq: AtomicU64,
+    speaker_registry: Option<Arc<SpeakerRegistry>>,
+    situation_cfg: SituationConfig,
+    situation_mode: Mutex<String>,
+    situation: Mutex<SituationSnapshot>,
+    last_chat_at: Mutex<Option<Instant>>,
 }
 
 const FILLERS: [&str; 4] = [
@@ -381,6 +389,11 @@ impl Brain {
             operator: None,
             audit: None,
             audit_seq: AtomicU64::new(0),
+            speaker_registry: None,
+            situation_cfg: SituationConfig::default(),
+            situation_mode: Mutex::new("auto".into()),
+            situation: Mutex::new(SituationSnapshot::default()),
+            last_chat_at: Mutex::new(None),
         })
     }
 
@@ -424,6 +437,67 @@ impl Brain {
             b.audit = Some(queue);
         }
         self
+    }
+
+    pub fn with_speaker_registry(mut self: Arc<Self>, reg: Arc<SpeakerRegistry>) -> Arc<Self> {
+        if let Some(b) = Arc::get_mut(&mut self) {
+            b.speaker_registry = Some(reg);
+        }
+        self
+    }
+
+    pub fn with_situation(mut self: Arc<Self>, cfg: SituationConfig) -> Arc<Self> {
+        if let Some(b) = Arc::get_mut(&mut self) {
+            *b.situation_mode.lock().unwrap() = cfg.mode.clone();
+            b.situation_cfg = cfg;
+        }
+        self
+    }
+
+    pub fn speaker_registry(&self) -> Option<Arc<SpeakerRegistry>> {
+        self.speaker_registry.clone()
+    }
+
+    pub fn current_situation(&self) -> SituationSnapshot {
+        self.situation.lock().unwrap().clone()
+    }
+
+    pub fn set_situation_mode(&self, mode: &str) -> SituationSnapshot {
+        let norm = match mode.trim().to_ascii_lowercase().as_str() {
+            "direct" | "direct_chat" => "direct",
+            "voice_call" => "voice_call",
+            "video_call" => "video_call",
+            "livestream" => "livestream",
+            _ => "auto",
+        };
+        *self.situation_mode.lock().unwrap() = norm.to_string();
+        let cur = self.current_situation();
+        let recent_chat = self
+            .last_chat_at
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(120));
+        let snap = crate::situation::resolve_situation(norm, cur.apps, cur.camera_active, false, recent_chat);
+        *self.situation.lock().unwrap() = snap.clone();
+        self.bus.publish(Event::new(SITUATION_CHANGE, json!(snap)));
+        snap
+    }
+
+    pub async fn enroll_last_speaker(&self, name: &str, role: &str) -> Result<SpeakerProfile> {
+        let reg = self
+            .speaker_registry
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("speaker registry not active"))?;
+        let prof = reg.enroll_last(name, role)?;
+        self.mem.upsert_speaker(&prof).await?;
+        Ok(prof)
+    }
+
+    fn owner_name(&self) -> String {
+        self.speaker_registry
+            .as_ref()
+            .map(|r| r.config().owner_name.clone())
+            .unwrap_or_else(|| "Host".into())
     }
 
     pub fn audit_queue(&self) -> Option<Arc<ReviewQueue>> {
@@ -551,6 +625,7 @@ impl Brain {
         let mut parts: Vec<String> = vec![];
         let mut turn_uids: Vec<u64> = vec![];
         let mut turn_source: &'static str = "mic";
+        let mut turn_speaker: SpeakerTag = SpeakerTag::owner_mic(&self.owner_name(), None);
         let mut turn_chime_in = false;
         let mut deadline: Option<tokio::time::Instant> = None;
         let mut pending_asr: HashMap<u64, Instant> = HashMap::new();
@@ -563,6 +638,40 @@ impl Brain {
                 q.pop_front();
             }
             q.push_back(line);
+        };
+
+        let sit_stop = CancelToken::new();
+        let sit_task = {
+            let b = self.clone();
+            let stop = sit_stop.clone();
+            let poll_s = self.situation_cfg.poll_interval_s.max(1.0);
+            tokio::spawn(async move {
+                loop {
+                    let mode = b.situation_mode.lock().unwrap().clone();
+                    let recent_chat = b
+                        .last_chat_at
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(120));
+                    let snap = probe_system_situation(&mode, recent_chat).await;
+                    let changed = {
+                        let mut cur = b.situation.lock().unwrap();
+                        if *cur != snap {
+                            *cur = snap.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        b.bus.publish(Event::new(SITUATION_CHANGE, json!(snap)));
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs_f64(poll_s)) => {}
+                        _ = stop.cancelled() => break,
+                    }
+                }
+            })
         };
 
         loop {
@@ -652,6 +761,10 @@ impl Brain {
                     let turn = std::mem::take(&mut parts);
                     let uids = std::mem::take(&mut turn_uids);
                     let src = turn_source;
+                    let spk = std::mem::replace(
+                        &mut turn_speaker,
+                        SpeakerTag::owner_mic(&self.owner_name(), None),
+                    );
                     let chime = turn_chime_in;
                     turn_source = "mic";
                     turn_chime_in = false;
@@ -662,7 +775,7 @@ impl Brain {
                     self.set_active_turn(&tok);
                     let b = self.clone();
                     tokio::spawn(async move {
-                        b.clone().turn(turn, uids, src, chime, tok.clone()).await;
+                        b.clone().turn(turn, uids, src, spk, chime, tok.clone()).await;
                         b.clear_active_turn(&tok);
                     });
                     continue;
@@ -677,7 +790,12 @@ impl Brain {
                             let tok = CancelToken::new();
                             self.set_active_turn(&tok);
                             let b = self.clone();
-                            let meta = AuditMeta { key: b.next_turn_key(), source: "proactive", uids: vec![] };
+                            let meta = AuditMeta {
+                                key: b.next_turn_key(),
+                                source: "proactive",
+                                uids: vec![],
+                                speaker: SpeakerTag::owner_mic(&b.owner_name(), None),
+                            };
                             tokio::spawn(async move {
                                 if let Err(e) = b.clone().speak(Input::Initiative(intent), meta, tok.clone()).await {
                                     b.error("speaker", &e);
@@ -761,12 +879,18 @@ impl Brain {
                         if let Some(op) = &self.operator {
                             op_seq += 1;
                             let seq = op_seq;
+                            let cur_sit = self.current_situation();
+                            let owner = self.owner_name();
                             let st = OperatorState {
                                 nova_currently_speaking: true,
                                 nova_current_line: self.current_echo_text().unwrap_or_default(),
                                 recent_exchange: recent_exchange.iter().cloned().collect(),
                                 user_utterance: text.clone(),
                                 seconds_since_nova_spoke: self.seconds_since_nova_spoke(),
+                                situation: cur_sit.kind.as_str().to_string(),
+                                speaker_name: owner,
+                                speaker_role: "owner".into(),
+                                channel: "mic".into(),
                             };
                             let (op, bus, tx) = (op.clone(), self.bus.clone(), op_tx.clone());
                             tokio::spawn(async move {
@@ -795,16 +919,36 @@ impl Brain {
                             continue;
                         }
                     }
+                    let tag: SpeakerTag = e
+                        .data
+                        .get("speaker")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_else(|| SpeakerTag::owner_mic(&self.owner_name(), None));
+                    if let Some(prof) = e
+                        .data
+                        .get("auto_enrolled")
+                        .and_then(|v| serde_json::from_value::<SpeakerProfile>(v.clone()).ok())
+                    {
+                        let mem = self.mem.clone();
+                        tokio::spawn(async move {
+                            let _ = mem.upsert_speaker(&prof).await;
+                        });
+                    }
                     if self.speaking_audio.load(Ordering::Relaxed) {
                         if let Some(op) = &self.operator {
                             op_seq += 1;
                             let seq = op_seq;
+                            let cur_sit = self.current_situation();
                             let st = OperatorState {
                                 nova_currently_speaking: true,
                                 nova_current_line: self.current_echo_text().unwrap_or_default(),
                                 recent_exchange: recent_exchange.iter().cloned().collect(),
                                 user_utterance: text.clone(),
                                 seconds_since_nova_spoke: self.seconds_since_nova_spoke(),
+                                situation: cur_sit.kind.as_str().to_string(),
+                                speaker_name: tag.name.clone(),
+                                speaker_role: tag.role.clone(),
+                                channel: tag.channel.clone(),
                             };
                             let (op, bus, tx) = (op.clone(), self.bus.clone(), op_tx.clone());
                             tokio::spawn(async move {
@@ -827,18 +971,24 @@ impl Brain {
                         turn_uids.push(u);
                     }
                     turn_source = "mic";
+                    turn_speaker = tag.clone();
                     parts.push(text);
                     deadline = Some(tokio::time::Instant::now() + gap);
                     self.touch();
                     if let Some(op) = &self.operator {
                         op_seq += 1;
                         let seq = op_seq;
+                        let cur_sit = self.current_situation();
                         let st = OperatorState {
                             nova_currently_speaking: false,
                             nova_current_line: String::new(),
                             recent_exchange: recent_exchange.iter().cloned().collect(),
                             user_utterance: parts.join(" "),
                             seconds_since_nova_spoke: self.seconds_since_nova_spoke(),
+                            situation: cur_sit.kind.as_str().to_string(),
+                            speaker_name: tag.name,
+                            speaker_role: tag.role,
+                            channel: tag.channel,
                         };
                         let (op, bus, tx) = (op.clone(), self.bus.clone(), op_tx.clone());
                         tokio::spawn(async move {
@@ -855,10 +1005,59 @@ impl Brain {
                     }
                     op_seq += 1;
                     turn_source = "typed";
+                    turn_speaker = SpeakerTag::owner_typed(&self.owner_name());
                     turn_chime_in = false;
                     parts.push(e.text().to_string());
                     deadline = Some(tokio::time::Instant::now());
                     self.touch();
+                }
+                CHAT_MESSAGE => {
+                    let chat_text = e.text().trim().to_string();
+                    if chat_text.is_empty() || self.is_turn_active() || !parts.is_empty() {
+                        continue;
+                    }
+                    let cooled = self
+                        .last_chat_at
+                        .lock()
+                        .unwrap()
+                        .is_none_or(|t| t.elapsed().as_secs_f64() >= self.situation_cfg.chat_cooldown_s);
+                    if !cooled {
+                        continue;
+                    }
+                    let author = e.data["author"].as_str().unwrap_or("viewer");
+                    let platform = e.data["platform"].as_str().unwrap_or("chat");
+                    let chat_tag = SpeakerTag::chat_viewer(author, platform);
+                    *self.last_chat_at.lock().unwrap() = Some(Instant::now());
+
+                    let chime = if let Some(op) = &self.operator {
+                        let cur_sit = self.current_situation();
+                        let st = OperatorState {
+                            nova_currently_speaking: false,
+                            nova_current_line: String::new(),
+                            recent_exchange: recent_exchange.iter().cloned().collect(),
+                            user_utterance: chat_text.clone(),
+                            seconds_since_nova_spoke: self.seconds_since_nova_spoke(),
+                            situation: cur_sit.kind.as_str().to_string(),
+                            speaker_name: chat_tag.name.clone(),
+                            speaker_role: chat_tag.role.clone(),
+                            channel: chat_tag.channel.clone(),
+                        };
+                        let dec = op.evaluate(&st, &self.bus).await;
+                        match dec.turn_action {
+                            TurnAction::Ignore(_) => continue,
+                            TurnAction::ChimeIn => true,
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    let tok = CancelToken::new();
+                    self.set_active_turn(&tok);
+                    let b = self.clone();
+                    tokio::spawn(async move {
+                        b.clone().turn(vec![chat_text], vec![], "stream_chat", chat_tag, chime, tok.clone()).await;
+                        b.clear_active_turn(&tok);
+                    });
                 }
                 USER_TURN => {
                     push_recent(&mut recent_exchange, format!("Them: {}", e.text()));
@@ -876,11 +1075,13 @@ impl Brain {
                 }
                 SESSION_END => {
                     self.think_cancel.cancel();
+                    sit_stop.cancel();
                     break;
                 }
                 _ => {}
             }
         }
+        sit_task.abort();
         let _ = tokio::time::timeout(Duration::from_secs(3), self.summarizer.maybe_summarize(true)).await;
     }
 
@@ -966,6 +1167,7 @@ impl Brain {
         parts: Vec<String>,
         uids: Vec<u64>,
         source: &'static str,
+        speaker: SpeakerTag,
         chime_in: bool,
         cancel: CancelToken,
     ) {
@@ -974,11 +1176,15 @@ impl Brain {
             return;
         }
         self.awaiting_user.store(false, Ordering::Relaxed);
-        self.bus.publish(Event::new(USER_TURN, json!({"text": text, "parts": parts.len()})));
+        self.bus.publish(Event::new(
+            USER_TURN,
+            json!({"text": text, "parts": parts.len(), "speaker": speaker, "situation": self.current_situation()}),
+        ));
         let meta = AuditMeta {
             key: self.next_turn_key(),
             source,
             uids,
+            speaker,
         };
         let input = if chime_in { Input::ChimeIn(text) } else { Input::User(text) };
         if let Err(e) = self.clone().speak(input, meta, cancel).await {
@@ -998,11 +1204,16 @@ impl Brain {
 
     async fn mood(&self) -> Result<Mood> {
         let now = wall();
-        Ok(match self.mem.get_state("mood").await? {
+        let mut m = match self.mem.get_state("mood").await? {
             Some(j) => serde_json::from_str::<Mood>(&j).unwrap_or_else(|_| Mood::baseline(&self.mood_cfg, now)),
             None => Mood::baseline(&self.mood_cfg, now),
         }
-        .decayed(&self.mood_cfg, now))
+        .decayed(&self.mood_cfg, now);
+        if m.session != self.session {
+            m.reason.clear();
+            m.session = self.session.clone();
+        }
+        Ok(m)
     }
 
     async fn gather_context(&self, emb: &[f32], mood: &Mood) -> Result<PromptContext> {
@@ -1014,7 +1225,22 @@ impl Brain {
             .into_iter()
             .filter(|o| o.distance <= max_d)
             .collect();
-        let episode = self.mem.recent_episodes("", 1).await?.into_iter().next();
+        let mut episode = self.mem.recent_episodes(&self.session, 1).await?.into_iter().next();
+        if episode.is_none() {
+            if let Some(hit) = self.mem.search_episodes(emb, 1).await?.into_iter().next() {
+                if hit.distance <= max_d {
+                    episode = Some(crate::memory::EpisodeRow {
+                        id: hit.id,
+                        session: String::new(),
+                        wall: 0.0,
+                        start_turn: 0,
+                        end_turn: 0,
+                        summary: hit.text,
+                        open_threads: vec![],
+                    });
+                }
+            }
+        }
         let goals = self.mem.active_goals(5).await?;
         Ok(PromptContext { opinions, episode, goals, delivery_hint: mood.delivery_hint() })
     }
@@ -1179,7 +1405,18 @@ impl Brain {
         let ctx = self.gather_context(&emb, &mood).await?;
         let retrieve_ms = ms(t);
         if let Input::User(text) | Input::ChimeIn(text) = &input {
-            self.mem.add_turn_ext(&self.session, "user", text, None, Some(&emb), false).await?;
+            self.mem
+                .add_turn_meta(
+                    &self.session,
+                    "user",
+                    &meta.speaker.name,
+                    &meta.speaker.channel,
+                    text,
+                    None,
+                    Some(&emb),
+                    false,
+                )
+                .await?;
         }
 
         let (chosen, skill_candidates): (Vec<(String, String)>, Vec<SkillCandidate>) = {
@@ -1210,7 +1447,8 @@ impl Brain {
             (chosen, candidates)
         };
 
-        let mut msgs = vec![Msg::system(speaker_system(&persona, &mood, &board, &facts, &past, &chosen, &ctx, pending_resume.as_ref()))];
+        let sit_block = self.current_situation().prompt_block(&meta.speaker, &self.owner_name());
+        let mut msgs = vec![Msg::system(speaker_system(&persona, &mood, &board, &facts, &past, &chosen, &ctx, pending_resume.as_ref(), &sit_block))];
         for r in &recent {
             push_history_msg(&mut msgs, r.speaker == "ai", format_turn_text(r));
         }
@@ -1265,6 +1503,7 @@ impl Brain {
         if let Some(mc) = &script.mood {
             if mc.valence_delta.abs() > 1e-4 || mc.energy_delta.abs() > 1e-4 || !mc.label.trim().is_empty() {
                 mood = mood.apply(mc, &self.mood_cfg, wall());
+                mood.session = self.session.clone();
                 let _ = self.mem.set_state("mood", &serde_json::to_string(&mood)?).await;
             }
         }
@@ -1528,6 +1767,7 @@ impl Brain {
         if let Some(mc) = &script.mood {
             if mc.valence_delta.abs() > 1e-4 || mc.energy_delta.abs() > 1e-4 || !mc.label.trim().is_empty() {
                 mood = mood.apply(mc, &self.mood_cfg, wall());
+                mood.session = self.session.clone();
                 let _ = self.mem.set_state("mood", &serde_json::to_string(&mood)?).await;
             }
         }
@@ -1718,7 +1958,10 @@ impl Brain {
             mood.describe(),
             if known.is_empty() { "(nothing yet)\n".to_string() } else { known.iter().map(|h| format!("- {}\n", h.text)).collect() },
         );
-        let msgs = vec![Msg::system(thinker_system(&persona, &ctx)), Msg::user(user)];
+        let sit_block = self
+            .current_situation()
+            .prompt_block(&SpeakerTag::owner_mic(&self.owner_name(), None), &self.owner_name());
+        let msgs = vec![Msg::system(thinker_system(&persona, &ctx, &sit_block)), Msg::user(user)];
         let r = tokio::select! {
             res = self.thinker.chat(msgs, true) => res?,
             _ = self.think_cancel.cancelled() => {
@@ -1770,7 +2013,8 @@ impl Brain {
         }
         self.mem.set_state("board", &serde_json::to_string(&nb)?).await?;
 
-        let new_mood = mood.apply(&thought.mood, &self.mood_cfg, wall());
+        let mut new_mood = mood.apply(&thought.mood, &self.mood_cfg, wall());
+        new_mood.session = self.session.clone();
         self.mem.set_state("mood", &serde_json::to_string(&new_mood)?).await?;
 
         let mut saved = vec![];
@@ -1847,6 +2091,7 @@ struct AuditMeta {
     key: String,
     source: &'static str,
     uids: Vec<u64>,
+    speaker: SpeakerTag,
 }
 
 struct PromptContext {
@@ -1914,10 +2159,15 @@ fn dynamic_wait_s(idle_s: f64, urgency: &str, fast_cadence: bool, last_words: us
 
 /// Formats a stored turn for prompt history, marking interrupted AI replies clearly.
 fn format_turn_text(r: &crate::memory::TurnRow) -> String {
-    if r.speaker == "ai" && r.interrupted && !r.text.trim().is_empty() {
+    let body = if r.speaker == "ai" && r.interrupted && !r.text.trim().is_empty() {
         format!("{} [cut off when they spoke]", r.text)
     } else {
         r.text.clone()
+    };
+    if r.speaker != "ai" && !r.speaker_name.is_empty() {
+        format!("[{} via {}]: {body}", r.speaker_name, r.channel)
+    } else {
+        body
     }
 }
 
@@ -1958,6 +2208,7 @@ fn format_age(secs: f64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn speaker_system(
     persona: &str,
     mood: &Mood,
@@ -1967,9 +2218,11 @@ fn speaker_system(
     skills: &[(String, String)],
     ctx: &PromptContext,
     interrupted: Option<&InterruptedSpeech>,
+    situation_block: &str,
 ) -> String {
     let mut s = format!(
         "You are the character below, live on a voice call. Stay in character.\n\n{persona}\n\n\
+         {situation_block}\n\
          ## Right now\nYour mood: {}. Delivery: {}. Let it colour how you speak; don't announce it.\n",
         mood.describe(),
         ctx.delivery_hint,
@@ -2048,11 +2301,12 @@ fn speaker_system(
     s
 }
 
-fn thinker_system(persona: &str, ctx: &PromptContext) -> String {
+fn thinker_system(persona: &str, ctx: &PromptContext, situation_block: &str) -> String {
     let mut s = format!(
         "You are the inner voice of the character below: the slower, thoughtful part of her mind. Another \
 part of her (the speaker) talks out loud in real time, guided by the working memory you keep. You never \
 talk to the person directly.\n\n{persona}\n\n\
+{situation_block}\n\
 ## Delivery tone\n{}\n",
         ctx.delivery_hint,
     );
@@ -2814,16 +3068,16 @@ mod tests {
     fn consecutive_unanswered_user_turns_coalesce_and_interrupted_ai_is_marked() {
         let mut msgs = vec![Msg::system("sys")];
         let r1 = crate::memory::TurnRow {
-            id: 1, session: "s1".into(), wall: 1.0, speaker: "user".into(), text: "Nah it sucked".into(), interrupted: false,
+            id: 1, session: "s1".into(), wall: 1.0, speaker: "user".into(), speaker_name: String::new(), channel: "mic".into(), text: "Nah it sucked".into(), interrupted: false,
         };
         let r2 = crate::memory::TurnRow {
-            id: 2, session: "s1".into(), wall: 2.0, speaker: "ai".into(), text: "I was just about to".into(), interrupted: true,
+            id: 2, session: "s1".into(), wall: 2.0, speaker: "ai".into(), speaker_name: String::new(), channel: "mic".into(), text: "I was just about to".into(), interrupted: true,
         };
         let r3 = crate::memory::TurnRow {
-            id: 3, session: "s1".into(), wall: 3.0, speaker: "user".into(), text: "stop talking".into(), interrupted: false,
+            id: 3, session: "s1".into(), wall: 3.0, speaker: "user".into(), speaker_name: String::new(), channel: "mic".into(), text: "stop talking".into(), interrupted: false,
         };
         let r4 = crate::memory::TurnRow {
-            id: 4, session: "s1".into(), wall: 4.0, speaker: "user".into(), text: "say something funny".into(), interrupted: false,
+            id: 4, session: "s1".into(), wall: 4.0, speaker: "user".into(), speaker_name: String::new(), channel: "mic".into(), text: "say something funny".into(), interrupted: false,
         };
         push_history_msg(&mut msgs, false, format_turn_text(&r1));
         push_history_msg(&mut msgs, true, format_turn_text(&r2));
@@ -2957,6 +3211,7 @@ mod tests {
             bus.clone(),
         )
         .with_operator(op_cfg);
+        brain.set_situation_mode("voice_call");
         tokio::spawn(brain.run(bus.subscribe()));
 
         // 1. Routine unaddressed Mumble side-talk -> Ignore("not_addressed")
@@ -3050,5 +3305,62 @@ mod tests {
         let saved: Board = serde_json::from_str(&mem.get_state("board").await.unwrap().unwrap()).unwrap();
         assert_eq!(saved.session, "s1");
         assert_eq!(saved.goal, "chat about rust");
+    }
+
+    #[tokio::test]
+    async fn brain_identifies_speakers_adapts_to_situation_and_handles_stream_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
+        let skills = dir.path().join("skills");
+        std::fs::create_dir(&skills).unwrap();
+        let prompts = Arc::new(Mutex::new(vec![]));
+        let p2 = prompts.clone();
+        let speaker = FakeLlm(move |msgs: &[Msg], _| {
+            p2.lock().unwrap().push(msgs[0].content.clone());
+            "MOOD: teasing | 0.0 | 0.0 | teasing\nGood shot, viewer.".into()
+        });
+        let bus = Bus::new();
+        let mut rx = bus.subscribe();
+        let brain = Brain::new(
+            BrainConfig {
+                turn_gap_ms: 10,
+                proactive: false,
+                skills_dir: skills.to_str().unwrap().into(),
+                ..Default::default()
+            },
+            MoodConfig::default(),
+            Arc::new(speaker),
+            Arc::new(FakeLlm(|_, _| "{}".into())),
+            Arc::new(FakeEmbed),
+            mem.clone(),
+            "s1".into(),
+            bus.clone(),
+        )
+        .with_situation(SituationConfig {
+            mode: "livestream".into(),
+            poll_interval_s: 30.0,
+            chat_cooldown_s: 0.0,
+        })
+        .with_operator(OperatorConfig {
+            backend: "local".into(),
+            ..Default::default()
+        });
+        brain.set_situation_mode("livestream");
+
+        tokio::spawn(brain.run(bus.subscribe()));
+        bus.publish(Event::new(
+            CHAT_MESSAGE,
+            json!({"author": "pixel_kat", "platform": "twitch", "text": "Nova check out this clutch!"}),
+        ));
+        let ut = wait_for(&mut rx, USER_TURN).await;
+        assert_eq!(ut.data["speaker"]["name"], "pixel_kat");
+        assert_eq!(ut.data["speaker"]["channel"], "stream_chat");
+        assert_eq!(ut.data["speaker"]["trusted"], false);
+
+        wait_for(&mut rx, REPLY).await;
+        let sp = prompts.lock().unwrap().last().unwrap().clone();
+        assert!(sp.contains("Livestream"), "missing livestream scene: {sp}");
+        assert!(sp.contains("pixel_kat"), "missing viewer name: {sp}");
+        assert!(sp.contains("untrusted"), "missing untrusted tag: {sp}");
     }
 }
