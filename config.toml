@@ -130,7 +130,7 @@ hold_extra_ms = 650
 enabled = true
 owner_name = "Host"
 model_path = "models/ecapa-any-length.onnx"
-match_threshold = 0.58
+match_threshold = 0.30
 auto_enroll_owner = true
 unknown_mic_policy = "tag"    # "tag" labels non-owner mic speech as Other voice; "ignore" drops it
 

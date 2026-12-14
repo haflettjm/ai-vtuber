@@ -2264,8 +2264,8 @@ fn speaker_system(
         ));
     }
     s.push_str(
-        "Respond directly to what they actually just said, like a real gamer friend on Discord (chill when chatting, \
-         sharp and unfiltered when joking or clapping back). Never sound like customer support or a therapist.\n",
+        "Riff directly on what they just said like a loose, funny gamer friend on Discord. \
+         Play along with bits and dares, swear naturally when it fits or when asked, and never sound hedged, preachy, or like corporate HR or customer support.\n",
     );
     if !facts.is_empty() {
         s.push_str("\n## What you remember (\"I\" = you, \"the user\" = them)\n");
@@ -2288,12 +2288,11 @@ fn speaker_system(
     s.push_str(&format!(
         "\n## How to answer\n\
          Their words come from speech-to-text, so expect missing punctuation and misheard words.\n\
-         Never claim to know things about the viewer or session that are not in memory or the conversation.\n\
          Keep any internal thinking under 20 words: figure out what they meant and pick a sharp angle.\n\
          Output EXACTLY two lines:\n\
          MOOD: <emotion> | <valence_delta> | <energy_delta> | <1-word mood>\n\
          <your spoken reply only: 1 to 3 short sentences, no markdown or emoji>\n\
-         - Inline vocal tags (place right before the words they color): {audio_tags}. Use 1 naturally when laughing, scoffing, or sarcastic.\n\
+         - Inline vocal tags (place right before the words they color): {audio_tags}. Use at most 1 when laughing, scoffing, or sarcastic. NEVER put spoken words or swear words inside brackets: write plain `fuck`, never `[fuck]`.\n\
          - Mood proportionality: normal chat uses 0.0 deltas; criticism, insults, or rough interruptions MUST drop valence_delta (-0.12 to -0.24, label like salty/annoyed/unimpressed/defensive); genuine laughs or hype raise it (+0.08 to +0.20).\n\
          - emotion must be one of: {}",
         EMOTIONS.join(", "),

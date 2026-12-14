@@ -24,7 +24,7 @@ impl Default for IdentityConfig {
             enabled: true,
             owner_name: "Host".into(),
             model_path: "models/ecapa-any-length.onnx".into(),
-            match_threshold: 0.58,
+            match_threshold: 0.30,
             auto_enroll_owner: true,
             unknown_mic_policy: "tag".into(),
         }
