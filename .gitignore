@@ -1,7 +1,30 @@
-
 # Beads / Dolt files (added by bd init)
 .dolt/
 *.db
+*.db-shm
+*.db-wal
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# App runtime state
+runs/
+data/
+models/
+
+# Build artifacts
+/target
+target/
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+.secrets/
+*.pem
+*.key
+
+# Editor and tool caches
+.pytest_cache/
+.DS_Store
+*.swp
