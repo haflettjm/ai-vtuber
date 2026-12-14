@@ -1,0 +1,717 @@
+//! Long-term memory in Turso (embedded, one file): turns, facts, episodes,
+//! opinions, durable goals, action audit log, and self-state. Vector search uses
+//! Turso's built-in vector32/vector_distance_cos.
+
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use turso::{Builder, Connection, Value};
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TurnRow {
+    pub id: i64,
+    pub session: String,
+    pub wall: f64,
+    pub speaker: String,
+    pub text: String,
+    pub interrupted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EpisodeRow {
+    pub id: i64,
+    pub session: String,
+    pub wall: f64,
+    pub start_turn: i64,
+    pub end_turn: i64,
+    pub summary: String,
+    pub open_threads: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpinionRow {
+    pub id: i64,
+    pub topic: String,
+    pub stance: String,
+    pub valence: f64,
+    pub confidence: f64,
+    pub reason: String,
+    pub source_turn: Option<i64>,
+    pub updated: f64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct OpinionHit {
+    pub id: i64,
+    pub topic: String,
+    pub stance: String,
+    pub valence: f64,
+    pub confidence: f64,
+    pub reason: String,
+    pub distance: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GoalRow {
+    pub id: i64,
+    pub title: String,
+    pub why: String,
+    pub status: String,
+    pub priority: i64,
+    pub next_step: String,
+    pub updated: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActionLogRow {
+    pub id: i64,
+    pub session: String,
+    pub wall: f64,
+    pub kind: String,
+    pub tier: i64,
+    pub target: String,
+    pub allowed: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Hit {
+    pub id: i64,
+    pub text: String,
+    /// Cosine distance (0 = identical meaning).
+    pub distance: f64,
+    pub speaker: Option<String>,
+}
+
+pub struct Memory {
+    conn: tokio::sync::Mutex<Connection>,
+}
+
+fn vec_lit(v: &[f32]) -> String {
+    let parts: Vec<String> = v.iter().map(|x| format!("{x}")).collect();
+    format!("[{}]", parts.join(","))
+}
+
+fn e(err: turso::Error) -> anyhow::Error {
+    anyhow!("memory db: {err}")
+}
+
+fn as_f64(v: &Value) -> f64 {
+    match v {
+        Value::Real(x) => *x,
+        Value::Integer(i) => *i as f64,
+        _ => 0.0,
+    }
+}
+
+fn as_i64(v: &Value) -> i64 {
+    match v {
+        Value::Integer(i) => *i,
+        Value::Real(x) => *x as i64,
+        _ => 0,
+    }
+}
+
+fn as_text(v: &Value) -> String {
+    match v {
+        Value::Text(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+fn now_wall() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+impl Memory {
+    pub async fn open(path: &str) -> Result<Self> {
+        if let Some(dir) = std::path::Path::new(path).parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let db = Builder::new_local(path).build().await.map_err(e)?;
+        let conn = db.connect().map_err(e)?;
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS turns (id INTEGER PRIMARY KEY, session TEXT NOT NULL, wall REAL NOT NULL,
+               speaker TEXT NOT NULL, text TEXT NOT NULL, script TEXT, emb BLOB, interrupted INTEGER DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS facts (id INTEGER PRIMARY KEY, wall REAL NOT NULL, updated REAL NOT NULL,
+               text TEXT NOT NULL, source_turn INTEGER, emb BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS self_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY, session TEXT NOT NULL, wall REAL NOT NULL,
+               start_turn INTEGER NOT NULL, end_turn INTEGER NOT NULL, summary TEXT NOT NULL, open_threads TEXT NOT NULL, emb BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS opinions (id INTEGER PRIMARY KEY, topic TEXT NOT NULL UNIQUE, stance TEXT NOT NULL,
+               valence REAL NOT NULL, confidence REAL NOT NULL, reason TEXT NOT NULL, source_turn INTEGER, updated REAL NOT NULL, emb BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS goals (id INTEGER PRIMARY KEY, title TEXT NOT NULL, why TEXT NOT NULL,
+               status TEXT NOT NULL, priority INTEGER NOT NULL, next_step TEXT NOT NULL, updated REAL NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS action_log (id INTEGER PRIMARY KEY, session TEXT NOT NULL, wall REAL NOT NULL,
+               kind TEXT NOT NULL, tier INTEGER NOT NULL, target TEXT NOT NULL, allowed INTEGER NOT NULL, reason TEXT NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS turns_session ON turns(session, id)",
+            "CREATE INDEX IF NOT EXISTS episodes_session ON episodes(session, id)",
+            "CREATE INDEX IF NOT EXISTS action_log_session ON action_log(session, id)",
+        ] {
+            conn.execute(sql, ()).await.map_err(e)?;
+        }
+        // Existing databases created before interrupted existed ignore duplicate-column errors.
+        let _ = conn.execute("ALTER TABLE turns ADD COLUMN interrupted INTEGER DEFAULT 0", ()).await;
+        Ok(Self {
+            conn: tokio::sync::Mutex::new(conn),
+        })
+    }
+
+    pub async fn add_turn(&self, session: &str, speaker: &str, text: &str, script: Option<&str>, emb: Option<&[f32]>) -> Result<i64> {
+        self.add_turn_ext(session, speaker, text, script, emb, false).await
+    }
+
+    pub async fn add_turn_ext(
+        &self,
+        session: &str,
+        speaker: &str,
+        text: &str,
+        script: Option<&str>,
+        emb: Option<&[f32]>,
+        interrupted: bool,
+    ) -> Result<i64> {
+        let script = script.map(Value::from).unwrap_or(Value::Null);
+        let intr = if interrupted { 1i64 } else { 0i64 };
+        let conn = self.conn.lock().await;
+        match emb {
+            Some(v) => conn.execute(
+                "INSERT INTO turns (session, wall, speaker, text, script, emb, interrupted) VALUES (?1, ?2, ?3, ?4, ?5, vector32(?6), ?7)",
+                (session, now_wall(), speaker, text, script, vec_lit(v), intr),
+            ).await.map_err(e)?,
+            None => conn.execute(
+                "INSERT INTO turns (session, wall, speaker, text, script, interrupted) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (session, now_wall(), speaker, text, script, intr),
+            ).await.map_err(e)?,
+        };
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub async fn set_turn_embedding(&self, id: i64, emb: &[f32]) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute("UPDATE turns SET emb = vector32(?1) WHERE id = ?2", (vec_lit(emb), id)).await.map_err(e)?;
+        Ok(())
+    }
+
+    async fn turn_rows(mut rows: turso::Rows) -> Result<Vec<TurnRow>> {
+        let mut out = vec![];
+        while let Some(r) = rows.next().await.map_err(e)? {
+            out.push(TurnRow {
+                id: as_i64(&r.get_value(0).map_err(e)?),
+                session: as_text(&r.get_value(1).map_err(e)?),
+                wall: as_f64(&r.get_value(2).map_err(e)?),
+                speaker: as_text(&r.get_value(3).map_err(e)?),
+                text: as_text(&r.get_value(4).map_err(e)?),
+                interrupted: as_i64(&r.get_value(5).map_err(e)?) != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Last `n` turns of a session, oldest first.
+    pub async fn recent(&self, session: &str, n: i64) -> Result<Vec<TurnRow>> {
+        let conn = self.conn.lock().await;
+        let rows = conn.query(
+            "SELECT id, session, wall, speaker, text, COALESCE(interrupted, 0) FROM turns WHERE session = ?1 ORDER BY id DESC LIMIT ?2",
+            (session, n),
+        ).await.map_err(e)?;
+        let mut out = Self::turn_rows(rows).await?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Turns after `after_id` for `session`, oldest first.
+    pub async fn unsummarized_turns(&self, session: &str, after_id: i64, limit: i64) -> Result<Vec<TurnRow>> {
+        let conn = self.conn.lock().await;
+        let rows = conn.query(
+            "SELECT id, session, wall, speaker, text, COALESCE(interrupted, 0) FROM turns WHERE session = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
+            (session, after_id, limit),
+        ).await.map_err(e)?;
+        Self::turn_rows(rows).await
+    }
+
+    /// Past turns from other sessions closest in meaning to `emb`.
+    pub async fn search_turns(&self, emb: &[f32], k: i64, exclude_session: &str) -> Result<Vec<Hit>> {
+        let conn = self.conn.lock().await;
+        let rows = conn.query(
+            "SELECT id, text, vector_distance_cos(emb, vector32(?1)) AS d, speaker FROM turns
+             WHERE emb IS NOT NULL AND session != ?2 ORDER BY d LIMIT ?3",
+            (vec_lit(emb), exclude_session, k),
+        ).await.map_err(e)?;
+        Self::hits(rows, true).await
+    }
+
+    pub async fn search_facts(&self, emb: &[f32], k: i64) -> Result<Vec<Hit>> {
+        let conn = self.conn.lock().await;
+        let rows = conn.query(
+            "SELECT id, text, vector_distance_cos(emb, vector32(?1)) AS d FROM facts ORDER BY d LIMIT ?2",
+            (vec_lit(emb), k),
+        ).await.map_err(e)?;
+        Self::hits(rows, false).await
+    }
+
+    async fn hits(mut rows: turso::Rows, with_speaker: bool) -> Result<Vec<Hit>> {
+        let mut out = vec![];
+        while let Some(r) = rows.next().await.map_err(e)? {
+            out.push(Hit {
+                id: as_i64(&r.get_value(0).map_err(e)?),
+                text: as_text(&r.get_value(1).map_err(e)?),
+                distance: as_f64(&r.get_value(2).map_err(e)?),
+                speaker: with_speaker.then(|| r.get_value(3).map(|v| as_text(&v)).unwrap_or_default()),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Stores a fact, or replaces a near-duplicate (distance below `merge_distance`).
+    /// Returns (id, merged).
+    pub async fn upsert_fact(&self, text: &str, emb: &[f32], source_turn: Option<i64>, merge_distance: f64) -> Result<(i64, bool)> {
+        if let Some(near) = self.search_facts(emb, 1).await?.into_iter().next() {
+            if near.distance <= merge_distance {
+                let conn = self.conn.lock().await;
+                conn.execute(
+                    "UPDATE facts SET text = ?1, emb = vector32(?2), updated = ?3 WHERE id = ?4",
+                    (text, vec_lit(emb), now_wall(), near.id),
+                ).await.map_err(e)?;
+                return Ok((near.id, true));
+            }
+        }
+        let src = source_turn.map(Value::from).unwrap_or(Value::Null);
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO facts (wall, updated, text, source_turn, emb) VALUES (?1, ?1, ?2, ?3, vector32(?4))",
+            (now_wall(), text, src, vec_lit(emb)),
+        ).await.map_err(e)?;
+        Ok((conn.last_insert_rowid(), false))
+    }
+
+    pub async fn fact_count(&self) -> Result<i64> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query("SELECT count(*) FROM facts", ()).await.map_err(e)?;
+        Ok(match rows.next().await.map_err(e)? {
+            Some(r) => as_i64(&r.get_value(0).map_err(e)?),
+            None => 0,
+        })
+    }
+
+    pub async fn get_state(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query("SELECT value FROM self_state WHERE key = ?1", (key,)).await.map_err(e)?;
+        Ok(match rows.next().await.map_err(e)? {
+            Some(r) => Some(as_text(&r.get_value(0).map_err(e)?)),
+            None => None,
+        })
+    }
+
+    pub async fn set_state(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO self_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        ).await.map_err(e)?;
+        Ok(())
+    }
+
+    // ---------- episodes ----------
+
+    pub async fn add_episode(
+        &self,
+        session: &str,
+        start_turn: i64,
+        end_turn: i64,
+        summary: &str,
+        open_threads: &[String],
+        emb: &[f32],
+    ) -> Result<i64> {
+        let threads_json = serde_json::to_string(open_threads)?;
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO episodes (session, wall, start_turn, end_turn, summary, open_threads, emb)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, vector32(?7))",
+            (session, now_wall(), start_turn, end_turn, summary, threads_json, vec_lit(emb)),
+        ).await.map_err(e)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Most recent `n` episodes (newest first). Empty `session` matches all sessions.
+    pub async fn recent_episodes(&self, session: &str, n: i64) -> Result<Vec<EpisodeRow>> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query(
+            "SELECT id, session, wall, start_turn, end_turn, summary, open_threads FROM episodes
+             WHERE (?1 = '' OR session = ?1) ORDER BY id DESC LIMIT ?2",
+            (session, n),
+        ).await.map_err(e)?;
+        let mut out = vec![];
+        while let Some(r) = rows.next().await.map_err(e)? {
+            let threads_str = as_text(&r.get_value(6).map_err(e)?);
+            let open_threads: Vec<String> = serde_json::from_str(&threads_str).unwrap_or_default();
+            out.push(EpisodeRow {
+                id: as_i64(&r.get_value(0).map_err(e)?),
+                session: as_text(&r.get_value(1).map_err(e)?),
+                wall: as_f64(&r.get_value(2).map_err(e)?),
+                start_turn: as_i64(&r.get_value(3).map_err(e)?),
+                end_turn: as_i64(&r.get_value(4).map_err(e)?),
+                summary: as_text(&r.get_value(5).map_err(e)?),
+                open_threads,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn search_episodes(&self, emb: &[f32], k: i64) -> Result<Vec<Hit>> {
+        let conn = self.conn.lock().await;
+        let rows = conn.query(
+            "SELECT id, summary, vector_distance_cos(emb, vector32(?1)) AS d FROM episodes ORDER BY d LIMIT ?2",
+            (vec_lit(emb), k),
+        ).await.map_err(e)?;
+        Self::hits(rows, false).await
+    }
+
+    // ---------- opinions ----------
+
+    /// Inserts or updates an opinion on `topic`. When updating an existing topic,
+    /// valence moves by at most 0.15 per update so opinions drift slowly.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_opinion(
+        &self,
+        topic: &str,
+        stance: &str,
+        target_valence: f64,
+        confidence: f64,
+        reason: &str,
+        source_turn: Option<i64>,
+        emb: &[f32],
+    ) -> Result<i64> {
+        let topic = topic.trim();
+        let conf = confidence.clamp(0.0, 1.0);
+        let src = source_turn.map(Value::from).unwrap_or(Value::Null);
+        let conn = self.conn.lock().await;
+        let mut existing = conn.query("SELECT id, valence FROM opinions WHERE topic = ?1", (topic,)).await.map_err(e)?;
+        if let Some(r) = existing.next().await.map_err(e)? {
+            let id = as_i64(&r.get_value(0).map_err(e)?);
+            let old_valence = as_f64(&r.get_value(1).map_err(e)?);
+            drop(existing);
+            let delta = (target_valence.clamp(-1.0, 1.0) - old_valence).clamp(-0.15, 0.15);
+            let new_valence = (old_valence + delta).clamp(-1.0, 1.0);
+            conn.execute(
+                "UPDATE opinions SET stance = ?1, valence = ?2, confidence = ?3, reason = ?4, source_turn = ?5, updated = ?6, emb = vector32(?7) WHERE id = ?8",
+                (stance, new_valence, conf, reason, src, now_wall(), vec_lit(emb), id),
+            ).await.map_err(e)?;
+            return Ok(id);
+        }
+        drop(existing);
+        let valence = target_valence.clamp(-1.0, 1.0);
+        conn.execute(
+            "INSERT INTO opinions (topic, stance, valence, confidence, reason, source_turn, updated, emb)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, vector32(?8))",
+            (topic, stance, valence, conf, reason, src, now_wall(), vec_lit(emb)),
+        ).await.map_err(e)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub async fn search_opinions(&self, emb: &[f32], k: i64) -> Result<Vec<OpinionHit>> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query(
+            "SELECT id, topic, stance, valence, confidence, reason, vector_distance_cos(emb, vector32(?1)) AS d
+             FROM opinions ORDER BY d LIMIT ?2",
+            (vec_lit(emb), k),
+        ).await.map_err(e)?;
+        let mut out = vec![];
+        while let Some(r) = rows.next().await.map_err(e)? {
+            out.push(OpinionHit {
+                id: as_i64(&r.get_value(0).map_err(e)?),
+                topic: as_text(&r.get_value(1).map_err(e)?),
+                stance: as_text(&r.get_value(2).map_err(e)?),
+                valence: as_f64(&r.get_value(3).map_err(e)?),
+                confidence: as_f64(&r.get_value(4).map_err(e)?),
+                reason: as_text(&r.get_value(5).map_err(e)?),
+                distance: as_f64(&r.get_value(6).map_err(e)?),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn recent_opinions(&self, limit: i64) -> Result<Vec<OpinionRow>> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query(
+            "SELECT id, topic, stance, valence, confidence, reason, source_turn, updated FROM opinions ORDER BY updated DESC LIMIT ?1",
+            (limit,),
+        ).await.map_err(e)?;
+        let mut out = vec![];
+        while let Some(r) = rows.next().await.map_err(e)? {
+            let source_turn = match r.get_value(6).map_err(e)? {
+                Value::Integer(i) => Some(i),
+                _ => None,
+            };
+            out.push(OpinionRow {
+                id: as_i64(&r.get_value(0).map_err(e)?),
+                topic: as_text(&r.get_value(1).map_err(e)?),
+                stance: as_text(&r.get_value(2).map_err(e)?),
+                valence: as_f64(&r.get_value(3).map_err(e)?),
+                confidence: as_f64(&r.get_value(4).map_err(e)?),
+                reason: as_text(&r.get_value(5).map_err(e)?),
+                source_turn,
+                updated: as_f64(&r.get_value(7).map_err(e)?),
+            });
+        }
+        Ok(out)
+    }
+
+    // ---------- goals ----------
+
+    pub async fn upsert_goal(&self, title: &str, why: &str, status: &str, priority: i64, next_step: &str) -> Result<i64> {
+        let title = title.trim();
+        let status = if status.trim().is_empty() { "active" } else { status.trim() };
+        let conn = self.conn.lock().await;
+        let mut existing = conn.query("SELECT id FROM goals WHERE title = ?1", (title,)).await.map_err(e)?;
+        if let Some(r) = existing.next().await.map_err(e)? {
+            let id = as_i64(&r.get_value(0).map_err(e)?);
+            drop(existing);
+            conn.execute(
+                "UPDATE goals SET why = ?1, status = ?2, priority = ?3, next_step = ?4, updated = ?5 WHERE id = ?6",
+                (why, status, priority, next_step, now_wall(), id),
+            ).await.map_err(e)?;
+            return Ok(id);
+        }
+        drop(existing);
+        conn.execute(
+            "INSERT INTO goals (title, why, status, priority, next_step, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (title, why, status, priority, next_step, now_wall()),
+        ).await.map_err(e)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Active goals ordered by priority (lowest number first), then most recently updated.
+    pub async fn active_goals(&self, limit: i64) -> Result<Vec<GoalRow>> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query(
+            "SELECT id, title, why, status, priority, next_step, updated FROM goals
+             WHERE status = 'active' ORDER BY priority ASC, updated DESC LIMIT ?1",
+            (limit,),
+        ).await.map_err(e)?;
+        let mut out = vec![];
+        while let Some(r) = rows.next().await.map_err(e)? {
+            out.push(GoalRow {
+                id: as_i64(&r.get_value(0).map_err(e)?),
+                title: as_text(&r.get_value(1).map_err(e)?),
+                why: as_text(&r.get_value(2).map_err(e)?),
+                status: as_text(&r.get_value(3).map_err(e)?),
+                priority: as_i64(&r.get_value(4).map_err(e)?),
+                next_step: as_text(&r.get_value(5).map_err(e)?),
+                updated: as_f64(&r.get_value(6).map_err(e)?),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn set_goal_status(&self, id: i64, status: &str) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE goals SET status = ?1, updated = ?2 WHERE id = ?3",
+            (status, now_wall(), id),
+        ).await.map_err(e)?;
+        Ok(())
+    }
+
+    // ---------- action_log ----------
+
+    pub async fn log_action(
+        &self,
+        session: &str,
+        kind: &str,
+        tier: i64,
+        target: &str,
+        allowed: bool,
+        reason: &str,
+    ) -> Result<i64> {
+        let allow_int = if allowed { 1i64 } else { 0i64 };
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO action_log (session, wall, kind, tier, target, allowed, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (session, now_wall(), kind, tier, target, allow_int, reason),
+        ).await.map_err(e)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Most recent `n` logged actions (newest first). Empty `session` matches all sessions.
+    pub async fn recent_actions(&self, session: &str, n: i64) -> Result<Vec<ActionLogRow>> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query(
+            "SELECT id, session, wall, kind, tier, target, allowed, reason FROM action_log
+             WHERE (?1 = '' OR session = ?1) ORDER BY id DESC LIMIT ?2",
+            (session, n),
+        ).await.map_err(e)?;
+        let mut out = vec![];
+        while let Some(r) = rows.next().await.map_err(e)? {
+            out.push(ActionLogRow {
+                id: as_i64(&r.get_value(0).map_err(e)?),
+                session: as_text(&r.get_value(1).map_err(e)?),
+                wall: as_f64(&r.get_value(2).map_err(e)?),
+                kind: as_text(&r.get_value(3).map_err(e)?),
+                tier: as_i64(&r.get_value(4).map_err(e)?),
+                target: as_text(&r.get_value(5).map_err(e)?),
+                allowed: as_i64(&r.get_value(6).map_err(e)?) != 0,
+                reason: as_text(&r.get_value(7).map_err(e)?),
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embed::{Embed, FakeEmbed};
+
+    async fn mem() -> (Memory, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap();
+        (m, dir)
+    }
+
+    #[tokio::test]
+    async fn turns_round_trip_and_recent_order() {
+        let (m, _d) = mem().await;
+        let f = FakeEmbed;
+        m.add_turn("s1", "user", "hello there", None, Some(&f.embed("hello there").unwrap())).await.unwrap();
+        m.add_turn("s1", "ai", "hi!", Some("{}"), None).await.unwrap();
+        let r = m.recent("s1", 10).await.unwrap();
+        assert_eq!(r.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), vec!["hello there", "hi!"]);
+    }
+
+    #[tokio::test]
+    async fn fact_search_finds_closest_and_merges_duplicates() {
+        let (m, _d) = mem().await;
+        let f = FakeEmbed;
+        for t in ["user loves cats", "user hates horror games", "user plays rust every day"] {
+            m.upsert_fact(t, &f.embed(t).unwrap(), None, 0.05).await.unwrap();
+        }
+        let q = f.embed("does the user like horror games").unwrap();
+        let hits = m.search_facts(&q, 1).await.unwrap();
+        assert_eq!(hits[0].text, "user hates horror games");
+        let (_, merged) = m.upsert_fact("user hates horror games", &f.embed("user hates horror games").unwrap(), None, 0.05).await.unwrap();
+        assert!(merged);
+        assert_eq!(m.fact_count().await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn search_turns_skips_current_session() {
+        let (m, _d) = mem().await;
+        let f = FakeEmbed;
+        m.add_turn("old", "user", "my dog is named biscuit", None, Some(&f.embed("my dog is named biscuit").unwrap())).await.unwrap();
+        m.add_turn("now", "user", "my dog is named biscuit", None, Some(&f.embed("my dog is named biscuit").unwrap())).await.unwrap();
+        let hits = m.search_turns(&f.embed("dog name").unwrap(), 5, "now").await.unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn state_upsert() {
+        let (m, _d) = mem().await;
+        m.set_state("mood", "a").await.unwrap();
+        m.set_state("mood", "b").await.unwrap();
+        assert_eq!(m.get_state("mood").await.unwrap().as_deref(), Some("b"));
+    }
+
+    #[tokio::test]
+    async fn episode_round_trip_and_vector_search() {
+        let (m, _d) = mem().await;
+        let f = FakeEmbed;
+        let t1 = m.add_turn_ext("s1", "user", "we built a rust synthesizer", None, None, false).await.unwrap();
+        let t2 = m.add_turn_ext("s1", "ai", "halfway through...", None, None, true).await.unwrap();
+        let unsumm = m.unsummarized_turns("s1", 0, 10).await.unwrap();
+        assert_eq!(unsumm.len(), 2);
+        assert_eq!(m.unsummarized_turns("s1", t1, 10).await.unwrap().len(), 1);
+
+        let ep_id = m.add_episode(
+            "s1",
+            t1,
+            t2,
+            "Built a Rust audio synthesizer prototype",
+            &["test oscillators".into()],
+            &f.embed("Built a Rust audio synthesizer prototype").unwrap(),
+        ).await.unwrap();
+        m.add_episode(
+            "s1",
+            t2 + 1,
+            t2 + 2,
+            "Baked sourdough bread all afternoon",
+            &[],
+            &f.embed("Baked sourdough bread all afternoon").unwrap(),
+        ).await.unwrap();
+
+        let recent = m.recent_episodes("s1", 1).await.unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].summary, "Baked sourdough bread all afternoon");
+
+        let hits = m.search_episodes(&f.embed("rust synthesizer audio").unwrap(), 1).await.unwrap();
+        assert_eq!(hits[0].id, ep_id);
+        assert!(hits[0].text.contains("synthesizer"));
+    }
+
+    #[tokio::test]
+    async fn opinion_drift_is_clamped_and_searchable() {
+        let (m, _d) = mem().await;
+        let f = FakeEmbed;
+        let emb_rust = f.embed("rust language memory safety").unwrap();
+        m.upsert_opinion("rust", "solid systems language", 0.20, 0.7, "fast and safe", None, &emb_rust).await.unwrap();
+        // Try jumping valence from 0.20 to 0.95; clamped to +0.15 => 0.35.
+        m.upsert_opinion("rust", "love the borrow checker", 0.95, 0.9, "zero data races", Some(1), &emb_rust).await.unwrap();
+        let ops = m.recent_opinions(5).await.unwrap();
+        assert_eq!(ops.len(), 1);
+        assert!((ops[0].valence - 0.35).abs() < 1e-6, "got valence {}", ops[0].valence);
+        assert_eq!(ops[0].stance, "love the borrow checker");
+
+        m.upsert_opinion("horror games", "too stressful at night", -0.6, 0.8, "jumpscares", None, &f.embed("horror games scary").unwrap()).await.unwrap();
+        let hits = m.search_opinions(&f.embed("rust borrow checker").unwrap(), 1).await.unwrap();
+        assert_eq!(hits[0].topic, "rust");
+    }
+
+    #[tokio::test]
+    async fn goal_lifecycle_active_to_done() {
+        let (m, _d) = mem().await;
+        let g_low = m.upsert_goal("clean desk", "tidy workspace", "active", 3, "sort cables").await.unwrap();
+        let g_high = m.upsert_goal("ship v1", "finish release", "active", 1, "run tests").await.unwrap();
+        let active = m.active_goals(10).await.unwrap();
+        assert_eq!(active.iter().map(|g| g.id).collect::<Vec<_>>(), vec![g_high, g_low]);
+
+        m.set_goal_status(g_high, "done").await.unwrap();
+        let active_after = m.active_goals(10).await.unwrap();
+        assert_eq!(active_after.iter().map(|g| g.id).collect::<Vec<_>>(), vec![g_low]);
+    }
+
+    #[tokio::test]
+    async fn action_log_round_trip() {
+        let (m, _d) = mem().await;
+        m.log_action("s1", "emote", 0, "happy", true, "allowed").await.unwrap();
+        m.log_action("s1", "key_tap", 3, "term", false, "untrusted input").await.unwrap();
+        let rows = m.recent_actions("s1", 5).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, "key_tap");
+        assert!(!rows[0].allowed);
+        assert_eq!(rows[1].kind, "emote");
+        assert!(rows[1].allowed);
+    }
+
+    #[tokio::test]
+    async fn reopen_existing_db_migrates_turns_and_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let db = Builder::new_local(path.to_str().unwrap()).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "CREATE TABLE turns (id INTEGER PRIMARY KEY, session TEXT NOT NULL, wall REAL NOT NULL, speaker TEXT NOT NULL, text TEXT NOT NULL, script TEXT, emb BLOB)",
+            (),
+        ).await.unwrap();
+        conn.execute(
+            "INSERT INTO turns (session, wall, speaker, text) VALUES ('old', 1.0, 'user', 'legacy turn')",
+            (),
+        ).await.unwrap();
+        drop(conn);
+        drop(db);
+
+        let m = Memory::open(path.to_str().unwrap()).await.unwrap();
+        let rows = m.recent("old", 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "legacy turn");
+        m.add_turn_ext("old", "ai", "interrupted reply", None, None, true).await.unwrap();
+        assert_eq!(m.unsummarized_turns("old", 0, 10).await.unwrap().len(), 2);
+    }
+}

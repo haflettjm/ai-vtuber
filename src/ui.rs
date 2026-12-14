@@ -1,0 +1,590 @@
+//! Local window: serves one page and streams bus events + the live meter to it (SSE).
+//! Binds to 127.0.0.1 only.
+
+use crate::audit::{OperatorLabel, ReleaseOutcome, ReviewAction, ReviewQueue, Status};
+use crate::brain::Brain;
+use crate::events::Bus;
+use crate::session::Meter;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::stream::{Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio_stream::wrappers::{BroadcastStream, IntervalStream};
+
+const PAGE: &str = include_str!("ui/index.html");
+
+#[derive(Clone)]
+struct AppState {
+    bus: Bus,
+    meter: Arc<Mutex<Meter>>,
+    muted: Arc<AtomicBool>,
+    status: Arc<Mutex<Value>>,
+    brain: Option<Arc<Brain>>,
+    freshness_ttl_s: f64,
+    label_retention_days: u32,
+}
+
+fn now_wall() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+fn require_vtuber(headers: &HeaderMap) -> Result<(), Response> {
+    if headers.get("x-vtuber").and_then(|v| v.to_str().ok()) == Some("1") {
+        Ok(())
+    } else {
+        Err((StatusCode::FORBIDDEN, Json(json!({"error": "missing x-vtuber: 1 header"}))).into_response())
+    }
+}
+
+fn err_resp(code: StatusCode, msg: impl Into<String>) -> Response {
+    (code, Json(json!({"error": msg.into()}))).into_response()
+}
+
+fn require_audit(s: &AppState) -> Result<(Arc<Brain>, Arc<ReviewQueue>), Response> {
+    let b = s.brain.as_ref().ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain offline"))?;
+    let q = b.audit_queue().ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "audit disabled"))?;
+    Ok((b.clone(), q))
+}
+
+/// `status` is shown in the window's header (brain on/off, model); update it any time.
+pub async fn serve(
+    bus: Bus,
+    meter: Arc<Mutex<Meter>>,
+    muted: Arc<AtomicBool>,
+    status: Arc<Mutex<Value>>,
+    port: u16,
+) -> anyhow::Result<String> {
+    serve_with_brain(bus, meter, muted, status, port, None, 45.0, 30).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_brain(
+    bus: Bus,
+    meter: Arc<Mutex<Meter>>,
+    muted: Arc<AtomicBool>,
+    status: Arc<Mutex<Value>>,
+    port: u16,
+    brain: Option<Arc<Brain>>,
+    freshness_ttl_s: f64,
+    label_retention_days: u32,
+) -> anyhow::Result<String> {
+    let app = Router::new()
+        .route("/", get(|| async { Html(PAGE) }))
+        .route("/bones.js", get(|| async {
+            ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/bones.js"))
+        }))
+        .route("/events", get(events))
+        .route("/mute", post(set_mute))
+        .route("/say", post(say))
+        .route("/voices", get(get_voices))
+        .route("/voice", post(set_voice))
+        .route("/status", get(|State(s): State<AppState>| async move {
+            Json(s.status.lock().unwrap().clone())
+        }))
+        .route("/audit/turns", get(audit_list_turns))
+        .route("/audit/turns/{key}", get(audit_get_turn))
+        .route("/audit/queue", get(audit_queue))
+        .route("/audit/hold", post(audit_hold))
+        .route("/audit/release/{key}", post(audit_release))
+        .route("/audit/skip/{key}", post(audit_skip))
+        .route("/audit/label/{key}", post(audit_label))
+        .route("/interrupt", post(interrupt))
+        .with_state(AppState { bus, meter, muted, status, brain, freshness_ttl_s, label_retention_days });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(url)
+}
+
+#[derive(Deserialize)]
+struct TurnsQuery {
+    status: Option<String>,
+    source: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn audit_list_turns(State(s): State<AppState>, Query(q): Query<TurnsQuery>) -> Response {
+    let (_, queue) = match require_audit(&s) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let status = match q.status.as_deref().filter(|v| !v.is_empty()) {
+        Some(raw) => match Status::parse(raw) {
+            Some(st) => Some(st),
+            None => return err_resp(StatusCode::BAD_REQUEST, format!("unknown status: {raw}")),
+        },
+        None => None,
+    };
+    let source = q.source.as_deref().filter(|v| !v.is_empty());
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    match queue.store().list_turns(status, source, limit).await {
+        Ok(turns) => Json(json!({"turns": turns})).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn audit_get_turn(State(s): State<AppState>, AxumPath(key): AxumPath<String>) -> Response {
+    let (_, queue) = match require_audit(&s) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let turn = match queue.store().get_turn(&key).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("unknown turn: {key}")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let labels = queue.store().labels_for(&key).await.unwrap_or_default();
+    let log: Vec<Value> = queue
+        .store()
+        .state_log_for(&key)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(kind, payload)| json!({"kind": kind, "payload": payload}))
+        .collect();
+    Json(json!({"turn": turn, "labels": labels, "log": log})).into_response()
+}
+
+async fn audit_queue(State(s): State<AppState>) -> Response {
+    let (_, queue) = match require_audit(&s) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match queue.snapshot(now_wall()).await {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct HoldBody {
+    #[serde(alias = "on")]
+    hold: bool,
+}
+
+async fn audit_hold(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<HoldBody>) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let (_, queue) = match require_audit(&s) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match queue.set_hold(body.hold, "", now_wall()).await {
+        Ok(()) => Json(json!({"holding": queue.is_holding()})).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReleaseBody {
+    action: Value,
+    edited_text: Option<String>,
+}
+
+fn parse_review_action(body: ReleaseBody) -> Result<ReviewAction, Response> {
+    match body.action {
+        Value::String(ref s) if s == "approve_once" => Ok(ReviewAction::ApproveOnce),
+        Value::String(ref s) if s == "skip" => Ok(ReviewAction::Skip),
+        Value::String(ref s) if s == "edit" => {
+            let txt = body.edited_text.ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "missing edited_text"))?;
+            Ok(ReviewAction::Edit(txt))
+        }
+        Value::Object(ref map) => match map.get("edit").and_then(Value::as_str) {
+            Some(txt) => Ok(ReviewAction::Edit(txt.to_string())),
+            None => Err(err_resp(StatusCode::BAD_REQUEST, "invalid release action object")),
+        },
+        _ => Err(err_resp(StatusCode::BAD_REQUEST, "invalid release action")),
+    }
+}
+
+async fn audit_release(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+    Json(body): Json<ReleaseBody>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let (brain, queue) = match require_audit(&s) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let action = match parse_review_action(body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let killed = brain.kill_switch().is_tripped();
+    let policy = brain.policy();
+    match queue.release(&key, action, &policy, now_wall(), s.freshness_ttl_s, killed).await {
+        Ok(ReleaseOutcome::Released { script, blocked_actions, .. }) => {
+            let b = brain.clone();
+            let k = key.clone();
+            let sc = script.clone();
+            tokio::spawn(async move {
+                let _ = b.speak_released(&k, sc).await;
+            });
+            Json(json!({"outcome": "released", "script": script, "blocked_actions": blocked_actions})).into_response()
+        }
+        Ok(ReleaseOutcome::Skipped) => Json(json!({"outcome": "skipped"})).into_response(),
+        Ok(ReleaseOutcome::Expired) => Json(json!({"outcome": "expired"})).into_response(),
+        Ok(ReleaseOutcome::NotReleasable(why)) => {
+            let code = if why.contains("unknown") { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT };
+            (code, Json(json!({"outcome": "not_releasable", "reason": why, "error": why}))).into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn audit_skip(State(s): State<AppState>, headers: HeaderMap, AxumPath(key): AxumPath<String>) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let (brain, queue) = match require_audit(&s) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match queue
+        .release(&key, ReviewAction::Skip, &brain.policy(), now_wall(), s.freshness_ttl_s, false)
+        .await
+    {
+        Ok(ReleaseOutcome::Skipped) => Json(json!({"outcome": "skipped"})).into_response(),
+        Ok(ReleaseOutcome::NotReleasable(why)) => {
+            let code = if why.contains("unknown") { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT };
+            (code, Json(json!({"outcome": "not_releasable", "reason": why, "error": why}))).into_response()
+        }
+        Ok(_) => err_resp(StatusCode::CONFLICT, "unexpected skip outcome"),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct LabelBody {
+    transcription: Option<String>,
+    intent: Option<String>,
+    routing: Option<String>,
+    policy: Option<String>,
+    response_quality: Option<u8>,
+    expected_skill: Option<String>,
+    expected_output: Option<String>,
+    notes: Option<String>,
+    sampled: bool,
+    retain_days: Option<u32>,
+}
+
+async fn audit_label(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+    Json(body): Json<LabelBody>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let (_, queue) = match require_audit(&s) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match queue.store().get_turn(&key).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("unknown turn: {key}")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    let now = now_wall();
+    let days = body.retain_days.unwrap_or(s.label_retention_days);
+    let expires = if days == 0 { 0.0 } else { now + days as f64 * 86_400.0 };
+    let label = OperatorLabel {
+        id: 0,
+        turn_key: key,
+        created: now,
+        expires,
+        transcription: body.transcription,
+        intent: body.intent,
+        routing: body.routing,
+        policy: body.policy,
+        response_quality: body.response_quality,
+        expected_skill: body.expected_skill,
+        expected_output: body.expected_output,
+        notes: body.notes,
+        sampled: body.sampled,
+    };
+    match queue.store().add_label(&label).await {
+        Ok(id) => Json(json!({"id": id})).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn interrupt(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let Some(brain) = &s.brain else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain offline");
+    };
+    brain.cancel_active_turn("ui_interrupt");
+    Json(json!({"interrupted": true})).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct MuteBody {
+    muted: bool,
+}
+
+/// Mutes or unmutes the mic. Requires the custom `x-vtuber` header: browsers only send
+/// custom headers cross-origin after a CORS preflight, which this server never approves,
+/// so other websites can't flip the mic.
+async fn set_mute(
+    axum::extract::State(s): axum::extract::State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<MuteBody>,
+) -> StatusCode {
+    if headers.get("x-vtuber").and_then(|v| v.to_str().ok()) != Some("1") {
+        return StatusCode::FORBIDDEN;
+    }
+    s.muted.store(body.muted, Ordering::Relaxed);
+    StatusCode::NO_CONTENT
+}
+
+#[derive(serde::Deserialize)]
+struct SayBody {
+    text: String,
+}
+
+/// Typed message from the window, handled like a finished spoken turn. Same header guard.
+async fn say(
+    axum::extract::State(s): axum::extract::State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<SayBody>,
+) -> StatusCode {
+    if headers.get("x-vtuber").and_then(|v| v.to_str().ok()) != Some("1") {
+        return StatusCode::FORBIDDEN;
+    }
+    let text: String = body.text.trim().chars().take(2000).collect();
+    if text.is_empty() {
+        return StatusCode::BAD_REQUEST;
+    }
+    s.bus.publish(crate::events::Event::new(crate::events::TYPED_TEXT, serde_json::json!({"text": text})));
+    StatusCode::NO_CONTENT
+}
+
+#[derive(serde::Deserialize)]
+struct VoiceBody {
+    voice: String,
+}
+
+async fn get_voices() -> Response {
+    let cfg_path = std::path::Path::new("config.toml");
+    let current = crate::voice::current_voice_id_in(cfg_path);
+    Json(json!({
+        "voice_id": current,
+        "presets": crate::voice::VOICE_PRESETS,
+    }))
+    .into_response()
+}
+
+async fn set_voice(headers: HeaderMap, axum::Json(body): axum::Json<VoiceBody>) -> Response {
+    if headers.get("x-vtuber").and_then(|v| v.to_str().ok()) != Some("1") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let cfg_path = std::path::Path::new("config.toml");
+    match crate::voice::set_voice_id_in_file(cfg_path, &body.voice) {
+        Ok(voice_id) => Json(json!({ "voice_id": voice_id })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn events(
+    axum::extract::State(s): axum::extract::State<AppState>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let bus_events = BroadcastStream::new(s.bus.subscribe()).filter_map(|r| async move {
+        r.ok().and_then(|e| SseEvent::default().json_data(&e).ok()).map(Ok)
+    });
+    let meter = s.meter.clone();
+    let ticks = IntervalStream::new(tokio::time::interval(Duration::from_millis(100))).map(move |_| {
+        let m = meter.lock().unwrap().clone();
+        Ok(SseEvent::default().event("meter").json_data(&m).unwrap_or_default())
+    });
+    Sse::new(futures::stream::select(bus_events, ticks)).keep_alive(KeepAlive::default())
+}
+
+/// Opens the page as its own app window (Chromium), falling back to the default browser.
+pub fn open_window(url: &str) {
+    let profile = std::env::var("HOME").map(|h| format!("{h}/.cache/ai-vtuber-window")).unwrap_or_default();
+    for browser in ["chromium-browser", "chromium", "google-chrome"] {
+        let ok = std::process::Command::new(browser)
+            .args([format!("--app={url}"), format!("--user-data-dir={profile}"), "--window-size=1100,800".into()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok();
+        if ok {
+            return;
+        }
+    }
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::{AuditStore, ReviewQueue, Status};
+    use crate::brain::BrainConfig;
+    use crate::embed::FakeEmbed;
+    use crate::events::TURN_CANCEL;
+    use crate::llm::FakeLlm;
+    use crate::memory::Memory;
+    use crate::persona::MoodConfig;
+    use crate::voice::{FakeTts, VoiceConfig};
+
+    #[tokio::test]
+    async fn audit_routes_enforce_csrf_header_and_drive_review_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
+        let audit = AuditStore::open(dir.path().join("audit.db").to_str().unwrap()).await.unwrap();
+        let queue = Arc::new(ReviewQueue::new(audit));
+        let skills = dir.path().join("skills");
+        std::fs::create_dir(&skills).unwrap();
+
+        let bus = Bus::new();
+        let mut rx = bus.subscribe();
+        let tts = Arc::new(FakeTts::new(Duration::from_millis(5)));
+        let brain = Brain::new(
+            BrainConfig { turn_gap_ms: 10, proactive: false, skills_dir: skills.to_str().unwrap().into(), ..Default::default() },
+            MoodConfig::default(),
+            Arc::new(FakeLlm(|_, _| r#"{"lines":[{"emotion":"happy","text":"audited reply"}]}"#.into())),
+            Arc::new(FakeLlm(|_, _| "{}".into())),
+            Arc::new(FakeEmbed),
+            mem,
+            "s1".into(),
+            bus.clone(),
+        )
+        .with_voice(tts.clone(), VoiceConfig { enabled: true, ..Default::default() })
+        .with_audit(queue.clone());
+
+        tokio::spawn(brain.clone().run(bus.subscribe()));
+
+        let url = serve_with_brain(
+            bus.clone(),
+            Arc::new(Mutex::new(Meter::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(json!({"ok": true}))),
+            0,
+            Some(brain.clone()),
+            45.0,
+            30,
+        )
+        .await
+        .unwrap();
+        let base = url.trim_end_matches('/');
+        let client = reqwest::Client::new();
+
+        // Missing x-vtuber: 1 header must return 403 Forbidden.
+        assert_eq!(
+            client.post(format!("{base}/audit/hold")).json(&json!({"hold": true})).send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client.post(format!("{base}/audit/release/k")).json(&json!({"action": "approve_once"})).send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client.post(format!("{base}/interrupt")).send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        // Toggle hold on with header, submit turn, confirm held in GET /audit/queue.
+        let r = client.post(format!("{base}/audit/hold")).header("x-vtuber", "1").json(&json!({"hold": true})).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let hold_json: Value = r.json().await.unwrap();
+        assert_eq!(hold_json["holding"], true);
+
+        bus.publish(crate::events::Event::new(crate::events::TYPED_TEXT, json!({"text": "hello review"})));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let qv: Value = client.get(format!("{base}/audit/queue")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(qv["backlog"], 1);
+        let key = qv["items"][0]["turn_key"].as_str().unwrap().to_string();
+
+        // Release draft and verify speech + Played transition.
+        let rel = client
+            .post(format!("{base}/audit/release/{key}"))
+            .header("x-vtuber", "1")
+            .json(&json!({"action": "approve_once"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rel.status(), reqwest::StatusCode::OK);
+        let rel_json: Value = rel.json().await.unwrap();
+        assert_eq!(rel_json["outcome"], "released");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(tts.logged(), vec!["audited reply"]);
+
+        let turn_before = queue.store().get_turn(&key).await.unwrap().unwrap();
+        assert_eq!(turn_before.status, Status::Played);
+
+        // Store operator label and verify audit_turns evidence is untouched.
+        let lbl = client
+            .post(format!("{base}/audit/label/{key}"))
+            .header("x-vtuber", "1")
+            .json(&json!({"response_quality": 5, "notes": "clean"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lbl.status(), reqwest::StatusCode::OK);
+        let lbl_json: Value = lbl.json().await.unwrap();
+        assert!(lbl_json["id"].as_i64().unwrap() > 0);
+        assert_eq!(queue.store().get_turn(&key).await.unwrap().unwrap(), turn_before);
+
+        let detail: Value = client.get(format!("{base}/audit/turns/{key}")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(detail["labels"].as_array().unwrap().len(), 1);
+        assert!(!detail["log"].as_array().unwrap().is_empty());
+
+        // Interrupt route triggers TURN_CANCEL.
+        let int_r = client.post(format!("{base}/interrupt")).header("x-vtuber", "1").send().await.unwrap();
+        assert_eq!(int_r.status(), reqwest::StatusCode::OK);
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let e = rx.recv().await.unwrap();
+                if e.kind == TURN_CANCEL {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cancelled.data["reason"], "ui_interrupt");
+
+        // Voice routes: GET /voices lists presets; POST /voice enforces x-vtuber: 1 and validates input.
+        let gv: Value = client.get(format!("{base}/voices")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(gv["presets"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            client.post(format!("{base}/voice")).json(&json!({"voice": "sakura"})).send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/voice"))
+                .header("x-vtuber", "1")
+                .json(&json!({"voice": "invalid-voice"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+    }
+}

@@ -1,0 +1,406 @@
+//! VR and avatar control: hand-written OSC 1.0 over UDP, dry-run backend,
+//! bus state events, safety gating, and emergency stop.
+
+use crate::computer::KillSwitch;
+use crate::events::{Bus, Event, AVATAR_STATE};
+use crate::script::EMOTIONS;
+use anyhow::{bail, Result};
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::net::UdpSocket;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AvatarConfig {
+    pub enabled: bool,
+    pub backend: String,
+    pub osc_addr: String,
+}
+
+impl Default for AvatarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            backend: "dry-run".into(),
+            osc_addr: "127.0.0.1:9000".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OscArg {
+    Int(i32),
+    Float(f32),
+    Str(String),
+    Bool(bool),
+}
+
+fn push_osc_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(s.as_bytes());
+    buf.push(0);
+    while buf.len() % 4 != 0 {
+        buf.push(0);
+    }
+}
+
+/// Encodes one OSC 1.0 message packet.
+pub fn encode_osc(addr: &str, args: &[OscArg]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(addr.len() + 16);
+    push_osc_str(&mut buf, addr);
+    let mut tags = String::with_capacity(args.len() + 1);
+    tags.push(',');
+    for arg in args {
+        tags.push(match arg {
+            OscArg::Int(_) => 'i',
+            OscArg::Float(_) => 'f',
+            OscArg::Str(_) => 's',
+            OscArg::Bool(true) => 'T',
+            OscArg::Bool(false) => 'F',
+        });
+    }
+    push_osc_str(&mut buf, &tags);
+    for arg in args {
+        match arg {
+            OscArg::Int(v) => buf.extend_from_slice(&v.to_be_bytes()),
+            OscArg::Float(v) => buf.extend_from_slice(&v.to_be_bytes()),
+            OscArg::Str(s) => push_osc_str(&mut buf, s),
+            OscArg::Bool(_) => {}
+        }
+    }
+    buf
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum AvatarCmd {
+    Expression { emotion: String },
+    Speaking { on: bool },
+    Gesture { name: String },
+    Gaze { x: f32, y: f32 },
+    ParamFloat { name: String, value: f32 },
+    ParamBool { name: String, value: bool },
+    Chatbox { text: String },
+    Move { forward: f32, strafe: f32, turn: f32 },
+    StopMove,
+    TrackerPose { slot: String, pos: [f32; 3], rot: [f32; 3] },
+}
+
+/// Maps `script::EMOTIONS` labels to VRChat Expression integer indices.
+pub fn expression_index(emotion: &str) -> i32 {
+    let key = emotion.trim().to_lowercase();
+    EMOTIONS.iter().position(|&e| e == key).unwrap_or(0) as i32
+}
+
+pub fn valid_tracker_slot(slot: &str) -> bool {
+    slot == "head" || matches!(slot, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8")
+}
+
+fn param_addr(name: &str) -> String {
+    if name.starts_with('/') {
+        name.to_string()
+    } else {
+        format!("/avatar/parameters/{name}")
+    }
+}
+
+impl AvatarCmd {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Expression { .. } => "expression",
+            Self::Speaking { .. } => "speaking",
+            Self::Gesture { .. } => "gesture",
+            Self::Gaze { .. } => "gaze",
+            Self::ParamFloat { .. } => "param_float",
+            Self::ParamBool { .. } => "param_bool",
+            Self::Chatbox { .. } => "chatbox",
+            Self::Move { .. } => "move",
+            Self::StopMove => "stop_move",
+            Self::TrackerPose { .. } => "tracker_pose",
+        }
+    }
+
+    pub fn requires_trust(&self) -> bool {
+        matches!(
+            self,
+            Self::Move { .. }
+                | Self::Chatbox { .. }
+                | Self::ParamFloat { .. }
+                | Self::ParamBool { .. }
+                | Self::TrackerPose { .. }
+        )
+    }
+
+    pub fn to_osc_messages(&self) -> Result<Vec<(String, Vec<OscArg>)>> {
+        Ok(match self {
+            Self::Expression { emotion } => {
+                vec![("/avatar/parameters/Expression".into(), vec![OscArg::Int(expression_index(emotion))])]
+            }
+            Self::Speaking { on } => {
+                vec![("/avatar/parameters/Speaking".into(), vec![OscArg::Bool(*on)])]
+            }
+            Self::Gesture { name } => {
+                vec![("/avatar/parameters/Gesture".into(), vec![OscArg::Str(name.clone())])]
+            }
+            Self::Gaze { x, y } => vec![
+                ("/avatar/parameters/GazeX".into(), vec![OscArg::Float(*x)]),
+                ("/avatar/parameters/GazeY".into(), vec![OscArg::Float(*y)]),
+            ],
+            Self::ParamFloat { name, value } => vec![(param_addr(name), vec![OscArg::Float(*value)])],
+            Self::ParamBool { name, value } => vec![(param_addr(name), vec![OscArg::Bool(*value)])],
+            Self::Chatbox { text } => vec![("/chatbox/input".into(), vec![OscArg::Str(text.clone()), OscArg::Bool(true)])],
+            Self::Move { forward, strafe, turn } => vec![
+                ("/input/MoveForward".into(), vec![OscArg::Float(forward.clamp(-1.0, 1.0))]),
+                ("/input/MoveHorizontal".into(), vec![OscArg::Float(strafe.clamp(-1.0, 1.0))]),
+                ("/input/LookHorizontal".into(), vec![OscArg::Float(turn.clamp(-1.0, 1.0))]),
+            ],
+            Self::StopMove => vec![
+                ("/input/MoveForward".into(), vec![OscArg::Float(0.0)]),
+                ("/input/MoveHorizontal".into(), vec![OscArg::Float(0.0)]),
+                ("/input/LookHorizontal".into(), vec![OscArg::Float(0.0)]),
+            ],
+            Self::TrackerPose { slot, pos, rot } => {
+                if !valid_tracker_slot(slot) {
+                    bail!("invalid tracker slot: {slot}");
+                }
+                vec![
+                    (format!("/tracking/trackers/{slot}/position"), pos.iter().copied().map(OscArg::Float).collect()),
+                    (format!("/tracking/trackers/{slot}/rotation"), rot.iter().copied().map(OscArg::Float).collect()),
+                ]
+            }
+        })
+    }
+
+    pub fn to_osc_packets(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(self.to_osc_messages()?.into_iter().map(|(a, args)| encode_osc(&a, &args)).collect())
+    }
+}
+
+pub trait AvatarBackend: Send + Sync {
+    fn send(&self, cmd: &AvatarCmd) -> BoxFuture<'_, Result<String>>;
+}
+
+#[derive(Default)]
+pub struct DryRunAvatar {
+    commands: Mutex<Vec<AvatarCmd>>,
+    packets: Mutex<Vec<Vec<u8>>>,
+}
+
+impl DryRunAvatar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn recorded_commands(&self) -> Vec<AvatarCmd> {
+        self.commands.lock().unwrap().clone()
+    }
+
+    pub fn recorded_packets(&self) -> Vec<Vec<u8>> {
+        self.packets.lock().unwrap().clone()
+    }
+}
+
+impl AvatarBackend for DryRunAvatar {
+    fn send(&self, cmd: &AvatarCmd) -> BoxFuture<'_, Result<String>> {
+        let cmd = cmd.clone();
+        Box::pin(async move {
+            let pkts = cmd.to_osc_packets()?;
+            let count = pkts.len();
+            self.commands.lock().unwrap().push(cmd.clone());
+            self.packets.lock().unwrap().extend(pkts);
+            Ok(format!("dry-run: {} ({count} osc)", cmd.kind()))
+        })
+    }
+}
+
+pub struct OscAvatar {
+    socket: UdpSocket,
+    addr: String,
+}
+
+impl OscAvatar {
+    pub fn new(osc_addr: impl Into<String>) -> Result<Self> {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        Ok(Self { socket, addr: osc_addr.into() })
+    }
+}
+
+impl AvatarBackend for OscAvatar {
+    fn send(&self, cmd: &AvatarCmd) -> BoxFuture<'_, Result<String>> {
+        let cmd = cmd.clone();
+        Box::pin(async move {
+            let pkts = cmd.to_osc_packets()?;
+            for pkt in &pkts {
+                self.socket.send_to(pkt, &self.addr)?;
+            }
+            Ok(format!("osc: {} -> {} ({} packets)", cmd.kind(), self.addr, pkts.len()))
+        })
+    }
+}
+
+pub fn backend_from_config(cfg: &AvatarConfig) -> Result<Arc<dyn AvatarBackend>> {
+    match cfg.backend.as_str() {
+        "dry-run" => Ok(Arc::new(DryRunAvatar::new())),
+        "osc" => Ok(Arc::new(OscAvatar::new(&cfg.osc_addr)?)),
+        other => bail!("unknown [avatar] backend \"{other}\" (use dry-run or osc)"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvatarDecision {
+    pub allowed: bool,
+    pub reason: String,
+    pub result: String,
+}
+
+#[derive(Clone)]
+pub struct AvatarRig {
+    backend: Arc<dyn AvatarBackend>,
+    kill: KillSwitch,
+    bus: Bus,
+    enabled: bool,
+}
+
+impl AvatarRig {
+    pub fn new(backend: Arc<dyn AvatarBackend>, kill: KillSwitch, bus: Bus) -> Self {
+        Self { backend, kill, bus, enabled: true }
+    }
+
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub async fn apply(&self, cmd: &AvatarCmd, trusted: bool) -> Result<AvatarDecision> {
+        let deny = |reason: &str| {
+            let d = AvatarDecision { allowed: false, reason: reason.into(), result: String::new() };
+            self.bus.publish(Event::new(
+                AVATAR_STATE,
+                json!({"cmd": cmd, "kind": cmd.kind(), "allowed": false, "reason": d.reason, "result": ""}),
+            ));
+            Ok(d)
+        };
+        if !self.enabled {
+            return deny("avatar disabled");
+        }
+        if self.kill.is_tripped() {
+            return deny("kill switch active");
+        }
+        if !trusted && cmd.requires_trust() {
+            return deny("untrusted input cannot trigger privileged avatar commands");
+        }
+        if let AvatarCmd::TrackerPose { slot, .. } = cmd {
+            if !valid_tracker_slot(slot) {
+                return deny(&format!("invalid tracker slot: {slot}"));
+            }
+        }
+        let result = self.backend.send(cmd).await?;
+        let d = AvatarDecision { allowed: true, reason: "allowed".into(), result };
+        self.bus.publish(Event::new(
+            AVATAR_STATE,
+            json!({"cmd": cmd, "kind": cmd.kind(), "allowed": true, "reason": d.reason, "result": d.result}),
+        ));
+        Ok(d)
+    }
+
+    /// Zeroes movement and stops speaking even when the kill switch is tripped.
+    pub async fn emergency_stop(&self) -> Result<()> {
+        let cmds = [
+            AvatarCmd::Move { forward: 0.0, strafe: 0.0, turn: 0.0 },
+            AvatarCmd::Speaking { on: false },
+        ];
+        for cmd in &cmds {
+            let result = self.backend.send(cmd).await?;
+            self.bus.publish(Event::new(
+                AVATAR_STATE,
+                json!({"cmd": cmd, "kind": cmd.kind(), "allowed": true, "reason": "emergency_stop", "result": result}),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc_string_alignment_for_lengths_0_to_4() {
+        for s in ["", "a", "/a", "/ab", "/abc"] {
+            let pkt = encode_osc(s, &[]);
+            // Address portion ends before ','
+            let comma = pkt.iter().position(|&b| b == b',').unwrap();
+            assert_eq!(comma % 4, 0, "addr len not multiple of 4 for {:?}", s);
+            assert_eq!(pkt[comma - 1], 0, "addr not NUL terminated for {:?}", s);
+            assert_eq!(pkt.len() % 4, 0);
+        }
+    }
+
+    #[test]
+    fn osc_exact_byte_encoding() {
+        let pkt = encode_osc("/a", &[OscArg::Int(1)]);
+        assert_eq!(pkt, b"/a\0\0,i\0\0\0\0\0\x01");
+    }
+
+    #[tokio::test]
+    async fn osc_avatar_delivers_over_loopback_udp() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let addr = rx.local_addr().unwrap().to_string();
+
+        let osc = OscAvatar::new(&addr).unwrap();
+        osc.send(&AvatarCmd::Expression { emotion: "happy".into() }).await.unwrap();
+
+        let mut buf = [0u8; 256];
+        let (n, _) = rx.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], encode_osc("/avatar/parameters/Expression", &[OscArg::Int(1)]).as_slice());
+    }
+
+    #[test]
+    fn expression_index_covers_all_emotions() {
+        for (i, &em) in EMOTIONS.iter().enumerate() {
+            assert_eq!(expression_index(em), i as i32);
+        }
+        assert_eq!(expression_index("unknown"), 0);
+    }
+
+    #[tokio::test]
+    async fn rig_safety_and_emergency_stop() {
+        let dry = Arc::new(DryRunAvatar::new());
+        let kill = KillSwitch::new();
+        let bus = Bus::new();
+        let mut rx = bus.subscribe();
+        let rig = AvatarRig::new(dry.clone(), kill.clone(), bus);
+
+        // Expression allowed even untrusted.
+        assert!(rig.apply(&AvatarCmd::Expression { emotion: "happy".into() }, false).await.unwrap().allowed);
+
+        // Privileged commands denied when untrusted.
+        for cmd in [
+            AvatarCmd::Move { forward: 1.0, strafe: 0.0, turn: 0.0 },
+            AvatarCmd::Chatbox { text: "hi".into() },
+            AvatarCmd::ParamFloat { name: "x".into(), value: 0.5 },
+            AvatarCmd::ParamBool { name: "b".into(), value: true },
+            AvatarCmd::TrackerPose { slot: "head".into(), pos: [0.0; 3], rot: [0.0; 3] },
+        ] {
+            let d = rig.apply(&cmd, false).await.unwrap();
+            assert!(!d.allowed, "expected untrusted deny for {:?}", cmd);
+        }
+
+        // Bad tracker slot rejected even when trusted.
+        let bad = AvatarCmd::TrackerPose { slot: "9".into(), pos: [0.0; 3], rot: [0.0; 3] };
+        assert!(!rig.apply(&bad, true).await.unwrap().allowed);
+        assert!(bad.to_osc_packets().is_err());
+
+        // Emergency stop works even when kill switch is tripped.
+        kill.trip();
+        assert!(!rig.apply(&AvatarCmd::Expression { emotion: "sad".into() }, true).await.unwrap().allowed);
+        rig.emergency_stop().await.unwrap();
+
+        let cmds = dry.recorded_commands();
+        assert!(cmds.contains(&AvatarCmd::Move { forward: 0.0, strafe: 0.0, turn: 0.0 }));
+        assert!(cmds.contains(&AvatarCmd::Speaking { on: false }));
+        assert_eq!(rx.recv().await.unwrap().kind, AVATAR_STATE);
+    }
+}
