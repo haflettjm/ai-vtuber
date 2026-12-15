@@ -89,6 +89,76 @@ impl AvatarConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AvatarTelemetrySample {
+    pub wall: f64,
+    pub fps: f32,
+    pub dt_avg_ms: f32,
+    pub dt_max_ms: f32,
+    pub hitches: u32,
+    pub rig_tier: String,
+    pub phase: String,
+    pub emotion: String,
+    pub active_gestures: Vec<String>,
+    pub active_vrma: String,
+    pub vrma_weight: f32,
+    pub head_span_deg: f32,
+    pub torso_span_deg: f32,
+    pub arms_span_deg: f32,
+    pub fingers_span_deg: f32,
+    pub hips_legs_span_deg: f32,
+    pub hips_shift_cm: f32,
+    pub max_step_deg: f32,
+    pub peak_vel_deg_s: f32,
+    pub snap_count: u32,
+    pub worst_bone: String,
+    pub min_hand_mouth_cm: f32,
+    pub face_occluded_frames: u32,
+    pub jaw_open_max: f32,
+    pub visemes_ok: u32,
+    pub visemes_dropped_stale: u32,
+    pub visemes_dropped_not_speaking: u32,
+}
+
+impl AvatarTelemetrySample {
+    pub fn diagnose(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.snap_count > 0 {
+            warnings.push(format!(
+                "pose_snap: {} snaps (max {:.1} deg on {})",
+                self.snap_count, self.max_step_deg, self.worst_bone
+            ));
+        }
+        if self.face_occluded_frames > 0 {
+            warnings.push(format!(
+                "face_occluded: {} frames (min hand-mouth {:.1} cm)",
+                self.face_occluded_frames, self.min_hand_mouth_cm
+            ));
+        }
+        if self.phase == "speaking" && self.visemes_ok >= 15 && self.torso_span_deg < 2.0 {
+            warnings.push(format!("minimal_torso_motion: {:.1} deg while speaking", self.torso_span_deg));
+        }
+        if self.phase == "speaking"
+            && self.visemes_ok >= 15
+            && self.arms_span_deg < 6.0
+            && self.vrma_weight < 0.1
+        {
+            warnings.push(format!("minimal_arm_motion: {:.1} deg while speaking", self.arms_span_deg));
+        }
+        if self.visemes_dropped_not_speaking > 3 {
+            warnings.push(format!(
+                "dropped_visemes_while_muted_state: {}",
+                self.visemes_dropped_not_speaking
+            ));
+        }
+        if self.fps > 0.0 && self.fps < 24.0 {
+            warnings.push(format!("low_fps: {:.1}", self.fps));
+        }
+        warnings
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum OscArg {
     Int(i32),

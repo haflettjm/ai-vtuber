@@ -166,9 +166,9 @@ pub(crate) enum Cue {
     LookAway(bool),
 }
 
-const GESTURES: [&str; 16] = [
+const GESTURES: [&str; 17] = [
     "wave", "nod", "shake", "shrug", "bow", "point", "laugh", "think", "sigh", "scoff", "gasp",
-    "stretch", "laugh_hard", "victory", "cheer", "slump",
+    "stretch", "laugh_hard", "victory", "cheer", "slump", "dance",
 ];
 
 fn map_gesture_synonym(raw: &str) -> Option<&'static str> {
@@ -182,6 +182,7 @@ fn map_gesture_synonym(raw: &str) -> Option<&'static str> {
         "hype" | "pump" | "fistpump" | "fist_pump" | "celebrate" => Some("cheer"),
         "yawn" | "reach" | "arms_up" => Some("stretch"),
         "groan" | "defeat" | "tilt" | "slouch" | "droop" => Some("slump"),
+        "boogie" | "groove" | "vibe" | "shimmy" | "riverdance" => Some("dance"),
         _ => None,
     }
 }
@@ -238,6 +239,8 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
                         cues.push(Cue::Vocal("sigh", spoken_chars));
                     } else if low.contains("laugh") || low.contains("giggle") || low.contains("chuckle") {
                         cues.push(Cue::Vocal("laugh", spoken_chars));
+                    } else if low.contains("dance") || low.contains("groove") {
+                        cues.push(Cue::Gesture("dance"));
                     } else if low.contains("stretch") {
                         cues.push(Cue::Gesture("stretch"));
                     } else if low.contains("cheer") || low.contains("fist") {
@@ -614,7 +617,7 @@ mod tests {
     #[test]
     fn parses_vrma_big_emotes_and_synonyms() {
         let (text, cues) = performance(
-            "{gesture:victory} {emote:stretch} {cheer} {slump} {gesture:laugh_hard} {peace}",
+            "{gesture:victory} {emote:stretch} {cheer} {slump} {gesture:laugh_hard} {peace} {gesture:dance} {groove}",
         );
         assert_eq!(text, "");
         assert_eq!(
@@ -626,6 +629,8 @@ mod tests {
                 Cue::Gesture("slump"),
                 Cue::Gesture("laugh_hard"),
                 Cue::Gesture("victory"),
+                Cue::Gesture("dance"),
+                Cue::Gesture("dance"),
             ]
         );
     }

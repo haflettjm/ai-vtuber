@@ -34,6 +34,7 @@ struct AppState {
     vrm_path: std::path::PathBuf,
     animations_dir: std::path::PathBuf,
     avatar_tuning: Arc<Mutex<crate::avatar::AvatarTuning>>,
+    avatar_telemetry: Arc<Mutex<std::collections::VecDeque<Value>>>,
 }
 
 fn now_wall() -> f64 {
@@ -105,6 +106,7 @@ pub async fn serve_with_avatar(
     let vrm_path = std::path::PathBuf::from(&avatar_cfg.vrm_path);
     let animations_dir = std::path::PathBuf::from(&avatar_cfg.animations_dir);
     let avatar_tuning = Arc::new(Mutex::new(avatar_cfg.tuning()));
+    let avatar_telemetry = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(180)));
     let app = Router::new()
         .route("/avatar", get(|| async {
             ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/avatar.html")))
@@ -117,6 +119,7 @@ pub async fn serve_with_avatar(
         }))
         .route("/avatar/model.vrm", get(avatar_model))
         .route("/avatar/tuning", get(get_avatar_tuning).post(set_avatar_tuning))
+        .route("/avatar/telemetry", get(get_avatar_telemetry).post(post_avatar_telemetry))
         .route("/avatar/animations", get(list_avatar_animations))
         .route("/avatar/animations/{name}", get(get_avatar_animation))
         .route("/", get(|| async {
@@ -156,6 +159,7 @@ pub async fn serve_with_avatar(
             vrm_path,
             animations_dir,
             avatar_tuning,
+            avatar_telemetry,
         });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let url = format!("http://{}/", listener.local_addr()?);
@@ -660,6 +664,105 @@ async fn get_avatar_animation(State(s): State<AppState>, AxumPath(name): AxumPat
     }
 }
 
+async fn post_avatar_telemetry(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(mut sample): Json<crate::avatar::AvatarTelemetrySample>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    if sample.wall <= 0.0 {
+        sample.wall = now_wall();
+    }
+    let warnings = sample.diagnose();
+    let payload = json!({ "sample": sample, "warnings": warnings });
+    {
+        let mut ring = s.avatar_telemetry.lock().unwrap();
+        if ring.len() >= 180 {
+            ring.pop_front();
+        }
+        ring.push_back(payload.clone());
+    }
+    s.bus.publish(crate::events::Event::new(crate::events::AVATAR_TELEMETRY, payload));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn get_avatar_telemetry(State(s): State<AppState>) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    let items: Vec<Value> = {
+        let ring = s.avatar_telemetry.lock().unwrap();
+        ring.iter().cloned().collect()
+    };
+    let now = now_wall();
+    let count = items.len();
+    let latest = items.last().cloned();
+    let connected = latest
+        .as_ref()
+        .and_then(|v| v["sample"]["wall"].as_f64())
+        .is_some_and(|w| (now - w) <= 3.0);
+
+    let mut fps_sum = 0.0f64;
+    let mut fps_n = 0usize;
+    let mut total_snaps = 0u64;
+    let mut total_occluded = 0u64;
+    let mut total_dropped_not_speaking = 0u64;
+    let mut min_clearance: Option<f64> = None;
+    let mut spk_n = 0usize;
+    let (mut spk_torso, mut spk_arms, mut spk_hips, mut spk_head) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut recent_warnings: Vec<String> = Vec::new();
+
+    for item in &items {
+        let smp = &item["sample"];
+        if let Some(fps) = smp["fps"].as_f64().filter(|&f| f > 0.0) {
+            fps_sum += fps;
+            fps_n += 1;
+        }
+        total_snaps += smp["snap_count"].as_u64().unwrap_or(0);
+        total_occluded += smp["face_occluded_frames"].as_u64().unwrap_or(0);
+        total_dropped_not_speaking += smp["visemes_dropped_not_speaking"].as_u64().unwrap_or(0);
+        if let Some(c) = smp["min_hand_mouth_cm"].as_f64().filter(|&v| v > 0.0) {
+            min_clearance = Some(min_clearance.map_or(c, |m| m.min(c)));
+        }
+        if smp["phase"].as_str() == Some("speaking") {
+            spk_n += 1;
+            spk_torso += smp["torso_span_deg"].as_f64().unwrap_or(0.0);
+            spk_arms += smp["arms_span_deg"].as_f64().unwrap_or(0.0);
+            spk_hips += smp["hips_shift_cm"].as_f64().unwrap_or(0.0);
+            spk_head += smp["head_span_deg"].as_f64().unwrap_or(0.0);
+        }
+        if let Some(ws) = item["warnings"].as_array() {
+            for w in ws {
+                if let Some(ws_str) = w.as_str() {
+                    if recent_warnings.len() < 20 {
+                        recent_warnings.push(ws_str.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let recent: Vec<Value> = items.iter().rev().take(20).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+    let body = json!({
+        "count": count,
+        "connected": connected,
+        "avg_fps": if fps_n > 0 { fps_sum / fps_n as f64 } else { 0.0 },
+        "total_snaps": total_snaps,
+        "total_face_occluded_frames": total_occluded,
+        "total_dropped_not_speaking": total_dropped_not_speaking,
+        "min_hand_mouth_cm": min_clearance.unwrap_or(0.0),
+        "speaking_samples": spk_n,
+        "speaking_avg_torso_deg": if spk_n > 0 { spk_torso / spk_n as f64 } else { 0.0 },
+        "speaking_avg_arms_deg": if spk_n > 0 { spk_arms / spk_n as f64 } else { 0.0 },
+        "speaking_avg_hips_cm": if spk_n > 0 { spk_hips / spk_n as f64 } else { 0.0 },
+        "speaking_avg_head_deg": if spk_n > 0 { spk_head / spk_n as f64 } else { 0.0 },
+        "recent_warnings": recent_warnings,
+        "latest": latest,
+        "recent": recent,
+    });
+    ([(CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
 async fn events(
     axum::extract::State(s): axum::extract::State<AppState>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
@@ -961,5 +1064,66 @@ mod tests {
                 .status(),
             reqwest::StatusCode::BAD_REQUEST
         );
+
+        // Avatar telemetry POST enforces x-vtuber: 1, runs diagnose(), broadcasts, and aggregates.
+        assert_eq!(
+            client
+                .post(format!("{base}/avatar/telemetry"))
+                .json(&json!({"fps": 60.0}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        let bad_sample = crate::avatar::AvatarTelemetrySample {
+            fps: 60.0,
+            phase: "speaking".into(),
+            visemes_ok: 30,
+            torso_span_deg: 0.8,
+            arms_span_deg: 3.2,
+            snap_count: 2,
+            max_step_deg: 11.4,
+            worst_bone: "leftUpperArm".into(),
+            min_hand_mouth_cm: 24.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            client
+                .post(format!("{base}/avatar/telemetry"))
+                .header("x-vtuber", "1")
+                .json(&bad_sample)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NO_CONTENT
+        );
+        let tel_evt = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let e = rx.recv().await.unwrap();
+                if e.kind == crate::events::AVATAR_TELEMETRY {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tel_evt.data["sample"]["snap_count"], 2);
+        let ws = tel_evt.data["warnings"].as_array().unwrap();
+        assert!(ws.iter().any(|w| w.as_str().unwrap_or("").starts_with("pose_snap:")));
+        assert!(ws.iter().any(|w| w.as_str().unwrap_or("").starts_with("minimal_torso_motion:")));
+
+        let summary: Value = client
+            .get(format!("{base}/avatar/telemetry"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(summary["count"], 1);
+        assert_eq!(summary["total_snaps"], 2);
+        assert_eq!(summary["speaking_samples"], 1);
     }
 }

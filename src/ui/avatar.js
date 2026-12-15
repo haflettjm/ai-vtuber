@@ -145,23 +145,20 @@ function stepClips(dt) {
   for (let i = clipLayers.length - 1; i >= 0; i--) {
     const layer = clipLayers[i];
     layer.elapsed += dt;
-    if (layer.stopping) {
-      layer.weight = Math.max(0, layer.weight - dt / .32);
-      if (layer.weight <= .001) clipLayers.splice(i, 1);
-    } else if (layer.loop) {
-      layer.weight = Math.min(1, layer.weight + dt / .3);
-    } else {
-      const dur = layer.compiled.duration;
-      if (layer.elapsed >= dur) {
-        clipLayers.splice(i, 1);
-        if (studio && clipLayers.length === 0) {
-          highlight('emotes', '');
-          $('stop').hidden = true;
-        }
-      } else {
-        const fadeIn = Math.min(.3, dur * .22);
-        const fadeOut = Math.min(.42, dur * .26);
-        layer.weight = smoothstep(layer.elapsed, 0, fadeIn) * smoothstep(dur - layer.elapsed, 0, fadeOut);
+    const dur = layer.compiled.duration;
+    let tgt = 0;
+    if (!layer.stopping) {
+      if (layer.loop) tgt = 1;
+      else tgt = layer.elapsed < dur - .48 ? 1 : 0;
+    }
+    const [nextW, nextVel] = stepSpring1D(layer.weight, layer.vel, tgt, 7.5, dt);
+    layer.weight = clamp(nextW, 0, 1);
+    layer.vel = nextVel;
+    if ((layer.stopping || (!layer.loop && layer.elapsed >= dur)) && layer.weight <= .005 && Math.abs(layer.vel) < .05) {
+      clipLayers.splice(i, 1);
+      if (studio && clipLayers.length === 0) {
+        highlight('emotes', '');
+        $('stop').hidden = true;
       }
     }
   }
@@ -473,30 +470,30 @@ function animateFingers(t, dt) {
 
 function hipsAndLegs(t, dt, breath, sway) {
   if (t >= nextStanceAt) {
-    nextStanceAt = t + 3.5 + Math.random() * 3.0;
-    stanceTarget = (stanceTarget >= 0 ? -1 : 1) * (.48 + Math.random() * .42);
+    nextStanceAt = t + 2.4 + Math.random() * 2.4;
+    stanceTarget = (stanceTarget >= 0 ? -1 : 1) * (.55 + Math.random() * .4);
   }
   const swayAmp = tuning.idle_sway;
   const attBias = (emotion === 'teasing' || emotion === 'annoyed') ? 1.15 : 1;
-  stance = damp(stance, clamp(stanceTarget * attBias * swayAmp, -1, 1), speaking ? 3.5 : 2.1, dt);
-  const bounceTgt = (-.008 * pulse + .005 * affect.happy * sin(t * 5.2)) * Math.max(.35, swayAmp);
+  stance = damp(stance, clamp(stanceTarget * attBias * swayAmp, -1, 1), speaking ? 3.8 : 2.3, dt);
+  const bounceTgt = (-.018 * pulse + .008 * envelope * sin(t * 6.2) + .006 * affect.happy * sin(t * 5.2)) * Math.max(.35, swayAmp);
   hipBounce = damp(hipBounce, bounceTgt, 12, dt);
 
   addHipsOffset(
-    facing * height * (.042 * stance + .01 * sway * swayAmp),
-    height * (-.01 * Math.abs(stance) + .004 * breath * swayAmp + hipBounce),
-    facing * height * (.012 * listen - .008 * affect.surprised),
+    facing * height * (.052 * stance + .016 * sway * swayAmp),
+    height * (-.012 * Math.abs(stance) + .005 * breath * swayAmp + hipBounce),
+    facing * height * (.014 * listen - .01 * affect.surprised),
   );
-  const pelvisRoll = -.085 * stance - .022 * sway * swayAmp;
-  const pelvisYaw = .10 * stance + .03 * sin(t * .7) * swayAmp;
-  const pelvisPitch = .03 * listen - .02 * Math.abs(stance);
+  const pelvisRoll = -.115 * stance - .03 * sway * swayAmp;
+  const pelvisYaw = .135 * stance + .045 * sin(t * .85) * swayAmp;
+  const pelvisPitch = .035 * listen - .025 * Math.abs(stance);
   rotate('hips', pelvisPitch, pelvisYaw, pelvisRoll);
 
-  const legZ = -.085 * stance - .022 * sway * swayAmp;
+  const legZ = -.115 * stance - .03 * sway * swayAmp;
   for (const side of ['left', 'right']) {
     const sign = side === 'left' ? -1 : 1;
     const free = clamp(-sign * stance, 0, 1);
-    const knee = .05 + .20 * free + Math.max(0, -hipBounce * 5);
+    const knee = .055 + .22 * free + Math.max(0, -hipBounce * 6);
     rotate(side + 'UpperLeg', -knee, -pelvisYaw * .45, legZ - pelvisRoll * .85);
     rotate(side + 'LowerLeg', 1.85 * knee, 0, 0);
     rotate(side + 'Foot', -.85 * knee, pelvisYaw * .3, -legZ + pelvisRoll * .85);
@@ -522,19 +519,19 @@ function idle(t, dt) {
   const breath = (sin(t * 1.9) + .25 * sin(t * 3.5)) * swayAmp;
   const sway = sin(t * .92) * swayAmp;
   hipsAndLegs(t, dt, breath, sway);
-  rotate('spine', -.016 * breath + .065 * listen, (.038 * sin(t * .67) - .025 * sway) * swayAmp, .042 * stance + .024 * sway);
-  rotate('chest', -.022 * breath, .022 * sin(t * .53) * swayAmp, .036 * stance - .012 * sway);
-  rotate('upperChest', -.018 * breath, -.018 * stance, .03 * stance);
-  rotate('neck', -.10 * lookY + .03 * sin(t * 1.1) * swayAmp, .14 * lookX, .015 * sin(t * .77) * swayAmp);
-  rotate('head', .04 * sin(t * 1.25) * swayAmp - .16 * lookY, .19 * lookX + .03 * sin(t * .61) * swayAmp, .035 * sin(t * .9) * swayAmp + .12 * listen - .18 * ponder - .04 * stance);
+  rotate('spine', -.034 * breath + .075 * listen, (.055 * sin(t * .67) - .032 * sway) * swayAmp, .058 * stance + .032 * sway);
+  rotate('chest', -.042 * breath, .035 * sin(t * .53) * swayAmp, .048 * stance - .016 * sway);
+  rotate('upperChest', -.032 * breath, -.024 * stance, .038 * stance);
+  rotate('neck', -.10 * lookY + .04 * sin(t * 1.1) * swayAmp, .14 * lookX, .022 * sin(t * .77) * swayAmp);
+  rotate('head', .065 * sin(t * 1.25) * swayAmp - .16 * lookY, .22 * lookX + .05 * sin(t * .61) * swayAmp, .055 * sin(t * .9) * swayAmp + .12 * listen - .18 * ponder - .05 * stance);
   for (const side of ['left', 'right']) {
     const sign = side === 'left' ? -1 : 1;
     const armShift = side === 'right' ? ponder * .32 : 0;
-    rotate(side + 'Shoulder', 0, 0, -sign * (.035 + .016 * breath));
+    rotate(side + 'Shoulder', 0, 0, -sign * (.04 + .028 * breath));
     // Natural relaxed arms down by her sides, never jutting forward like a zombie.
-    rotate(side + 'UpperArm', -.06, sign * (.06 + .03 * sway + armShift * .35), sign * (1.30 + .025 * breath - armShift * .22));
-    rotate(side + 'LowerArm', 0, sign * (.16 + .03 * breath + armShift * .75), -sign * .05);
-    rotate(side + 'Hand', -.04, sign * .06, sign * .06);
+    rotate(side + 'UpperArm', -.05, sign * (.07 + .045 * sway + armShift * .35), sign * (1.24 + .04 * breath - armShift * .22));
+    rotate(side + 'LowerArm', 0, sign * (.18 + .04 * breath + armShift * .75), -sign * .06);
+    rotate(side + 'Hand', -.04, sign * .07, sign * .07);
   }
 }
 // Smooth conversational hand poses kept below mid-chest and clear of the face.
@@ -544,65 +541,68 @@ const hands = ['left', 'right'].map((side, i) => ({
 let lead = 1, paired = false, open = false, phraseArch = 0, nextPhrase = 0;
 let lastSound = -Infinity, lastAccent = -Infinity, envelope = 0, accent = 0, pulse = 0;
 function speechMotion(t, dt) {
-  const volume = speaking ? clamp(Math.max(rms * 7.5, weight), 0, 1) : 0;
-  const onset = volume > .025 && t - lastSound > .65;
-  if (volume > .025) lastSound = t;
-  if (volume > .025 && (onset || t >= nextPhrase)) {
+  const volume = speaking ? clamp(Math.max(rms * 9.5, weight * 1.1), 0, 1) : 0;
+  const onset = volume > .02 && t - lastSound > .55;
+  if (volume > .02) lastSound = t;
+  if (volume > .02 && (onset || t >= nextPhrase)) {
     lead = -lead;
     phraseArch = (phraseArch + 1) % 4;
     paired = phraseArch === 2 || phraseArch === 3;
     open = phraseArch === 0 || phraseArch === 2;
-    if (Math.random() < .65) stanceTarget = lead * (.5 + Math.random() * .35);
-    nextPhrase = t + 2.4 + Math.random() * 1.4 - .5 * energy;
+    if (Math.random() < .75) stanceTarget = lead * (.55 + Math.random() * .4);
+    nextPhrase = t + 1.5 + Math.random() * 1.1 - .35 * energy;
   }
-  if (volume > envelope + .14 && t - lastAccent > .48 - .15 * energy) {
+  if (volume > envelope + .09 && t - lastAccent > .38 - .12 * energy) {
     accent = volume;
     lastAccent = t;
   }
   envelope = damp(envelope, volume, volume > envelope ? 12 : 5, dt);
   pulse = damp(pulse, accent, 12, dt);
   accent = damp(accent, 0, 5, dt);
-  const voice = speaking ? 1 - smoothstep(t - lastSound, .25, .85) : 0;
-  const emphasis = (.45 + energy * .55) * (envelope * .45 + pulse);
+  const voice = speaking ? 1 - smoothstep(t - lastSound, .35, .95) : 0;
+  const emphasis = (.55 + energy * .55) * (envelope * .65 + pulse);
   const talkAmp = tuning.talk_amplitude;
+  let vrmaCover = 0;
+  for (const layer of clipLayers) vrmaCover = Math.max(vrmaCover, layer.weight);
+  const yieldScale = clamp(1 - .85 * vrmaCover, .1, 1);
   const occupied = active.has('shrug') || active.has('bow');
   for (const hand of hands) {
     const { side, sign } = hand;
     hand.arch = phraseArch;
     const busy = occupied || (sign === 1 && (active.has('wave') || active.has('point') || active.has('think')));
-    const strength = phraseArch === 1 ? (sign === lead ? 1 : .6) : (sign === lead ? 1 : paired ? .78 : .18);
-    const target = busy ? 0 : voice * strength * (.78 + energy * .16 + emphasis * .14) * talkAmp;
-    const speed = sign === lead ? 5.5 + energy * 2 : 4.5;
-    hand.lift = damp(hand.lift, target, busy ? 12 : speed, dt);
-    hand.bend = damp(hand.bend, hand.lift, busy ? 14 : 9, dt);
-    hand.wrist = damp(hand.wrist, hand.bend, busy ? 16 : 8, dt);
+    const strength = phraseArch === 1 ? (sign === lead ? 1.05 : .65) : (sign === lead ? 1.05 : paired ? .82 : .24);
+    const target = busy ? 0 : voice * strength * (.88 + energy * .18 + emphasis * .18) * talkAmp * yieldScale;
+    const speed = sign === lead ? 5.8 + energy * 2 : 4.6;
+    hand.lift = damp(hand.lift, target, busy ? 10 : speed, dt);
+    hand.bend = damp(hand.bend, hand.lift, busy ? 12 : 9, dt);
+    hand.wrist = damp(hand.wrist, hand.bend, busy ? 14 : 8, dt);
     hand.turn = damp(hand.turn, open ? 1 : 0, 4, dt);
     if (hand.wrist + hand.lift < .002) continue;
-    const lift = clamp(hand.lift, 0, 1.35);
-    const bend = clamp(hand.bend, 0, 1.25);
-    const wrist = clamp(hand.wrist, 0, 1.25);
+    const lift = clamp(hand.lift, 0, 1.4);
+    const bend = clamp(hand.bend, 0, 1.3);
+    const wrist = clamp(hand.wrist, 0, 1.3);
     const turn = hand.turn;
     const isOffHip = phraseArch === 1 && sign !== lead;
     if (isOffHip) {
-      rotate(side + 'Shoulder', 0, 0, -sign * .05 * lift);
-      rotate(side + 'UpperArm', -.05 * lift, -sign * .10 * lift, -sign * .22 * lift);
-      rotate(side + 'LowerArm', 0, sign * clamp(.72 * bend, 0, .92), -sign * .12 * bend);
-      rotate(side + 'Hand', .14 * wrist, -sign * .15 * wrist, -sign * .18 * wrist);
+      rotate(side + 'Shoulder', 0, 0, -sign * .07 * lift);
+      rotate(side + 'UpperArm', -.05 * lift, -sign * .14 * lift, -sign * .28 * lift);
+      rotate(side + 'LowerArm', 0, sign * clamp(.74 * bend, 0, .88), -sign * .16 * bend);
+      rotate(side + 'Hand', .18 * wrist, -sign * .2 * wrist, -sign * .22 * wrist);
     } else {
-      // Keep elbows low and slightly outward (-sign on Z) so hands gesture at waist/rib height, never near mouth.
-      const wide = phraseArch === 2 ? 1.25 : 1.0;
-      rotate(side + 'Shoulder', 0, sign * .07 * lift, -sign * .08 * lift);
-      rotate(side + 'UpperArm', (.28 - .24 * turn) * lift, sign * (.24 * wide) * lift, -sign * (.16 + .10 * turn) * wide * lift);
-      rotate(side + 'LowerArm', 0, sign * clamp((.52 + .22 * emphasis) * bend, 0, .92), -sign * (.10 * wide) * bend);
-      rotate(side + 'Hand', -(.35 + .45 * turn) * wrist, sign * .22 * wrist, sign * (.18 - .32 * emphasis) * wrist);
+      // Expressive outward forearms at waist/rib height, abducted clear of the mouth.
+      const wide = phraseArch === 2 ? 1.3 : 1.05;
+      rotate(side + 'Shoulder', 0, sign * .1 * lift, -sign * .12 * lift);
+      rotate(side + 'UpperArm', (.22 - .12 * turn) * lift, sign * (.3 * wide) * lift, -sign * (.34 + .16 * turn) * wide * lift);
+      rotate(side + 'LowerArm', 0, sign * clamp((.58 + .24 * emphasis) * bend, 0, .88), -sign * (.18 * wide) * bend);
+      rotate(side + 'Hand', -(.42 + .48 * turn) * wrist, sign * .26 * wrist, sign * (.24 - .36 * emphasis) * wrist);
     }
   }
-  const lean = (hands[1].lift - hands[0].lift) * Math.min(1.2, Math.max(.4, talkAmp));
-  const talkHead = Math.min(1.4, talkAmp);
-  rotate('spine', .025 * envelope * talkHead, .065 * lean, -.035 * lean);
-  rotate('chest', -.03 * emphasis * talkHead, .045 * lean, -.018 * lean);
-  rotate('upperChest', -.025 * emphasis * talkHead, .035 * lean, 0);
-  rotate('head', (.08 * emphasis - .04 * envelope * valence) * talkHead, -.055 * lean, .048 * lean);
+  const lean = (hands[1].lift - hands[0].lift) * Math.min(1.25, Math.max(.55, talkAmp));
+  const talkHead = Math.min(1.4, talkAmp) * yieldScale;
+  rotate('spine', (.065 * envelope - .04 * pulse) * talkHead, .11 * lean, -.06 * lean);
+  rotate('chest', -.075 * emphasis * talkHead, .085 * lean, -.04 * lean);
+  rotate('upperChest', -.055 * emphasis * talkHead, .065 * lean, -.025 * lean);
+  rotate('head', (.14 * emphasis - .06 * envelope * valence) * talkHead, -.11 * lean, .095 * lean);
 }
 function conversation(t, dt) {
   listen = damp(listen, +listening, 6, dt);
@@ -743,6 +743,19 @@ const gestures = {
     rotate('chest', .14 * a, 0, 0);
     rotate('head', .22 * a, 0, .06 * a);
   }],
+  dance: [2.8, (a, u) => {
+    smile = .85 * a;
+    const sw = sin(u * PI * 4);
+    const beat = .5 - .5 * Math.cos(u * PI * 8);
+    rotate('hips', 0, .08 * a * sw, -.08 * a * sw);
+    rotate('spine', .04 * a * beat, -.06 * a * sw, .06 * a * sw);
+    rotate('chest', -.04 * a * beat, 0, .05 * a * sw);
+    rotate('head', .06 * a * beat, 0, .09 * a * sw);
+    rotate('leftUpperArm', .1 * a, -.2 * a, -.45 * a - .25 * a * sw);
+    rotate('rightUpperArm', .1 * a, .2 * a, .45 * a - .25 * a * sw);
+    rotate('leftLowerArm', 0, -.6 * a, .25 * a);
+    rotate('rightLowerArm', 0, .6 * a, -.25 * a);
+  }],
 };
 const active = new Map();
 function gesture(name) {
@@ -750,6 +763,7 @@ function gesture(name) {
     playVrmaEmote(name);
     return;
   }
+  if (clipLayers.some(l => l.weight > .3)) return;
   if (Object.hasOwn(gestures, name)) active.set(name, now());
 }
 function overlay(t) {
@@ -776,6 +790,11 @@ function stopSpeech(interrupted = false) {
     afterglowUntil = now() + .9;
   }
 }
+function softInterrupt() {
+  stopSpeech(true);
+  stopClip();
+  listening = thinking = false;
+}
 function reset() {
   stopSpeech(false);
   afterglowUntil = -Infinity;
@@ -793,7 +812,7 @@ function reset() {
 }
 function command({ allowed, cmd, reason }) {
   if (allowed !== true || !cmd) return;
-  if (reason === 'emergency_stop') return reset();
+  if (reason === 'emergency_stop') return softInterrupt();
   switch (cmd.op) {
     case 'expression': expression(cmd.emotion); break;
     case 'gesture': gesture(cmd.name.toLowerCase()); break;
@@ -855,7 +874,20 @@ function receive({ type, data, wall }) {
       break;
     case 'speech_viseme': {
       const age = Math.max(0, Date.now() / 1000 - wall);
-      if (!speaking || wall < lastWall || age > stale) break;
+      if (wall < lastWall || age > stale) {
+        tel.visemesDroppedStale++;
+        break;
+      }
+      if (!speaking) {
+        if ((data.weight ?? 0) > .015 || (data.rms ?? 0) > .004) {
+          speaking = true;
+          thinking = listening = false;
+        } else {
+          tel.visemesDroppedNotSpeaking++;
+          break;
+        }
+      }
+      tel.visemesOk++;
       lastWall = wall;
       frameTime = now() - age;
       viseme = Object.hasOwn(mouth, data.viseme) ? data.viseme : '';
@@ -875,7 +907,7 @@ function receive({ type, data, wall }) {
     case 'avatar_state': command(data); break;
     case 'avatar_tuning': applyTuning(data); break;
     case 'speech_end': stopSpeech(false); break;
-    case 'speech_cancel': case 'turn_cancel': stopSpeech(true); break;
+    case 'speech_cancel': case 'turn_cancel': softInterrupt(); break;
     case 'session_end': reset(); break;
   }
 }
@@ -929,8 +961,9 @@ function stopClip() {
 function playVrmaEmote(name) {
   const compiled = vrmaLibrary.get(name);
   if (!compiled || !vrm) return;
+  active.clear();
   for (const layer of clipLayers) layer.stopping = true;
-  clipLayers.push({ compiled, elapsed: 0, loop: false, stopping: false, weight: 0 });
+  clipLayers.push({ compiled, elapsed: 0, loop: false, stopping: false, weight: 0, vel: 0 });
   if (clipLayers.length > 2) clipLayers.shift();
   if (studio) {
     highlight('emotes', name.replace(/_/g, ' '));
@@ -940,8 +973,9 @@ function playVrmaEmote(name) {
 function play(animation, name) {
   if (!animation) throw new Error('No VRM animation in this file.');
   const compiled = compileVrma(animation, name);
+  active.clear();
   for (const layer of clipLayers) layer.stopping = true;
-  clipLayers.push({ compiled, elapsed: 0, loop: true, stopping: false, weight: 0 });
+  clipLayers.push({ compiled, elapsed: 0, loop: true, stopping: false, weight: 0, vel: 0 });
   if (clipLayers.length > 2) clipLayers.shift();
   if (studio) {
     $('stop').hidden = false;
@@ -1097,7 +1131,7 @@ function buttons(id, items, run) {
 if (studio) {
   buttons('cameras', presets, frame);
   buttons('expressions', emotions, expression);
-  buttons('gestures', Object.fromEntries(Object.entries(gestures).filter(([k]) => !['stretch', 'laugh_hard', 'victory', 'cheer', 'slump'].includes(k))), gesture);
+  buttons('gestures', Object.fromEntries(Object.entries(gestures).filter(([k]) => !['stretch', 'laugh_hard', 'victory', 'cheer', 'slump', 'dance'].includes(k))), gesture);
   buttons('tune-presets', tuningPresets, p => pushTuning(tuningPresets[p]));
   for (const [id, key] of [
     ['tune-spring', 'spring_stiffness'],
@@ -1135,6 +1169,162 @@ function hud(t) {
   $('level').style.transform = `scaleX(${weight})`;
   $('viseme').textContent = viseme || 'Off';
 }
+const TEL_BONES = [
+  'hips', 'spine', 'chest', 'upperChest', 'neck', 'head',
+  'leftShoulder', 'rightShoulder', 'leftUpperArm', 'rightUpperArm',
+  'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand',
+  'leftUpperLeg', 'rightUpperLeg',
+  'leftIndexProximal', 'rightIndexProximal', 'leftMiddleProximal', 'rightMiddleProximal',
+];
+const prevBoneQ = new Map();
+const tmpHeadW = new THREE.Vector3(), tmpMouthW = new THREE.Vector3(), tmpPtA = new THREE.Vector3(), tmpPtB = new THREE.Vector3(), tmpMid = new THREE.Vector3();
+const tel = {
+  frames: 0, dtSum: 0, dtMax: 0, hitches: 0, lastPost: 0,
+  spanMin: new Map(), spanMax: new Map(),
+  hipsMin: [Infinity, Infinity, Infinity], hipsMax: [-Infinity, -Infinity, -Infinity],
+  maxStepDeg: 0, peakVelDegS: 0, snapCount: 0, worstBone: '',
+  minHandMouthCm: Infinity, faceOccludedFrames: 0, jawOpenMax: 0,
+  visemesOk: 0, visemesDroppedStale: 0, visemesDroppedNotSpeaking: 0,
+};
+function resetTelWindow(t) {
+  tel.frames = 0; tel.dtSum = 0; tel.dtMax = 0; tel.hitches = 0; tel.lastPost = t;
+  tel.spanMin.clear(); tel.spanMax.clear();
+  tel.hipsMin = [Infinity, Infinity, Infinity];
+  tel.hipsMax = [-Infinity, -Infinity, -Infinity];
+  tel.maxStepDeg = 0; tel.peakVelDegS = 0; tel.snapCount = 0; tel.worstBone = '';
+  tel.minHandMouthCm = Infinity; tel.faceOccludedFrames = 0; tel.jawOpenMax = 0;
+  tel.visemesOk = 0; tel.visemesDroppedStale = 0; tel.visemesDroppedNotSpeaking = 0;
+}
+function quatAngleDeg(q1, q2) {
+  const d = clamp(Math.abs(q1.dot(q2)), 0, 1);
+  return 2 * Math.acos(d) * 180 / PI;
+}
+function recordTelemetryFrame(t, dt) {
+  if (!vrm) return;
+  if (tel.lastPost === 0) tel.lastPost = t;
+  tel.frames++;
+  tel.dtSum += dt;
+  if (dt > tel.dtMax) tel.dtMax = dt;
+  if (dt > .045) tel.hitches++;
+  const jaw = Math.max(morphState[ARKIT_IDX.jawOpen] * 1.85, weight * 1.15);
+  if (jaw > tel.jawOpenMax) tel.jawOpenMax = jaw;
+
+  for (const name of TEL_BONES) {
+    const entry = bones.get(name);
+    if (!entry) continue;
+    const qNow = entry.node.quaternion;
+    const restDeg = quatAngleDeg(entry.q, qNow);
+    tel.spanMin.set(name, Math.min(tel.spanMin.get(name) ?? Infinity, restDeg));
+    tel.spanMax.set(name, Math.max(tel.spanMax.get(name) ?? -Infinity, restDeg));
+    const qPrev = prevBoneQ.get(name);
+    if (qPrev) {
+      const stepDeg = quatAngleDeg(qPrev, qNow);
+      const vel = stepDeg / Math.max(dt, .004);
+      if (stepDeg > tel.maxStepDeg) {
+        tel.maxStepDeg = stepDeg;
+        tel.worstBone = name;
+      }
+      if (vel > tel.peakVelDegS) tel.peakVelDegS = vel;
+      if (stepDeg > 4.5 && dt < .045) tel.snapCount++;
+      qPrev.copy(qNow);
+    } else {
+      prevBoneQ.set(name, qNow.clone());
+    }
+  }
+  const hipsNode = bones.get('hips')?.node;
+  if (hipsNode) {
+    const p = hipsNode.position;
+    const arr = [p.x, p.y, p.z];
+    for (let k = 0; k < 3; k++) {
+      if (arr[k] < tel.hipsMin[k]) tel.hipsMin[k] = arr[k];
+      if (arr[k] > tel.hipsMax[k]) tel.hipsMax[k] = arr[k];
+    }
+  }
+  const headNode = bones.get('head')?.node;
+  if (headNode && height > 0) {
+    headNode.getWorldPosition(tmpHeadW);
+    tmpMouthW.set(tmpHeadW.x, tmpHeadW.y - .035 * height, tmpHeadW.z + .075 * height * facing);
+    let occluded = false;
+    for (const side of ['left', 'right']) {
+      const handNode = bones.get(side + 'Hand')?.node;
+      const elbowNode = bones.get(side + 'LowerArm')?.node;
+      if (!handNode) continue;
+      handNode.getWorldPosition(tmpPtA);
+      const pts = [tmpPtA];
+      if (elbowNode) {
+        elbowNode.getWorldPosition(tmpPtB);
+        tmpMid.copy(tmpPtA).add(tmpPtB).multiplyScalar(.5);
+        pts.push(tmpMid);
+      }
+      for (const pt of pts) {
+        const distCm = pt.distanceTo(tmpMouthW) * 100;
+        if (distCm < tel.minHandMouthCm) tel.minHandMouthCm = distCm;
+        if (Math.abs(pt.x - tmpMouthW.x) < .075 * height
+          && Math.abs(pt.y - tmpMouthW.y) < .065 * height
+          && (pt.z - tmpMouthW.z) * facing > -.02 * height) {
+          occluded = true;
+        }
+      }
+    }
+    if (occluded) tel.faceOccludedFrames++;
+  }
+  if (t - tel.lastPost >= 1) flushTelemetry(t);
+}
+function flushTelemetry(t) {
+  const span = name => Math.max(0, (tel.spanMax.get(name) ?? 0) - (tel.spanMin.get(name) ?? 0));
+  const headSpan = span('head') + .5 * span('neck');
+  const torsoSpan = span('spine') + span('chest') + span('upperChest');
+  const armsSpan = Math.max(span('leftUpperArm') + span('leftLowerArm'), span('rightUpperArm') + span('rightLowerArm'));
+  const fingersSpan = Math.max(span('leftIndexProximal'), span('rightIndexProximal'), span('leftMiddleProximal'), span('rightMiddleProximal'));
+  const hipsLegsSpan = Math.max(span('hips'), span('leftUpperLeg'), span('rightUpperLeg'));
+  const hipsShiftCm = tel.hipsMax[0] > -Infinity
+    ? Math.hypot(tel.hipsMax[0] - tel.hipsMin[0], tel.hipsMax[1] - tel.hipsMin[1], tel.hipsMax[2] - tel.hipsMin[2]) * 100
+    : 0;
+  let topLayer = null;
+  for (const l of clipLayers) if (!topLayer || l.weight > topLayer.weight) topLayer = l;
+  const dtAvg = tel.frames ? tel.dtSum / tel.frames : 0;
+  const payload = {
+    fps: dtAvg > 0 ? 1 / dtAvg : 0,
+    dt_avg_ms: dtAvg * 1000,
+    dt_max_ms: tel.dtMax * 1000,
+    hitches: tel.hitches,
+    rig_tier: rigTier,
+    phase: listening ? 'listening' : thinking ? 'thinking' : speaking ? 'speaking' : 'idle',
+    emotion,
+    active_gestures: [...active.keys()],
+    active_vrma: topLayer ? topLayer.compiled.name : '',
+    vrma_weight: topLayer ? topLayer.weight : 0,
+    head_span_deg: headSpan,
+    torso_span_deg: torsoSpan,
+    arms_span_deg: armsSpan,
+    fingers_span_deg: fingersSpan,
+    hips_legs_span_deg: hipsLegsSpan,
+    hips_shift_cm: hipsShiftCm,
+    max_step_deg: tel.maxStepDeg,
+    peak_vel_deg_s: tel.peakVelDegS,
+    snap_count: tel.snapCount,
+    worst_bone: tel.worstBone,
+    min_hand_mouth_cm: Number.isFinite(tel.minHandMouthCm) ? tel.minHandMouthCm : 0,
+    face_occluded_frames: tel.faceOccludedFrames,
+    jaw_open_max: tel.jawOpenMax,
+    visemes_ok: tel.visemesOk,
+    visemes_dropped_stale: tel.visemesDroppedStale,
+    visemes_dropped_not_speaking: tel.visemesDroppedNotSpeaking,
+  };
+  if (studio) {
+    const el = $('telemetry-line');
+    if (el) {
+      el.textContent = `Torso ${torsoSpan.toFixed(1)}° · Arms ${armsSpan.toFixed(1)}° · Clear ${payload.min_hand_mouth_cm.toFixed(0)}cm · Snaps ${tel.snapCount}`;
+    }
+  }
+  resetTelWindow(t);
+  fetch('/avatar/telemetry', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-vtuber': '1' },
+    body: JSON.stringify(payload),
+  }).catch(() => {});
+}
+
 let request, previous = 0, next = 0;
 function animate(ms) {
   request = requestAnimationFrame(animate);
@@ -1157,6 +1347,7 @@ function animate(ms) {
   updateFaceState(t, dt);
   vrm.update(dt);
   applyDirectMorphs();
+  recordTelemetryFrame(t, dt);
   renderer.render(scene, camera);
 }
 fetch('/avatar/tuning', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(applyTuning).catch(() => {});

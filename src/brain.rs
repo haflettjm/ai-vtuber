@@ -1361,6 +1361,7 @@ impl Brain {
                             "wave" => "nod",
                             "victory" => "cheer",
                             "cheer" => "point",
+                            "dance" => "cheer",
                             "laugh_hard" => "laugh",
                             "stretch" => "shrug",
                             "slump" => "sigh",
@@ -2662,6 +2663,9 @@ fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
     if ["hey", "hi", "yo", "hello", "welcome"].iter().any(|w| has_word(w)) {
         return Some("wave");
     }
+    if ["dance", "dancing", "groove", "riverdance", "moves"].iter().any(|w| has_word(w)) {
+        return Some("dance");
+    }
     if ["gg", "clutch", "undefeated", "easy win"].iter().any(|w| low.contains(w))
         || (emotion == "excited" && low.contains("let's go"))
     {
@@ -2750,7 +2754,7 @@ fn speaker_static_system(persona: &str) -> String {
          <your spoken reply only: 1 to 3 short sentences, no markdown or emoji>\n\
          - Anti-template rules: NEVER open by repeating or echoing their words back as a question. Do NOT end every reply with a question; land most turns on a statement, riff, or punchline. Vary your sentence openings every turn (avoid crutch words like Bro, Nah, Alright, Oh).\n\
          - Inline vocal tags (place right before the words they color): {audio_tags}. Use at most 1 when laughing, scoffing, or sarcastic. NEVER put spoken words or swear words inside brackets: write plain `fuck`, never `[fuck]`.\n\
-         - Body language cues: include 1 or 2 natural stage tags inline where she moves, such as {{gesture:shrug}}, {{gesture:point}}, {{gesture:nod}}, {{gesture:shake}}, {{gesture:laugh}}, {{gesture:think}}, {{gesture:wave}}, {{gesture:scoff}}, {{gesture:sigh}}, {{gesture:gasp}}, {{look:away}}, or {{look:camera}}. For standout moments use big emotes: {{gesture:victory}}, {{gesture:cheer}}, {{gesture:laugh_hard}}, {{gesture:stretch}}, or {{gesture:slump}}.\n\
+         - Body language cues: include 1 or 2 natural stage tags inline where she moves, such as {{gesture:shrug}}, {{gesture:point}}, {{gesture:nod}}, {{gesture:shake}}, {{gesture:laugh}}, {{gesture:think}}, {{gesture:wave}}, {{gesture:scoff}}, {{gesture:sigh}}, {{gesture:gasp}}, {{look:away}}, or {{look:camera}}. For standout moments use big emotes: {{gesture:dance}}, {{gesture:victory}}, {{gesture:cheer}}, {{gesture:laugh_hard}}, {{gesture:stretch}}, or {{gesture:slump}}. Use {{face:<emotion>}} inline whenever her expression pivots mid-reply.\n\
          - Pick an expressive <emotion> matching her actual attitude (teasing, happy, excited, annoyed, surprised, angry, sad, shy, calm); only use neutral for flat filler.\n\
          - Mood proportionality: normal chat uses 0.0 deltas; criticism, insults, or rough interruptions MUST drop valence_delta (-0.12 to -0.24, label like salty/annoyed/unimpressed/defensive); genuine laughs or hype raise it (+0.08 to +0.20).\n\
          - emotion must be one of: {}",
@@ -2850,6 +2854,7 @@ or \"figure out what's on their mind\". Keep the current goal until it plays out
 - why: one short phrase.\n\
 - plan: 1-3 concrete banter moves toward the goal.\n\
 - notes: up to 4 short tactical notes for the speaker (what joke landed, what to clap back on, tone). \
+Nova has a live 3D VRM avatar body and expressive voice on stage: when asked to emote, make a face, pose, or dance, tell the speaker to commit physically with emotion and gesture tags instead of claiming she has no body. \
 Never tell the speaker to be gentle, match low energy, or probe their feelings.\n\
 - queue: up to 4 ordered intentions `[{\"what\":\"...\",\"urgency\":\"soon|lull|weave\"}]` (add, reorder, or drop stale items; \
 \"soon\" for quick follow-ups, \"lull\" for quiet moments, \"weave\" to work into the next normal reply).\n\

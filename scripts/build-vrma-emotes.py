@@ -105,12 +105,12 @@ def set_finger_profile(
 def rest_pose_frame() -> tuple[dict[str, tuple[float, float, float]], tuple[float, float, float], dict[str, float]]:
     """Natural relaxed standing pose matching avatar.js idle defaults."""
     rot: dict[str, tuple[float, float, float]] = {name: (0.0, 0.0, 0.0) for name, _ in BONE_PARENTS}
-    rot["leftUpperArm"] = (-0.06, -0.06, -1.30)
-    rot["rightUpperArm"] = (-0.06, 0.06, 1.30)
-    rot["leftLowerArm"] = (0.0, -0.16, 0.05)
-    rot["rightLowerArm"] = (0.0, 0.16, -0.05)
-    rot["leftHand"] = (-0.04, -0.06, -0.06)
-    rot["rightHand"] = (-0.04, 0.06, 0.06)
+    rot["leftUpperArm"] = (-0.05, -0.07, -1.24)
+    rot["rightUpperArm"] = (-0.05, 0.07, 1.24)
+    rot["leftLowerArm"] = (0.0, -0.18, 0.06)
+    rot["rightLowerArm"] = (0.0, 0.18, -0.06)
+    rot["leftHand"] = (-0.04, -0.07, -0.07)
+    rot["rightHand"] = (-0.04, 0.07, 0.07)
     for side in ("left", "right"):
         set_finger_profile(rot, side, (0.16, 0.22, 0.12), (0.18, 0.25, 0.32, 0.39))
     return rot, (0.0, REST_HIPS_Y, 0.0), {}
@@ -125,14 +125,15 @@ def add_planted_knees(
     hip_drop: float,
     stance: float = 0.0,
 ) -> None:
-    pelvis_roll = -0.06 * stance
-    pelvis_yaw = 0.08 * stance
+    pelvis_roll = -0.085 * stance
+    pelvis_yaw = 0.10 * stance
+    leg_z = -0.085 * stance
     for side, sign in (("left", -1.0), ("right", 1.0)):
         free = max(0.0, min(1.0, -sign * stance))
-        knee = 0.05 + 0.18 * free + max(0.0, hip_drop * 8.5)
-        rot[f"{side}UpperLeg"] = (-knee, -pelvis_yaw * 0.4, -pelvis_roll * 0.8)
+        knee = 0.055 + 0.20 * free + max(0.0, hip_drop * 8.5)
+        rot[f"{side}UpperLeg"] = (-knee, -pelvis_yaw * 0.45, leg_z - pelvis_roll * 0.85)
         rot[f"{side}LowerLeg"] = (1.85 * knee, 0.0, 0.0)
-        rot[f"{side}Foot"] = (-0.85 * knee, pelvis_yaw * 0.25, pelvis_roll * 0.8)
+        rot[f"{side}Foot"] = (-0.85 * knee, pelvis_yaw * 0.3, -leg_z + pelvis_roll * 0.85)
 
 
 def sample_stretch(t: float, dur: float) -> tuple[dict[str, tuple[float, float, float]], tuple[float, float, float], dict[str, float]]:
@@ -283,12 +284,48 @@ def sample_slump(t: float, dur: float) -> tuple[dict[str, tuple[float, float, fl
     return rot, hips, expr
 
 
+def sample_dance(t: float, dur: float) -> tuple[dict[str, tuple[float, float, float]], tuple[float, float, float], dict[str, float]]:
+    u = t / dur
+    a = envelope(u, 0.16, 0.22)
+    sw = math.sin(2.0 * math.pi * 2.0 * u)
+    beat = 0.5 - 0.5 * math.cos(2.0 * math.pi * 4.0 * u)
+    drop = 0.026 * a * beat
+    stance = 0.72 * a * sw
+    rot, _, expr = rest_pose_frame()
+    rot["hips"] = (0.03 * a * beat, 0.10 * a * sw, -0.095 * a * sw)
+    rot["spine"] = (0.04 * a * beat, -0.08 * a * sw, 0.075 * a * sw)
+    rot["chest"] = (-0.045 * a * beat, -0.05 * a * sw, 0.06 * a * sw)
+    rot["upperChest"] = (-0.04 * a * beat, 0.04 * a * sw, 0.04 * a * sw)
+    rot["neck"] = (-0.03 * a * beat, 0.05 * a * sw, 0.04 * a * sw)
+    rot["head"] = (-0.05 * a + 0.06 * a * beat, 0.08 * a * sw, 0.11 * a * sw)
+    rot["leftShoulder"] = (0.0, 0.0, -0.10 * a * beat)
+    rot["rightShoulder"] = (0.0, 0.0, 0.10 * a * beat)
+    # Outward ribcage-level alternating arm grooves, well clear of face/mouth.
+    l_lift = 0.5 + 0.5 * sw
+    r_lift = 0.5 - 0.5 * sw
+    rot["leftUpperArm"] = lerp3(rot["leftUpperArm"], (-0.06 + 0.14 * l_lift, -0.26, -0.62 - 0.34 * r_lift), a)
+    rot["rightUpperArm"] = lerp3(rot["rightUpperArm"], (-0.06 + 0.14 * r_lift, 0.26, 0.62 + 0.34 * l_lift), a)
+    rot["leftLowerArm"] = lerp3(rot["leftLowerArm"], (0.0, -0.34 - 0.24 * l_lift, 0.72 + 0.28 * l_lift), a)
+    rot["rightLowerArm"] = lerp3(rot["rightLowerArm"], (0.0, 0.34 + 0.24 * r_lift, -0.72 - 0.28 * r_lift), a)
+    rot["leftHand"] = lerp3(rot["leftHand"], (-0.15 * a * beat, -0.18 * a * sw, -0.22 * a * l_lift), a)
+    rot["rightHand"] = lerp3(rot["rightHand"], (-0.15 * a * beat, 0.18 * a * sw, 0.22 * a * r_lift), a)
+    for side in ("left", "right"):
+        splay_t = lerp3((0.16, 0.22, 0.12), (-0.06, 0.08, 0.04), a)
+        splay_c = tuple((1.0 - a) * c0 + a * c1 for c0, c1 in zip((0.18, 0.25, 0.32, 0.39), (0.08, 0.12, 0.16, 0.20)))
+        set_finger_profile(rot, side, splay_t, splay_c)  # type: ignore[arg-type]
+    hips = (0.065 * a * sw, REST_HIPS_Y - drop, 0.0)
+    add_planted_knees(rot, drop, stance)
+    expr["happy"] = 0.88 * a
+    return rot, hips, expr
+
+
 CLIPS = {
     "stretch": (2.8, sample_stretch),
     "laugh_hard": (2.4, sample_laugh_hard),
     "victory": (2.3, sample_victory),
     "cheer": (2.2, sample_cheer),
     "slump": (2.5, sample_slump),
+    "dance": (3.2, sample_dance),
 }
 
 
