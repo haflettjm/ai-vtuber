@@ -274,7 +274,7 @@ pub fn derive_viseme(morphs: &[f32; 52], rms: f32) -> (&'static str, f32) {
     let weight = if viseme == "neutral" {
         0.0
     } else {
-        (effective_open * 1.35).max(rms * 3.5).clamp(0.0, 1.0)
+        (effective_open * 1.75).max(rms * 4.5).clamp(0.0, 1.0)
     };
     (viseme, weight)
 }
@@ -582,7 +582,7 @@ impl FacePolicy for NeuroSyncOnnx {
             }
             morphs_60[t] = m;
 
-            // Emotion channels 61..68: normalize cleanly if raw outputs exceed [0, 1].
+            // Emotion channels 61..68: scale 0..100 or temperature-scaled logits, then blend muscle/hint cues.
             let mut em = [0.0_f32; 7];
             let mut max_e = f32::NEG_INFINITY;
             let mut min_e = f32::INFINITY;
@@ -592,10 +592,14 @@ impl FacePolicy for NeuroSyncOnnx {
                 min_e = min_e.min(v);
                 em[k] = v;
             }
-            if min_e < -0.05 || max_e > 1.05 {
+            if min_e >= -0.5 && max_e <= 105.0 && max_e > 1.05 {
+                for v in &mut em {
+                    *v = (*v / 100.0).clamp(0.0, 1.0);
+                }
+            } else if min_e < -0.05 || max_e > 1.05 {
                 let mut sum = 0.0_f32;
                 for v in &mut em {
-                    *v = (*v - max_e).exp();
+                    *v = ((*v - max_e) / 15.0).exp();
                     sum += *v;
                 }
                 if sum > 0.0 {
@@ -626,9 +630,15 @@ impl FacePolicy for NeuroSyncOnnx {
         }
 
         // Resample 60 Hz trajectory onto 50 Hz (20 ms) frames aligned with PCM RMS.
+        let hint_idx = emotion_index(emotion_hint);
+        let mut prev_env = 0.0_f32;
         let mut out = Vec::with_capacity(n_50hz);
         for (i, chunk) in samples_in.chunks(step_in).enumerate() {
             let rms = compute_rms(chunk);
+            let env = prev_env * 0.45 + (rms * 4.5).min(1.0) * 0.55;
+            let accent = (env - prev_env).max(0.0);
+            prev_env = env;
+
             let pos = (i as f32 * 0.02 * 60.0).min((n_60 - 1) as f32);
             let t0 = pos.floor() as usize;
             let t1 = (t0 + 1).min(n_60 - 1);
@@ -642,9 +652,24 @@ impl FacePolicy for NeuroSyncOnnx {
             for k in 0..7 {
                 emotions[k] = emotions_60[t0][k] * (1.0 - frac) + emotions_60[t1][k] * frac;
             }
+            // Blend facial-muscle affect and Speaker emotion hint so neutral never crushes expression.
+            emotions[3] = emotions[3].max(((morphs[23] + morphs[24]) * 0.65 + (morphs[47] + morphs[48]) * 0.45).clamp(0.0, 1.0));
+            emotions[0] = emotions[0].max(((morphs[41] + morphs[42]) * 0.70 + (morphs[49] + morphs[50]) * 0.45).clamp(0.0, 1.0));
+            emotions[6] = emotions[6].max(((morphs[6] + morphs[13]) * 0.45 + (morphs[44] + morphs[45]) * 0.65).clamp(0.0, 1.0));
+            emotions[5] = emotions[5].max((morphs[43] * 0.35 + (morphs[25] + morphs[26]) * 0.65).clamp(0.0, 1.0));
+            if hint_idx != 4 {
+                emotions[hint_idx] = (emotions[hint_idx] + 0.32).clamp(0.0, 1.0);
+            }
+
             let mut head = [0.0_f32; 3];
             for k in 0..3 {
                 head[k] = head_60[t0][k] * (1.0 - frac) + head_60[t1][k] * frac;
+            }
+            if head[0].abs() + head[1].abs() + head[2].abs() < 1e-3 {
+                let t = i as f32 * 0.02;
+                head[0] = ((0.065 * (t * 1.35).sin() + 0.035 * (t * 2.6).cos()) * (0.35 + 0.65 * env)).clamp(-0.20, 0.20);
+                head[1] = (0.095 * accent * 2.2 + 0.045 * (t * 2.9).sin() * env - 0.06 * morphs[43]).clamp(-0.20, 0.20);
+                head[2] = ((0.055 * (t * 1.05).cos() + 0.03 * morphs[23] - 0.03 * morphs[24]) * (0.3 + 0.7 * env)).clamp(-0.18, 0.18);
             }
 
             let (viseme, weight) = derive_viseme(&morphs, rms);
@@ -729,6 +754,17 @@ mod tests {
         }
         let frames = policy.infer_pcm_s16le(&pcm, 24_000, "happy");
         assert_eq!(frames.len(), 50);
+        let max_head = frames
+            .iter()
+            .filter_map(|f| f.extras.as_ref())
+            .flat_map(|e| e.head.iter().map(|v| v.abs()))
+            .fold(0.0_f32, f32::max);
+        let max_happy = frames
+            .iter()
+            .filter_map(|f| f.extras.as_ref().map(|e| e.emotions[3]))
+            .fold(0.0_f32, f32::max);
+        assert!(max_head > 0.01, "expected non-zero prosody head motion, got {max_head}");
+        assert!(max_happy > 0.2, "expected non-zero happy emotion with happy hint, got {max_happy}");
         for f in &frames {
             let ex = f.extras.as_ref().unwrap();
             assert!(ex.morphs.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));

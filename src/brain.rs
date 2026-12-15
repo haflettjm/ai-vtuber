@@ -1320,19 +1320,36 @@ impl Brain {
     }
 
     async fn perform_line(&self, line: &mut script::Line, set_expression: bool, trusted: bool) {
-        if set_expression {
-            let _ = self.avatar.apply(&AvatarCmd::Expression { emotion: line.emotion.clone() }, trusted).await;
-        }
         let (text, cues) = script::performance(&line.text);
         line.text = text;
+        let expr = infer_line_expression(&line.emotion, &line.text);
+        if set_expression || expr != "neutral" {
+            let _ = self.avatar.apply(&AvatarCmd::Expression { emotion: expr.clone() }, trusted).await;
+        }
+        let mut has_gesture = false;
         for cue in cues {
             let cmd = match cue {
                 // Voiced lines schedule these against actual PCM, after outbound filtering.
-                script::Cue::Vocal(..) if self.voice.is_some() => continue,
-                script::Cue::Gesture(name) | script::Cue::Vocal(name, _) => AvatarCmd::Gesture { name: name.into() },
+                script::Cue::Vocal(..) if self.voice.is_some() => {
+                    has_gesture = true;
+                    continue;
+                }
+                script::Cue::Gesture(name) | script::Cue::Vocal(name, _) => {
+                    has_gesture = true;
+                    AvatarCmd::Gesture { name: name.into() }
+                }
                 script::Cue::LookAway(away) => AvatarCmd::Gaze { x: if away { 0.65 } else { 0.0 }, y: 0.0 },
             };
             let _ = self.avatar.apply(&cmd, trusted).await;
+        }
+        if !has_gesture {
+            let plain = plain_text_str(&line.text);
+            if let Some(name) = infer_line_gesture(&expr, &plain) {
+                let _ = self.avatar.apply(&AvatarCmd::Gesture { name: name.into() }, false).await;
+                if matches!(name, "think" | "scoff") {
+                    let _ = self.avatar.apply(&AvatarCmd::Gaze { x: 0.45, y: 0.1 }, false).await;
+                }
+            }
         }
     }
 
@@ -2571,6 +2588,71 @@ fn format_age(secs: f64) -> String {
     }
 }
 
+fn infer_line_expression(emotion: &str, text: &str) -> String {
+    let trimmed = emotion.trim().to_ascii_lowercase();
+    if !trimmed.is_empty() && trimmed != "neutral" {
+        return trimmed;
+    }
+    let low = plain_text_str(text).to_ascii_lowercase();
+    if low.contains("haha") || low.contains("lmao") || low.contains("lmfao") {
+        "happy".into()
+    } else if ["wtf", "fuck", "shit", "damn", "seriously", "bro", "bruh"]
+        .iter()
+        .any(|w| low.contains(w))
+        || low.contains('?')
+    {
+        "teasing".into()
+    } else if low.contains('!') {
+        "excited".into()
+    } else {
+        "neutral".into()
+    }
+}
+
+fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    let low = plain.to_ascii_lowercase();
+    let has_word = |w: &str| {
+        words
+            .iter()
+            .any(|tok| tok.trim_matches(|c: char| !c.is_ascii_alphanumeric()).eq_ignore_ascii_case(w))
+    };
+    if ["hey", "hi", "yo", "hello", "welcome"].iter().any(|w| has_word(w)) {
+        return Some("wave");
+    }
+    if ["nope", "nah", "never", "bullshit"].iter().any(|w| has_word(w)) || low.contains("no way") {
+        return Some("shake");
+    }
+    if ["seriously", "dramatic", "bro", "bruh"].iter().any(|w| has_word(w)) {
+        return Some("shrug");
+    }
+    if low.contains('?')
+        || ["what", "who", "why", "how", "wait", "hold"].iter().any(|w| has_word(w))
+    {
+        return Some(if words.len() % 2 == 0 { "shrug" } else { "think" });
+    }
+    if matches!(emotion, "teasing" | "annoyed" | "angry" | "excited")
+        && (has_word("you") || low.contains("you're") || has_word("your"))
+    {
+        return Some("point");
+    }
+    if ["alright", "yeah", "sure", "fair", "okay", "right"].iter().any(|w| has_word(w)) {
+        return Some("nod");
+    }
+    match emotion {
+        "happy" | "excited" => Some("nod"),
+        "teasing" => Some("shrug"),
+        "annoyed" | "angry" => Some("scoff"),
+        "sad" => Some("sigh"),
+        "surprised" => Some("gasp"),
+        "shy" => Some("think"),
+        _ => Some("nod"),
+    }
+}
+
 fn speaker_static_system(persona: &str) -> String {
     let audio_tags = AUDIO_TAGS.iter().map(|t| format!("[{t}]")).collect::<Vec<_>>().join(", ");
     format!(
@@ -2583,7 +2665,8 @@ fn speaker_static_system(persona: &str) -> String {
          MOOD: <emotion> | <valence_delta> | <energy_delta> | <1-word mood>\n\
          <your spoken reply only: 1 to 3 short sentences, no markdown or emoji>\n\
          - Inline vocal tags (place right before the words they color): {audio_tags}. Use at most 1 when laughing, scoffing, or sarcastic. NEVER put spoken words or swear words inside brackets: write plain `fuck`, never `[fuck]`.\n\
-         - Optional stage cue: {{gesture:wave}} (wave, nod, shake, shrug, bow, point, laugh, think) or {{look:away}} / {{look:camera}}. Use sparingly.\n\
+         - Body language cues: include 1 or 2 natural stage tags inline where she moves, such as {{gesture:shrug}}, {{gesture:point}}, {{gesture:nod}}, {{gesture:shake}}, {{gesture:laugh}}, {{gesture:think}}, {{gesture:wave}}, {{gesture:scoff}}, {{gesture:sigh}}, {{gesture:gasp}}, {{look:away}}, or {{look:camera}}.\n\
+         - Pick an expressive <emotion> matching her actual attitude (teasing, happy, excited, annoyed, surprised, angry, sad, shy, calm); only use neutral for flat filler.\n\
          - Mood proportionality: normal chat uses 0.0 deltas; criticism, insults, or rough interruptions MUST drop valence_delta (-0.12 to -0.24, label like salty/annoyed/unimpressed/defensive); genuine laughs or hype raise it (+0.08 to +0.20).\n\
          - emotion must be one of: {}",
         EMOTIONS.join(", "),

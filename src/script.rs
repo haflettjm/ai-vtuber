@@ -165,7 +165,9 @@ pub(crate) enum Cue {
     LookAway(bool),
 }
 
-const GESTURES: [&str; 8] = ["wave", "nod", "shake", "shrug", "bow", "point", "laugh", "think"];
+const GESTURES: [&str; 11] = [
+    "wave", "nod", "shake", "shrug", "bow", "point", "laugh", "think", "sigh", "scoff", "gasp",
+];
 
 /// Preserve vocal tags for the synthesizer, but never speak stage directions,
 /// including unsupported values. Only literal allowlisted cues can drive the rig.
@@ -205,10 +207,12 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
         out.push_str(raw);
         let vocal = if open == b'<' { map_legacy_tag(&tag).unwrap_or("") } else { &tag };
         let name = match vocal {
-            "laughs" | "chuckles" | "giggles" => "laugh",
-            "sighs" | "groans" => "sigh",
-            "scoffs" | "deadpan" => "scoff",
+            "laughs" | "chuckles" | "giggles" | "snorts" => "laugh",
+            "sighs" | "groans" | "yawns" => "sigh",
+            "scoffs" | "deadpan" | "sarcastic" => "scoff",
             "gasps" => "gasp",
+            "curious" => "think",
+            "excited" => "nod",
             _ => continue,
         };
         cues.push(Cue::Vocal(name, spoken_chars));

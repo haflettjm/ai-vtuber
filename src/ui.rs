@@ -80,17 +80,23 @@ pub async fn serve_with_brain(
     label_retention_days: u32,
     vrm_path: std::path::PathBuf,
 ) -> anyhow::Result<String> {
-    let js = [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")];
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
     let app = Router::new()
-        .route("/avatar", get(|| async { Html(include_str!("ui/avatar.html")) }))
-        .route("/avatar.js", get(move || async move { (js, include_str!("ui/avatar.js")) }))
+        .route("/avatar", get(|| async {
+            ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/avatar.html")))
+        }))
+        .route("/avatar.js", get(|| async {
+            ([(CONTENT_TYPE, "text/javascript; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/avatar.js"))
+        }))
         .route("/avatar/vendor.js", get(|| async {
-            ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/vendor/avatar.js"))
+            ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/vendor/avatar.js"))
         }))
         .route("/avatar/model.vrm", get(avatar_model))
-        .route("/", get(|| async { Html(PAGE) }))
+        .route("/", get(|| async {
+            ([(CACHE_CONTROL, "no-store")], Html(PAGE))
+        }))
         .route("/bones.js", get(|| async {
-            ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/bones.js"))
+            ([(CONTENT_TYPE, "text/javascript; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/bones.js"))
         }))
         .route("/events", get(events))
         .route("/mute", post(set_mute))
