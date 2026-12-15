@@ -6,23 +6,25 @@
 <title>Nova Console</title>
 <style>
 :root{
-  --bg:#111317;--panel:#171A20;--card:#1E222A;--line:#2A2F3A;
-  --ink:#ECEFF4;--mute:#9AA3B2;--blue:#38BDF8;--green:#34D399;
-  --amber:#F59E0B;--red:#F87171;--radius:6px;
+  --bg:#111317;--panel:#171A20;--card:#1E222A;--line:#313846;
+  --ink:#ECEFF4;--mute:#a7b2c4;--blue:#64caff;--green:#34D399;
+  --amber:#F59E0B;--red:#F87171;--radius:10px;
 }
 *{box-sizing:border-box;min-width:0}
 html,body{height:100%;margin:0}
 body{
   background:var(--bg);color:var(--ink);
   font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
-  display:grid;grid-template-rows:auto 1fr;overflow:hidden;
+  display:grid;grid-template-rows:auto minmax(0,1fr);overflow:hidden;
 }
-header{
-  display:flex;flex-wrap:wrap;align-items:center;gap:12px 16px;
-  padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line);
-}
-.brand{display:flex;align-items:center;gap:10px}
-h1{font-size:20px;margin:0;font-weight:700;letter-spacing:-0.01em}
+header,.brand,.controls,h1,h2,button,nav{display:flex;align-items:center;gap:9px}
+header{padding:13px 20px;background:var(--panel);border-bottom:1px solid var(--line);gap:18px}
+h1,h2{margin:0;font-weight:650}
+h1{font-size:21px;letter-spacing:-.04em}
+h2{font-size:15px}
+svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+h2 svg,summary svg{color:var(--blue)}
+h1 svg{width:32px;height:32px;padding:5px;border-radius:10px;color:#091c29;background:linear-gradient(135deg,#78e6ee,#67adff)}
 .pill{
   display:inline-flex;align-items:center;gap:7px;padding:3px 10px;
   border-radius:999px;background:var(--card);border:1px solid var(--line);
@@ -36,8 +38,8 @@ h1{font-size:20px;margin:0;font-weight:700;letter-spacing:-0.01em}
 #brain{font-size:12.5px;color:var(--mute)}
 #brain.off{color:var(--amber)}
 .meters{
-  flex:1 1 220px;max-width:340px;display:grid;
-  grid-template-columns:56px 1fr 48px;gap:5px 8px;align-items:center;
+  display:grid;
+  grid-template-columns:56px 1fr 48px;gap:8px;align-items:center;
   font-size:12px;color:var(--mute);
 }
 .bar{height:6px;background:var(--card);border:1px solid var(--line);border-radius:3px;overflow:hidden}
@@ -45,26 +47,32 @@ h1{font-size:20px;margin:0;font-weight:700;letter-spacing:-0.01em}
 .bar.p i{background:var(--blue)}
 .bar.a i{background:var(--amber)}
 .meters .val{text-align:right;font-variant-numeric:tabular-nums;color:var(--ink);font-family:ui-monospace,monospace}
-.controls{display:flex;align-items:center;gap:8px;margin-left:auto}
+.brand,.controls{flex:none}
+.controls{margin-left:auto}
 select,button,input{
   font:inherit;color:var(--ink);background:var(--card);
   border:1px solid var(--line);border-radius:var(--radius);
 }
-select,button{min-height:34px;padding:0 12px;cursor:pointer}
+select,button{min-height:36px;padding:0 12px;cursor:pointer;justify-content:center;font-size:13px;font-weight:550;border-radius:8px}
 select:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
 #mute[aria-pressed=true]{background:#381C20;border-color:#5E2A30;color:var(--red)}
 #stop{background:#381C20;border-color:#5E2A30;color:var(--red)}
 #conn{font-size:12.5px;color:var(--mute)}
-main{display:grid;grid-template-columns:minmax(0,1fr) 330px;min-height:0}
-@media(max-width:880px){main{grid-template-columns:1fr}aside{display:none}}
-section{display:grid;grid-template-rows:auto 1fr auto;min-height:0;padding:16px 18px;gap:12px}
-#live{
-  background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
-  padding:10px 14px;min-height:44px;font-size:15.5px;display:flex;align-items:center;
-}
-#live.speaking{border-color:var(--blue)}
-#live .hint{color:var(--mute);font-size:14px}
-#turns{overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-right:4px}
+button:hover,select:hover{border-color:#64758c;filter:brightness(1.12)}
+#brain{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#conn{margin-right:6px;text-transform:capitalize}
+#mute[aria-pressed=false] .off,#mute[aria-pressed=true] .on{display:none}
+main{display:grid;grid-template-columns:clamp(264px,23vw,326px) minmax(0,1fr) clamp(284px,25vw,360px);min-height:0}
+section{display:flex;flex-direction:column;min-height:0;padding:20px;gap:15px}
+#live{overflow-wrap:anywhere;font-size:15px;color:var(--blue);max-height:25%;overflow:auto}
+#live:empty{display:none}
+#empty{margin:auto;text-align:center;color:var(--mute);padding:16px 0}
+#empty svg{width:56px;height:56px;color:var(--blue);padding:13px;background:#192c3c;border-radius:18px}
+#empty strong{display:block;font-size:18px;color:var(--ink);margin:10px 0 4px}
+#turns:not(:empty)~#empty,#live:not(:empty)~#empty{display:none}
+#turns{overflow-y:auto;display:flex;flex-direction:column-reverse;gap:12px;overflow-wrap:anywhere}
+#turns:not(:empty){flex:1}
+.turn{flex:none}
 .turn{
   background:var(--card);border:1px solid var(--line);
   border-radius:var(--radius);padding:10px 14px;
@@ -90,18 +98,18 @@ section{display:grid;grid-template-rows:auto 1fr auto;min-height:0;padding:16px 
 .nums{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:6px;font-size:12px;color:var(--mute)}
 .nums b{color:var(--ink);font-weight:600}
 .slow b{color:var(--amber)}
-#say{display:flex;gap:8px}
-#say input{flex:1;min-height:38px;padding:0 12px;background:var(--panel)}
-#say button{min-height:38px;padding:0 16px;background:var(--blue);border-color:var(--blue);color:var(--bg);font-weight:650}
+#say{display:flex;gap:8px;margin-top:auto}
+#say input{flex:1;min-height:44px;padding:0 12px;background:var(--panel)}
+#say button{min-height:44px;padding:0 16px;background:var(--blue);border-color:var(--blue);color:var(--bg);font-weight:650}
 aside{
   background:var(--panel);border-left:1px solid var(--line);
-  padding:14px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;
+  padding:16px;overflow-y:auto;display:flex;flex-direction:column;gap:14px;overflow-wrap:anywhere;scrollbar-width:thin;
 }
 .card{
   background:var(--card);border:1px solid var(--line);
-  border-radius:var(--radius);padding:12px;
+  border-radius:var(--radius);padding:14px;
 }
-.card-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+.card-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
 .card h2{font-size:14px;font-weight:650;margin:0;color:var(--ink)}
 .sub{font-size:12px;color:var(--mute);font-family:ui-monospace,monospace}
 .gate-action{font-size:14px;font-weight:650;margin-bottom:6px;color:var(--mute)}
@@ -119,46 +127,102 @@ dl{display:grid;grid-template-columns:1fr auto;gap:4px 10px;margin:0;font-size:1
 dt{color:var(--mute)}dd{margin:0;font-family:ui-monospace,monospace;text-align:right}
 #bones{height:210px;border-radius:var(--radius);overflow:hidden;margin-top:8px}
 details summary{cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink)}
+#setup{border:0;border-right:1px solid var(--line)}
+#setup label{display:grid;gap:5px;font-size:12px;color:var(--mute);margin-top:12px}
+#setup select,#enroll-btn{width:100%;background:var(--panel);border-color:#3b4454}
+#enroll-btn{margin-top:14px}
+#enrollment{font-size:12px;color:var(--mute)}
+summary svg{vertical-align:middle;margin:0 6px}
+nav{display:none}
+@media(max-width:950px){
+  body{grid-template-rows:auto auto minmax(0,1fr)}
+  nav{display:flex;justify-content:center;padding:6px;background:var(--panel);gap:4px}
+  nav button{flex:1;background:none;border:0;color:var(--mute);padding:0 5px;gap:5px}
+  nav button[aria-pressed=true]{color:var(--blue);background:#203143}
+  main{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr)}
+  main>*:not(.current){display:none}
+  #setup,aside{border:none}
+  #brain{display:none}
+  #bones{height:280px}
+}
+@media(max-width:620px){
+  header{padding:10px;gap:6px;flex-wrap:wrap}
+  .controls,.brand{gap:6px}
+  .controls button{padding:0 8px;gap:5px}
+  .pill{padding:3px 6px;gap:4px}
+  #conn{display:none}
+  h1{font-size:18px}
+  section{padding:14px}
+  #empty{font-size:13px;overflow:auto}
+}
+@media(max-height:430px){#empty{display:none}}
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <h1>Nova</h1>
+    <a href="/avatar" target="_blank" rel="noopener" style="color:var(--blue)">3D Avatar</a>
+    <h1><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/></svg>Nova</h1>
     <span class="pill"><span class="dot" id="dot"></span><span id="state-label">Connecting</span></span>
-    <span id="brain">checking...</span>
   </div>
-  <div class="meters">
-    <span>Level</span><div class="bar"><i id="lvl"></i></div><span class="val" id="lvl-v">--</span>
-    <span>Speech</span><div class="bar p"><i id="prob"></i></div><span class="val" id="prob-v">0%</span>
-  </div>
+  <span id="brain">Checking…</span>
   <div class="controls">
-    <select id="situation-select" aria-label="Situation mode" title="Conversation situation">
-      <option value="auto">Auto (detect)</option>
-      <option value="direct">Direct 1:1</option>
-      <option value="voice_call">Voice call</option>
-      <option value="video_call">Video call</option>
-      <option value="livestream">Livestream</option>
-    </select>
-    <select id="voice-select" aria-label="Voice preset" title="Switch ElevenLabs voice"></select>
-    <button id="enroll-btn" type="button" title="Enroll last mic voice as Host">Enroll voice</button>
-    <button id="mute" type="button" aria-pressed="false" title="Mute mic (M)">Mute mic</button>
-    <button id="stop" type="button" title="Interrupt current turn">Stop</button>
     <span id="conn">connecting</span>
+    <button id="mute" type="button" aria-pressed="false" title="Toggle microphone (M)">
+      <svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5a3 3 0 0 1 6 0v5M5 11a7 7 0 0 0 12 5m2-5v1m-7 6v4m-4 0h8"/></svg><span>Mute mic</span>
+    </button>
+    <button id="stop" type="button" title="Interrupt current turn"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5h14v14H5z"/></svg>Interrupt</button>
   </div>
 </header>
+<nav aria-label="Console views">
+  <button aria-controls="setup" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z"/></svg>Setup</button>
+  <button aria-controls="conversation" aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4h12q3 0 3 3v8q0 3-3 3H9l-6 4V7q0-3 3-3Z M8 10h8m-8 4h5"/></svg>Chat</button>
+  <button aria-controls="inspector" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM14 4v16"/></svg>Inspector</button>
+</nav>
 <main>
-  <section>
-    <div id="live"><span class="hint">Speak into your mic or type below to start.</span></div>
+  <aside id="setup" aria-label="Session setup">
+    <div class="card">
+      <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z"/></svg>Session</h2>
+      <label>Conversation mode
+        <select id="situation-select" aria-label="Situation mode" title="Conversation situation">
+          <option value="auto">Auto (detect)</option>
+          <option value="direct">Direct 1:1</option>
+          <option value="voice_call">Voice call</option>
+          <option value="video_call">Video call</option>
+          <option value="livestream">Livestream</option>
+        </select>
+      </label>
+      <label>Nova’s voice<select id="voice-select" title="Switch ElevenLabs voice"></select></label>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg>Microphone</h2></div>
+      <div class="meters">
+        <span>Level</span><div class="bar"><i id="lvl"></i></div><span class="val" id="lvl-v">--</span>
+        <span>Speech</span><div class="bar p"><i id="prob"></i></div><span class="val" id="prob-v">0%</span>
+      </div>
+      <button id="enroll-btn" type="button" title="Use the last microphone recording as the host’s voice"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 21v-2q0-5 6-5t6 5v2m1-12h7m-3.5-3.5v7"/></svg>Enroll host voice</button>
+      <output id="enrollment"></output>
+    </div>
+    <div class="card">
+      <details open>
+        <summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v13H3zM12 17v4m-5 0h10"/></svg>Rig preview <a href="/avatar?cam=half" target="_blank" style="margin-left:auto;font-size:12px;color:#70dcd9;text-decoration:none">Open 3D Stage</a></summary>
+        <motion-preview id="bones"></motion-preview>
+      </details>
+    </div>
+  </aside>
+  <section id="conversation" class="current">
+    <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4h12q3 0 3 3v8q0 3-3 3H9l-6 4V7q0-3 3-3Z M8 10h8m-8 4h5"/></svg>Conversation</h2>
     <div id="turns"></div>
+    <div id="live"></div>
+    <div id="empty"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/></svg><strong>Start a conversation</strong>Speak into your mic or send Nova a message.</div>
     <form id="say" autocomplete="off">
       <input id="say-text" placeholder="Message Nova" aria-label="Message Nova">
-      <button type="submit">Send</button>
+      <button type="submit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l19 9-19 9 3-9zM6 12h16"/></svg>Send</button>
     </form>
   </section>
-  <aside>
+  <aside id="inspector" aria-label="Inspector">
     <div class="card">
-      <div class="card-head"><h2>Turn gate</h2><span class="sub" id="gate-meta">--</span></div>
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 21V3m0 12q14 0 14-11m-5 4 5-4 3 5"/></svg>Turn gate</h2><span class="sub" id="gate-meta">--</span></div>
       <div class="gate-action" id="gate-action">Waiting for speech</div>
       <div class="kv">
         <span>Direct</span><div class="bar p"><i id="g-addr"></i></div><span class="num" id="g-addr-v">--</span>
@@ -167,7 +231,7 @@ details summary{cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink)
       </div>
     </div>
     <div class="card">
-      <div class="card-head"><h2>Mood</h2><span class="sub" id="mood-label">--</span></div>
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M8 10h.1m7.9 0h.1M8 15q4 4 8 0"/></svg>Mood</h2><span class="sub" id="mood-label">--</span></div>
       <div class="kv">
         <span>Valence</span><div class="bar"><i id="mood-v"></i></div><span class="num" id="mood-v-num">--</span>
         <span>Energy</span><div class="bar p"><i id="mood-e"></i></div><span class="num" id="mood-e-num">--</span>
@@ -175,13 +239,13 @@ details summary{cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink)
       <p id="mood-reason"></p>
     </div>
     <div class="card">
-      <div class="card-head"><h2>Focus and memory</h2></div>
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg>Focus and memory</h2></div>
       <p class="goal-text" id="goal-text">--</p>
       <ul class="list" id="queue-list"></ul>
       <ul class="list" id="mem-list" style="margin-top:8px"><li class="d">No memories retrieved yet</li></ul>
     </div>
     <div class="card">
-      <div class="card-head"><h2>Pipeline timings</h2><span class="sub" id="a-n">0 turns</span></div>
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 19V5m0 14h18M8 15v-4m5 4V6m5 9V9"/></svg>Pipeline timings</h2><span class="sub" id="a-n">0 turns</span></div>
       <dl>
         <dt>VAD avg</dt><dd id="p-vad">--</dd>
         <dt>Whisper RTF</dt><dd id="m-rtf">--</dd>
@@ -190,15 +254,9 @@ details summary{cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink)
         <dt>Total reply</dt><dd id="b-total">--</dd>
       </dl>
     </div>
-    <div class="card">
-      <details>
-        <summary>Rig preview</summary>
-        <motion-preview id="bones"></motion-preview>
-      </details>
-    </div>
   </aside>
 </main>
-<script src="/bones.js"></script>
+<script src="/bones.js?v=2"></script>
 <script>
 {
 const $=id=>document.getElementById(id);
@@ -207,16 +265,17 @@ const fmt=(x,u='s')=>x==null?'--':u==='x'?x.toFixed(2)+'x':u==='us'?Math.round(x
 const pct=x=>x==null?'--':Math.round(x*100)+'%';
 let thinking=null,muted=false;
 
-function setLive(text,speaking){
-  live.className=speaking?'speaking':'';
-  live.textContent='';
-  if(text){live.textContent=text;}
-  else{
-    const s=document.createElement('span');
-    s.className='hint';
-    s.textContent=speaking?'Listening...':'Speak into your mic or type below to start.';
-    live.append(s);
+const views=document.querySelectorAll('nav button');
+for(const button of views)button.addEventListener('click',()=>{
+  for(const view of views){
+    const active=view===button;
+    view.setAttribute('aria-pressed',String(active));
+    $(view.getAttribute('aria-controls')).classList.toggle('current',active);
   }
+});
+
+function setLive(text,speaking){
+  live.textContent=text||(speaking?'Listening…':'');
 }
 
 function appendTaggedText(parent,text){
@@ -315,10 +374,12 @@ function addReply(d){
 let turnCount=0;
 function onEvent(e){
   const d=e.data||{};
+  if(e.type==='speech_viseme'){rig.onBusEvent(e.type,d);return;} // High-rate frames belong to the 3D stage and rig, not the log.
   if(e.type==='avatar_state'){rig.accept(d);}
-  else if(e.type==='voice_start'){setLive('',true);$('state-label').textContent='Listening';$('dot').className='dot listen';}
+  else if(e.type==='voice_start'){rig.onBusEvent(e.type,d);setLive('',true);$('state-label').textContent='Listening';$('dot').className='dot listen';}
   else if(e.type==='partial_text'){setLive(d.text,true);}
-  else if(e.type==='voice_discard'){setLive('',false);$('state-label').textContent='Idle';$('dot').className='dot live';}
+  else if(e.type==='voice_end'){rig.onBusEvent(e.type,d);}
+  else if(e.type==='voice_discard'){rig.onBusEvent(e.type,d);setLive('',false);$('state-label').textContent='Idle';$('dot').className='dot live';}
   else if(e.type==='final_text'){
     turnCount++;$('a-n').textContent=turnCount+(turnCount===1?' turn':' turns');
     setLive('',false);$('m-rtf').textContent=fmt(d.rtf,'x');
@@ -344,10 +405,12 @@ function onEvent(e){
   }
   else if(e.type==='perf'){$('p-vad').textContent=fmt(d.vad_us_avg,'us');}
   else if(e.type==='user_turn'){
+    rig.onBusEvent(e.type,d);
     $('state-label').textContent='Thinking';$('dot').className='dot think';
     if(!thinking){thinking=document.createElement('div');thinking.className='turn thinking';thinking.textContent='Thinking...';turns.prepend(thinking);}
   }
   else if(e.type==='reply'){
+    rig.onBusEvent(e.type,d);
     if(thinking){thinking.remove();thinking=null;}
     $('state-label').textContent='Idle';$('dot').className='dot live';
     addReply(d);
@@ -358,12 +421,12 @@ function onEvent(e){
     const ql=$('queue-list');ql.textContent='';
     for(const q of d.queue||[]){const li=document.createElement('li');li.textContent='['+(q.urgency||'lull')+'] '+q.what;ql.append(li);}
   }
-  else if(e.type==='speech_start'){$('state-label').textContent='Speaking';$('dot').className='dot live';}
-  else if(e.type==='speech_end'){$('state-label').textContent='Idle';if(d.ttfa_ms!=null)$('b-ttfa').textContent=fmt(d.ttfa_ms,'ms');}
-  else if(e.type==='turn_cancel'){if(thinking){thinking.remove();thinking=null;}$('state-label').textContent='Idle';}
+  else if(e.type==='speech_start'){rig.onBusEvent(e.type,d);$('state-label').textContent='Speaking';$('dot').className='dot live';}
+  else if(e.type==='speech_end'){rig.onBusEvent(e.type,d);$('state-label').textContent='Idle';if(d.ttfa_ms!=null)$('b-ttfa').textContent=fmt(d.ttfa_ms,'ms');}
+  else if(e.type==='turn_cancel'){rig.onBusEvent(e.type,d);if(thinking){thinking.remove();thinking=null;}$('state-label').textContent='Idle';}
   else if(e.type==='llm_error'){if(thinking){thinking.remove();thinking=null;}addTurn('System','error',d.stage+': '+d.error,null,'err');}
   else if(e.type==='error'){addTurn('System','error',d.where+': '+d.message,null,'err');}
-  else if(e.type==='session_end'){rig.reset('Session ended');$('conn').textContent='ended';}
+  else if(e.type==='session_end'){rig.reset('Session ended');$('state-label').textContent='Ended';$('dot').className='dot';$('conn').textContent='ended';}
 }
 
 async function loadVoices(){
@@ -383,7 +446,10 @@ $('situation-select').addEventListener('change',async ev=>{
   try{await fetch('/situation',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({mode:ev.target.value})});}catch(err){console.error(err);}
 });
 $('enroll-btn').addEventListener('click',async()=>{
-  try{await fetch('/speakers/enroll',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({name:'Host',role:'owner'})});}catch(err){console.error(err);}
+  const result=$('enrollment');
+  try{const response=await fetch('/speakers/enroll',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({name:'Host',role:'owner'})});
+    result.textContent=response.ok?'Host voice enrolled.':'Enrollment failed. Try speaking first.';
+  }catch{result.textContent='Could not reach the console.';}
 });
 $('voice-select').addEventListener('change',async ev=>{
   try{await fetch('/voice',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({voice:ev.target.value})});}catch(err){console.error(err);}
@@ -399,12 +465,13 @@ $('say').addEventListener('submit',async ev=>{
 fetch('/status').then(r=>r.json()).then(s=>{const b=$('brain');b.textContent=s.brain||'brain: off';b.className=s.ok?'':'off';}).catch(()=>{});
 const es=new EventSource('/events');
 es.onopen=()=>{rig.reset();$('conn').textContent='connected';$('state-label').textContent='Idle';$('dot').className='dot live';};
-es.onerror=()=>{rig.reset('Disconnected');$('conn').textContent='disconnected';$('dot').className='dot';};
+es.onerror=()=>{rig.reset('Disconnected');$('state-label').textContent='Disconnected';$('conn').textContent='disconnected';$('dot').className='dot';};
 es.onmessage=m=>{try{onEvent(JSON.parse(m.data));}catch(err){console.error(err);}};
 function showMute(m){
   muted=m;const b=$('mute');b.setAttribute('aria-pressed',String(m));
-  b.textContent=m?'Unmute':'Mute mic';
+  b.querySelector('span').textContent=m?'Unmute':'Mute mic';
   if(m){$('state-label').textContent='Mic muted';$('dot').className='dot muted';}
+  else if($('dot').classList.contains('muted')){$('state-label').textContent='Idle';$('dot').className='dot live';}
 }
 async function toggleMute(){
   const want=!muted;

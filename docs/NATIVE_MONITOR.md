@@ -9,9 +9,9 @@ The Tokio worker owns the listener. Native mode starts no browser or UI server. 
 ## Reading the monitor
 
 - F2 focuses the composer. Enter sends the text. Tab and Shift+Tab move between controls. M toggles input when the composer is unfocused.
-- F3 toggles Preview. F4 toggles Mind. Hide both for a wide conversation. The header keeps microphone and interrupt controls visible.
-- F5 expands Pipeline for trends and session statistics. F6 opens or closes the lower drawer. Select a log name to open that view directly, and select it again to collapse.
-- In Mind, choose a heading to expand or fold it. In conversation, expand Details to see the information attached to a turn, then Raw event for the full payload.
+- F3 toggles Setup on the left, where you can choose a conversation mode and Nova’s voice, enroll the host microphone, and preview the rig. F4 toggles the Inspector on the right. Hide both for a wide conversation. The header keeps microphone and interrupt controls visible.
+- F5 expands Stats above the logs to show session averages and p95 timings. F6 opens or closes the lower drawer. Select a log name to open that view directly, and select it again to collapse.
+- In the Inspector, the turn gate shows the latest reply decision. Use the headings below it to expand or fold mood, focus, and memory. In conversation, expand Details to see the information attached to a turn, then Raw event for the full payload.
 - The **Bones** viewport draws estimated command intent. Front and Side switch views. Pause freezes animation time. The Commands menu also offers local sample poses. The Avatar tab is reserved for a rendered video source.
 - **Diagnostics** in the lower pane shows the most recent sample, mean and nearest-rank p95, with sparklines for recent values. Missing values are excluded. Exact percentiles require one number per valid sample for the length of the session.
 - The right pane shows facts learned in recent thoughts. Persisted memory search and TikTok moderation are separate Beads tasks under vt-cej.

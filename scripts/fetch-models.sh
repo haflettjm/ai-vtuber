@@ -1,8 +1,25 @@
 #!/usr/bin/env bash
-# Downloads the Whisper model used for speech-to-text into ./models (git-ignored).
+# Downloads local speech/avatar models into ./models (git-ignored).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p models
+
+if [[ "${1:-}" == "neurosync" ]]; then
+  mkdir -p models/neurosync
+  BASE="https://huggingface.co/Sky-Kim/com.sky.sentis.neurosync/resolve/main/Models"
+  for name in audio_feature_extractor.onnx neurosync.onnx; do
+    OUT="models/neurosync/${name}"
+    if [[ -f "$OUT" ]]; then
+      echo "$OUT already present"
+      continue
+    fi
+    curl -L --fail --progress-bar -o "${OUT}.part" "${BASE}/${name}"
+    mv "${OUT}.part" "$OUT"
+    echo "saved $OUT"
+  done
+  exit 0
+fi
+
 if [[ ! -f models/silero_vad.onnx ]]; then
   curl -L --fail --progress-bar -o models/silero_vad.onnx \
     "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"

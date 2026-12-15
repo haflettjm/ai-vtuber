@@ -2,9 +2,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use vtuber::avatar::AvatarCmd;
-use vtuber::events::{AVATAR_STATE, Event};
+use vtuber::events::{
+    AVATAR_STATE, Event, REPLY, SPEECH_END, SPEECH_START, SPEECH_VISEME, THOUGHT, TURN_CANCEL,
+    USER_TURN, VOICE_DISCARD, VOICE_END, VOICE_START,
+};
+use vtuber::face_policy::NEURO_EMOTIONS;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 enum Pose {
@@ -52,6 +56,14 @@ pub struct Viewport {
     movement: [f32; 3],
     gaze: [f32; 2],
     speaking: bool,
+    listening: bool,
+    thinking: bool,
+    viseme: String,
+    weight: f32,
+    rms: f32,
+    head_rpy: [f32; 3],
+    emotions: [f32; 7],
+    mood_label: String,
     trackers: BTreeMap<String, [f32; 3]>,
     status: &'static str,
     time: f32,
@@ -59,8 +71,85 @@ pub struct Viewport {
 
 impl Viewport {
     pub fn apply(&mut self, e: &Event) {
-        if e.kind != AVATAR_STATE {
-            return;
+        match e.kind.as_str() {
+            VOICE_START => {
+                self.listening = true;
+                self.thinking = false;
+                if !self.speaking {
+                    self.status = "Listening to mic";
+                }
+                return;
+            }
+            VOICE_END | VOICE_DISCARD => {
+                self.listening = false;
+                if !self.speaking && !self.thinking {
+                    self.status = "Idle";
+                }
+                return;
+            }
+            USER_TURN => {
+                self.thinking = true;
+                self.listening = false;
+                self.status = "Thinking";
+                return;
+            }
+            THOUGHT | REPLY => {
+                if let Some(lbl) = e.data.get("mood").and_then(|m| m.get("label")).and_then(|v| v.as_str()) {
+                    self.mood_label = lbl.to_string();
+                }
+                if e.kind == REPLY {
+                    self.thinking = false;
+                }
+                return;
+            }
+            SPEECH_START => {
+                self.speaking = true;
+                self.thinking = false;
+                self.listening = false;
+                self.time = 0.0;
+                self.status = "Speaking (live)";
+                return;
+            }
+            SPEECH_VISEME => {
+                self.speaking = true;
+                if let Some(v) = e.data.get("viseme").and_then(|v| v.as_str()) {
+                    self.viseme = v.to_string();
+                }
+                self.weight = e.data.get("weight").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                self.rms = e.data.get("rms").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                if let Some(arr) = e.data.get("head").and_then(|v| v.as_array()) {
+                    for k in 0..3 {
+                        self.head_rpy[k] = arr.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    }
+                }
+                if let Some(arr) = e.data.get("emotions").and_then(|v| v.as_array()) {
+                    for k in 0..7 {
+                        self.emotions[k] = arr.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    }
+                }
+                return;
+            }
+            SPEECH_END => {
+                self.speaking = false;
+                self.weight = 0.0;
+                self.rms = 0.0;
+                self.viseme.clear();
+                self.head_rpy = [0.0; 3];
+                self.status = "Idle";
+                return;
+            }
+            TURN_CANCEL => {
+                self.speaking = false;
+                self.thinking = false;
+                self.weight = 0.0;
+                self.rms = 0.0;
+                self.viseme.clear();
+                self.head_rpy = [0.0; 3];
+                self.status = "Interrupted";
+                return;
+            }
+            AVATAR_STATE => {}
+            _ => return,
         }
         let Some(allowed) = e.data.get("allowed").and_then(|v| v.as_bool()) else {
             return;
@@ -143,27 +232,70 @@ impl Viewport {
                 if super::tab(ui, "Bones", !self.avatar_tab).clicked() {
                     self.avatar_tab = false;
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("3D Stage")
+                        .on_hover_text("Open Nova 3D VRM Stage (/avatar?cam=half)")
+                        .clicked()
+                    {
+                        vtuber::ui::open_window("http://127.0.0.1:8765/avatar?cam=half");
+                    }
+                });
             });
             if self.avatar_tab {
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), (height - 45.0).max(40.0)),
-                    Sense::hover(),
-                );
-                ui.painter()
-                    .rect_filled(rect, 6.0, super::BG);
-                ui.painter().rect_stroke(
-                    rect,
-                    6.0,
-                    Stroke::new(1.0, super::RULE),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "External VRM / OSC renderer inactive\n(avatar.backend = dry-run)",
-                    egui::FontId::proportional(13.5),
-                    super::MUTED,
-                );
+                let stage_h = (height - 45.0).max(80.0);
+                egui::Frame::NONE
+                    .fill(super::BG)
+                    .stroke(Stroke::new(1.0, super::RULE))
+                    .corner_radius(6.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.set_min_height((stage_h - 20.0).max(60.0));
+                        let phase = if self.speaking {
+                            "Speaking"
+                        } else if self.listening {
+                            "Listening"
+                        } else if self.thinking {
+                            "Thinking"
+                        } else {
+                            "Idle"
+                        };
+                        let top_em = self
+                            .emotions
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.total_cmp(b.1))
+                            .filter(|(_, v)| **v > 0.05)
+                            .map(|(i, _)| NEURO_EMOTIONS[i])
+                            .unwrap_or_else(|| {
+                                if self.mood_label.is_empty() { "neutral" } else { &self.mood_label }
+                            });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Web VRM Stage").strong().color(super::WHITE));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(phase).size(12.0).color(super::BLUE));
+                            });
+                        });
+                        ui.label(
+                            RichText::new(format!("Model: default.vrm | Affect: {top_em}"))
+                                .size(12.0)
+                                .color(super::MUTED),
+                        );
+                        ui.add_space(6.0);
+                        let v_label = if self.viseme.is_empty() { "neutral" } else { &self.viseme };
+                        super::meter_row(ui, "Mouth", self.weight, v_label.to_string(), super::ACCENT);
+                        super::meter_row(
+                            ui,
+                            "Voice",
+                            (self.rms * 4.0).min(1.0),
+                            format!("{:.0}%", (self.rms * 400.0).min(100.0)),
+                            super::GREEN,
+                        );
+                        ui.add_space(6.0);
+                        if ui.button("Open 3D VRM Stage (/avatar)").clicked() {
+                            vtuber::ui::open_window("http://127.0.0.1:8765/avatar?cam=half");
+                        }
+                    });
                 return;
             }
             let stage_height = (height - 102.0).max(80.0);
@@ -172,7 +304,7 @@ impl Viewport {
                 Sense::hover(),
             );
             let pose = self.pose();
-            if !self.paused && pose != Pose::Rest {
+            if !self.paused && (pose != Pose::Rest || self.listening || self.thinking) {
                 self.time += ui.input(|i| i.stable_dt).min(0.1);
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             }
@@ -277,6 +409,10 @@ impl Viewport {
         let walk = pose == Pose::Walk;
         let lean = if pose == Pose::Bow {
             0.55 + 0.42 * (t * 2.7).cos()
+        } else if self.listening {
+            0.06
+        } else if pose == Pose::Speaking {
+            0.03 * (t * 2.4).sin()
         } else {
             0.0
         };
@@ -284,11 +420,21 @@ impl Viewport {
         let neck = [0.0, hip[1] + 0.56 * lean.cos(), 0.56 * lean.sin()];
         let pitch = if pose == Pose::Nod {
             0.25 + 0.24 * (t * 5.0).cos()
+        } else if pose == Pose::Speaking {
+            lean + self.head_rpy[1] + 0.08 * (t * 3.1).sin() * (0.3 + self.weight)
+        } else if self.thinking {
+            -0.08
         } else {
             lean
         };
         let head = [
-            0.0,
+            if pose == Pose::Speaking {
+                self.head_rpy[0] * 0.14
+            } else if self.thinking {
+                0.04
+            } else {
+                0.0
+            },
             neck[1] + 0.17 * pitch.cos(),
             neck[2] + 0.17 * pitch.sin(),
         ];
@@ -310,8 +456,13 @@ impl Viewport {
             let shoulder = [side * 0.205, neck[1] - 0.04, neck[2]];
             bone(neck, shoulder, false);
             let active = side < 0.0 && (pose == Pose::Wave || pose == Pose::Point);
+            let speak_arm = pose == Pose::Speaking;
+            let amp = (0.35 + self.weight * 0.65).min(1.0);
+            let phase = if side < 0.0 { t * 2.4 } else { t * 2.4 + 2.2 };
             let upper: f32 = if active {
                 if pose == Pose::Wave { 1.36 } else { 1.48 }
+            } else if speak_arm {
+                0.30 + 0.28 * amp * (0.5 + 0.5 * phase.sin())
             } else {
                 0.28
             };
@@ -321,10 +472,18 @@ impl Viewport {
                 } else {
                     1.64
                 }
+            } else if speak_arm {
+                0.65 + 0.85 * amp * (0.5 + 0.5 * (phase - 0.4).sin())
             } else {
                 0.19
             };
-            let swing = if walk && !active { -0.15 * step } else { 0.0 };
+            let swing = if walk && !active {
+                -0.15 * step
+            } else if speak_arm {
+                0.14 * amp * phase.cos()
+            } else {
+                0.0
+            };
             let elbow = [
                 shoulder[0] + side * 0.32 * upper.sin(),
                 shoulder[1] - 0.32 * upper.cos(),
@@ -351,7 +510,8 @@ impl Viewport {
         ];
         painter.circle_filled(project(look), 3.0, gaze_color);
         if self.speaking {
-            painter.circle_filled(project([look[0], look[1] - 0.05, look[2]]), 2.5, super::ACCENT);
+            let r = 2.0 + 3.0 * self.weight.max(0.2);
+            painter.circle_filled(project([look[0], look[1] - 0.05, look[2]]), r, super::ACCENT);
         }
         if self.sample.is_none() {
             for (slot, pos) in &self.trackers {

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' blob: data:; img-src blob: data:; base-uri 'none'">
+<link rel="icon" href="data:,">
+<title>Avatar studio</title>
+<script>
+  const query = new URLSearchParams(location.search);
+  if (query.get('transparent') !== '1' && query.get('hud') !== '0') document.documentElement.className = 'studio';
+</script>
+<style>
+* { box-sizing:border-box }
+:root { --accent:#38BDF8; --line:#303641; --panel:#171A20; --muted:#a4b0c1; color:#edf3fa; font:14px/1.45 system-ui,sans-serif }
+body { margin:0; height:100dvh; overflow:hidden }
+body,main { display:grid; grid-template: minmax(0,1fr) / minmax(0,1fr) }
+main { position:relative }
+canvas { width:100%; height:100%; display:block; position:absolute }
+[hidden],html:not(.studio) .hud { display:none !important }
+.studio body { background:#111317; grid-template:auto minmax(0,1fr) / minmax(0,1fr) 314px }
+header,aside { background:var(--panel) }
+header,.row,footer { display:flex; align-items:center; gap:12px }
+header { grid-column:1/-1; padding:15px 22px; border-bottom:1px solid var(--line) }
+h1 { font-size:18px; letter-spacing:-.03em; margin:0 auto 0 0 }
+svg { color:var(--accent) }
+small,.readout,footer { color:var(--muted); font:12px/1.5 ui-monospace,monospace }
+#connection::before { content:''; display:inline-block; width:7px; height:7px; border-radius:50%; background:#f7bc69; margin-right:8px }
+#connection.live::before { background:#57e6b2 }
+#fps { min-width:7ch; text-align:right }
+.studio main { background:radial-gradient(ellipse at 50% 45%,#28303d,transparent 73%) }
+.studio canvas { cursor:grab }
+.studio canvas:active { cursor:grabbing }
+footer { position:absolute; bottom:0; width:100%; padding:15px 22px; pointer-events:none; background:linear-gradient(transparent,#111317bd); flex-wrap:wrap }
+#phase { color:var(--accent); text-transform:uppercase; letter-spacing:.1em; margin-right:auto }
+#empty { place-self:center; text-align:center; position:relative; pointer-events:none; color:var(--muted); padding:16px }
+#empty b { display:block; color:#eff5fd; font-size:19px; margin-bottom:6px }
+aside { overflow:auto; border-left:1px solid var(--line); padding:0 18px; scrollbar-width:thin }
+section { padding:17px 0 }
+section+section { border-top:1px solid var(--line) }
+h2 { font:600 11px/1.4 system-ui,sans-serif; letter-spacing:.13em; text-transform:uppercase; color:var(--muted); margin:0 0 10px }
+.grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px }
+#expressions { grid-template-columns:repeat(2,minmax(0,1fr)) }
+button { font:500 13px system-ui,sans-serif; color:inherit; border:1px solid #373e4a; border-radius:6px; min-height:34px; background:#20242d; cursor:pointer; padding:6px; text-transform:capitalize }
+button:hover { border-color:#788699; background:#292f3b }
+button:focus-visible,aside:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
+button[aria-pressed=true] { background:#163243; border-color:#2679a0; color:#86d9ff }
+#open { background:var(--accent); border:0; color:#071f2a; font-weight:650; flex:1; text-transform:none }
+#open:hover { background:#7dd3fc }
+#status { display:block; margin-bottom:12px; overflow-wrap:anywhere; max-height:5em; overflow:auto }
+#status.error { color:#ffc185 }
+#meter { flex:1; height:10px; background:#303641; mask:repeating-linear-gradient(to right,black 0 6px,transparent 6px 8px) }
+#level { height:100%; background:var(--accent); transform:scaleX(0); transform-origin:left }
+#viseme { min-width:4ch; text-align:right; color:#e1ebf6 }
+.tune-presets { grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:10px }
+.tune-presets button { min-height:28px; font-size:12px; padding:4px }
+.sliders { display:grid; gap:9px }
+.slider-row { display:grid; grid-template-columns:1fr auto; gap:4px 8px; align-items:center }
+.slider-row span { font-size:12px; color:#d7e0ec }
+.slider-row output { font:12px/1 ui-monospace,monospace; color:var(--accent); min-width:4.5ch; text-align:right }
+.slider-row input[type=range] { grid-column:1/-1; width:100%; accent-color:var(--accent); margin:0; cursor:pointer }
+@media(max-width:720px) {
+ .studio body { grid-template:auto minmax(0,1fr) min(42dvh,340px) / minmax(0,1fr) }
+ aside { border:0; border-top:1px solid var(--line) }
+ header,footer { padding:10px 14px; gap:7px }
+ #hint { display:none }
+ #expressions,#gestures { grid-template-columns:repeat(auto-fit,minmax(78px,1fr)) }
+}
+</style>
+</head>
+<body>
+<header class="hud">
+  <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M2 8V3h5m10 0h5v5M2 16v5h5m10 0h5v-5M8 10v2m8-2v2m-7 3q3 3 6 0"/></svg>
+  <h1>Avatar studio</h1><small id="connection">Connecting</small><small id="fps">0 FPS</small>
+</header>
+<main>
+  <canvas aria-label="Avatar preview"></canvas>
+  <div id="empty" class="hud"><b>Loading avatar…</b>Drop a .vrm here or open a local file</div>
+  <footer class="hud"><span id="phase">Idle</span><span id="hint">Drag to orbit · Scroll to zoom</span></footer>
+</main>
+<aside class="hud" aria-label="Preview controls" tabindex="0">
+  <section>
+    <h2>Source</h2>
+    <output id="status">Loading model.vrm…</output>
+    <div class="row"><button id="open">Open .vrm or .vrma</button><button id="stop" hidden>Stop clip</button></div>
+    <input id="file" type="file" accept=".vrm,.vrma" hidden>
+  </section>
+  <section><h2>Camera</h2><div id="cameras" class="grid"></div></section>
+  <section><h2>Voice</h2><div class="row readout">Viseme <div id="meter"><div id="level"></div></div><span id="viseme">Off</span></div></section>
+  <section><h2>Expression</h2><div id="expressions" class="grid"></div></section>
+  <section id="emotes-sec" hidden><h2>Emotes (VRMA)</h2><div id="emotes" class="grid"></div></section>
+  <section><h2>Gesture</h2><div id="gestures" class="grid"></div></section>
+  <section>
+    <h2>Motion Tuning</h2>
+    <div id="tune-presets" class="grid tune-presets"></div>
+    <div class="sliders">
+      <label class="slider-row"><span>Spring stiffness</span><output id="val-spring">1.00x</output><input id="tune-spring" type="range" min="0.4" max="2.2" step="0.05" value="1"></label>
+      <label class="slider-row"><span>Talk hands</span><output id="val-talk">1.00x</output><input id="tune-talk" type="range" min="0" max="2.0" step="0.05" value="1"></label>
+      <label class="slider-row"><span>Gestures</span><output id="val-gesture">1.00x</output><input id="tune-gesture" type="range" min="0.2" max="1.8" step="0.05" value="1"></label>
+      <label class="slider-row"><span>Idle sway</span><output id="val-sway">1.00x</output><input id="tune-sway" type="range" min="0" max="1.8" step="0.05" value="1"></label>
+    </div>
+    <small id="telemetry-line" class="readout" style="display:block;margin-top:8px">Telemetry waiting…</small>
+  </section>
+</aside>
+<script type="module" src="/avatar.js?v=6"></script>
+</body>
+</html>

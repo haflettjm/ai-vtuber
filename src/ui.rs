@@ -31,6 +31,10 @@ struct AppState {
     brain: Option<Arc<Brain>>,
     freshness_ttl_s: f64,
     label_retention_days: u32,
+    vrm_path: std::path::PathBuf,
+    animations_dir: std::path::PathBuf,
+    avatar_tuning: Arc<Mutex<crate::avatar::AvatarTuning>>,
+    avatar_telemetry: Arc<Mutex<std::collections::VecDeque<Value>>>,
 }
 
 fn now_wall() -> f64 {
@@ -63,7 +67,8 @@ pub async fn serve(
     status: Arc<Mutex<Value>>,
     port: u16,
 ) -> anyhow::Result<String> {
-    serve_with_brain(bus, meter, muted, status, port, None, 45.0, 30).await
+    serve_with_brain(bus, meter, muted, status, port, None, 45.0, 30,
+        crate::avatar::AvatarConfig::default().vrm_path.into()).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -76,11 +81,52 @@ pub async fn serve_with_brain(
     brain: Option<Arc<Brain>>,
     freshness_ttl_s: f64,
     label_retention_days: u32,
+    vrm_path: std::path::PathBuf,
 ) -> anyhow::Result<String> {
+    let avatar_cfg = crate::avatar::AvatarConfig {
+        vrm_path: vrm_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    serve_with_avatar(bus, meter, muted, status, port, brain, freshness_ttl_s, label_retention_days, avatar_cfg).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_avatar(
+    bus: Bus,
+    meter: Arc<Mutex<Meter>>,
+    muted: Arc<AtomicBool>,
+    status: Arc<Mutex<Value>>,
+    port: u16,
+    brain: Option<Arc<Brain>>,
+    freshness_ttl_s: f64,
+    label_retention_days: u32,
+    avatar_cfg: crate::avatar::AvatarConfig,
+) -> anyhow::Result<String> {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    let vrm_path = std::path::PathBuf::from(&avatar_cfg.vrm_path);
+    let animations_dir = std::path::PathBuf::from(&avatar_cfg.animations_dir);
+    let avatar_tuning = Arc::new(Mutex::new(avatar_cfg.tuning()));
+    let avatar_telemetry = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(180)));
     let app = Router::new()
-        .route("/", get(|| async { Html(PAGE) }))
+        .route("/avatar", get(|| async {
+            ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/avatar.html")))
+        }))
+        .route("/avatar.js", get(|| async {
+            ([(CONTENT_TYPE, "text/javascript; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/avatar.js"))
+        }))
+        .route("/avatar/vendor.js", get(|| async {
+            ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/vendor/avatar.js"))
+        }))
+        .route("/avatar/model.vrm", get(avatar_model))
+        .route("/avatar/tuning", get(get_avatar_tuning).post(set_avatar_tuning))
+        .route("/avatar/telemetry", get(get_avatar_telemetry).post(post_avatar_telemetry))
+        .route("/avatar/animations", get(list_avatar_animations))
+        .route("/avatar/animations/{name}", get(get_avatar_animation))
+        .route("/", get(|| async {
+            ([(CACHE_CONTROL, "no-store")], Html(PAGE))
+        }))
         .route("/bones.js", get(|| async {
-            ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/bones.js"))
+            ([(CONTENT_TYPE, "text/javascript; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/bones.js"))
         }))
         .route("/events", get(events))
         .route("/mute", post(set_mute))
@@ -102,7 +148,19 @@ pub async fn serve_with_brain(
         .route("/audit/skip/{key}", post(audit_skip))
         .route("/audit/label/{key}", post(audit_label))
         .route("/interrupt", post(interrupt))
-        .with_state(AppState { bus, meter, muted, status, brain, freshness_ttl_s, label_retention_days });
+        .with_state(AppState {
+            bus,
+            meter,
+            muted,
+            status,
+            brain,
+            freshness_ttl_s,
+            label_retention_days,
+            vrm_path,
+            animations_dir,
+            avatar_tuning,
+            avatar_telemetry,
+        });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let url = format!("http://{}/", listener.local_addr()?);
     tokio::spawn(async move {
@@ -515,6 +573,196 @@ async fn post_chat(
     StatusCode::NO_CONTENT.into_response()
 }
 
+// No user-controlled filenames and no directory serving. A fresh checkout works offline.
+async fn avatar_model(State(s): State<AppState>) -> Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    let headers = [(CONTENT_TYPE, "model/gltf-binary"), (CACHE_CONTROL, "no-store")];
+    match tokio::fs::read(&s.vrm_path).await {
+        Ok(bytes) => (headers, bytes).into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            && s.vrm_path == std::path::Path::new(&crate::avatar::AvatarConfig::default().vrm_path) => {
+                (headers, &include_bytes!("ui/vendor/polydancer.vrm")[..]).into_response()
+            }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn is_safe_anim_stem(stem: &str) -> bool {
+    (1..=64).contains(&stem.len())
+        && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[derive(Deserialize)]
+struct AvatarTuningPatch {
+    spring_stiffness: Option<f32>,
+    talk_amplitude: Option<f32>,
+    gesture_amplitude: Option<f32>,
+    idle_sway: Option<f32>,
+}
+
+async fn get_avatar_tuning(State(s): State<AppState>) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    let tuning = *s.avatar_tuning.lock().unwrap();
+    ([(CACHE_CONTROL, "no-store")], Json(tuning)).into_response()
+}
+
+async fn set_avatar_tuning(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AvatarTuningPatch>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let next = {
+        let mut guard = s.avatar_tuning.lock().unwrap();
+        let mut t = *guard;
+        if let Some(v) = body.spring_stiffness { t.spring_stiffness = v; }
+        if let Some(v) = body.talk_amplitude { t.talk_amplitude = v; }
+        if let Some(v) = body.gesture_amplitude { t.gesture_amplitude = v; }
+        if let Some(v) = body.idle_sway { t.idle_sway = v; }
+        let clamped = t.clamped();
+        *guard = clamped;
+        clamped
+    };
+    s.bus.publish(crate::events::Event::new(
+        crate::events::AVATAR_TUNING,
+        serde_json::to_value(next).unwrap_or_default(),
+    ));
+    Json(next).into_response()
+}
+
+async fn list_avatar_animations(State(s): State<AppState>) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    let mut names = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(&s.animations_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("vrma")) {
+                if let Some(stem) = path.file_stem().and_then(|n| n.to_str()) {
+                    if is_safe_anim_stem(stem) {
+                        names.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    ([(CACHE_CONTROL, "no-store")], Json(json!({ "animations": names }))).into_response()
+}
+
+async fn get_avatar_animation(State(s): State<AppState>, AxumPath(name): AxumPath<String>) -> Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    let stem = name.strip_suffix(".vrma").unwrap_or(&name);
+    if !is_safe_anim_stem(stem) {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid animation name");
+    }
+    let path = s.animations_dir.join(format!("{stem}.vrma"));
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => ([(CONTENT_TYPE, "model/gltf-binary"), (CACHE_CONTROL, "no-store")], bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn post_avatar_telemetry(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(mut sample): Json<crate::avatar::AvatarTelemetrySample>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    if sample.wall <= 0.0 {
+        sample.wall = now_wall();
+    }
+    let warnings = sample.diagnose();
+    let payload = json!({ "sample": sample, "warnings": warnings });
+    {
+        let mut ring = s.avatar_telemetry.lock().unwrap();
+        if ring.len() >= 180 {
+            ring.pop_front();
+        }
+        ring.push_back(payload.clone());
+    }
+    s.bus.publish(crate::events::Event::new(crate::events::AVATAR_TELEMETRY, payload));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn get_avatar_telemetry(State(s): State<AppState>) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    let items: Vec<Value> = {
+        let ring = s.avatar_telemetry.lock().unwrap();
+        ring.iter().cloned().collect()
+    };
+    let now = now_wall();
+    let count = items.len();
+    let latest = items.last().cloned();
+    let connected = latest
+        .as_ref()
+        .and_then(|v| v["sample"]["wall"].as_f64())
+        .is_some_and(|w| (now - w) <= 3.0);
+
+    let mut fps_sum = 0.0f64;
+    let mut fps_n = 0usize;
+    let mut total_snaps = 0u64;
+    let mut total_occluded = 0u64;
+    let mut total_dropped_not_speaking = 0u64;
+    let mut min_clearance: Option<f64> = None;
+    let mut spk_n = 0usize;
+    let (mut spk_torso, mut spk_arms, mut spk_hips, mut spk_head) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut recent_warnings: Vec<String> = Vec::new();
+
+    for item in &items {
+        let smp = &item["sample"];
+        if let Some(fps) = smp["fps"].as_f64().filter(|&f| f > 0.0) {
+            fps_sum += fps;
+            fps_n += 1;
+        }
+        total_snaps += smp["snap_count"].as_u64().unwrap_or(0);
+        total_occluded += smp["face_occluded_frames"].as_u64().unwrap_or(0);
+        total_dropped_not_speaking += smp["visemes_dropped_not_speaking"].as_u64().unwrap_or(0);
+        if let Some(c) = smp["min_hand_mouth_cm"].as_f64().filter(|&v| v > 0.0) {
+            min_clearance = Some(min_clearance.map_or(c, |m| m.min(c)));
+        }
+        if smp["phase"].as_str() == Some("speaking") {
+            spk_n += 1;
+            spk_torso += smp["torso_span_deg"].as_f64().unwrap_or(0.0);
+            spk_arms += smp["arms_span_deg"].as_f64().unwrap_or(0.0);
+            spk_hips += smp["hips_shift_cm"].as_f64().unwrap_or(0.0);
+            spk_head += smp["head_span_deg"].as_f64().unwrap_or(0.0);
+        }
+        if let Some(ws) = item["warnings"].as_array() {
+            for w in ws {
+                if let Some(ws_str) = w.as_str() {
+                    if recent_warnings.len() < 20 {
+                        recent_warnings.push(ws_str.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let recent: Vec<Value> = items.iter().rev().take(20).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+    let body = json!({
+        "count": count,
+        "connected": connected,
+        "avg_fps": if fps_n > 0 { fps_sum / fps_n as f64 } else { 0.0 },
+        "total_snaps": total_snaps,
+        "total_face_occluded_frames": total_occluded,
+        "total_dropped_not_speaking": total_dropped_not_speaking,
+        "min_hand_mouth_cm": min_clearance.unwrap_or(0.0),
+        "speaking_samples": spk_n,
+        "speaking_avg_torso_deg": if spk_n > 0 { spk_torso / spk_n as f64 } else { 0.0 },
+        "speaking_avg_arms_deg": if spk_n > 0 { spk_arms / spk_n as f64 } else { 0.0 },
+        "speaking_avg_hips_cm": if spk_n > 0 { spk_hips / spk_n as f64 } else { 0.0 },
+        "speaking_avg_head_deg": if spk_n > 0 { spk_head / spk_n as f64 } else { 0.0 },
+        "recent_warnings": recent_warnings,
+        "latest": latest,
+        "recent": recent,
+    });
+    ([(CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
 async fn events(
     axum::extract::State(s): axum::extract::State<AppState>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
@@ -559,6 +807,30 @@ mod tests {
     use crate::voice::{FakeTts, VoiceConfig};
 
     #[tokio::test]
+    async fn avatar_stage_serves_local_assets_and_only_configured_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("sample.vrm");
+        let url = serve_with_brain(
+            Bus::new(), Default::default(), Default::default(), Default::default(),
+            0, None, 45.0, 30, model.clone(),
+        ).await.unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+        let get = |path: &str| reqwest::get(format!("{url}{path}"));
+        assert!(get("avatar").await.unwrap().text().await.unwrap().contains("/avatar.js"));
+        for path in ["avatar.js", "avatar/vendor.js"] {
+            let response = get(path).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], "text/javascript; charset=utf-8");
+        }
+        assert_eq!(get("avatar/model.vrm").await.unwrap().status(), StatusCode::NOT_FOUND);
+        std::fs::write(model, b"glTF-test").unwrap();
+        let response = get("avatar/model.vrm?path=config.toml").await.unwrap();
+        assert_eq!(response.headers()["content-type"], "model/gltf-binary");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"glTF-test");
+        assert_eq!(get("avatar/config.toml").await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn audit_routes_enforce_csrf_header_and_drive_review_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
         let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
@@ -594,6 +866,7 @@ mod tests {
             Some(brain.clone()),
             45.0,
             30,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -727,5 +1000,130 @@ mod tests {
                 .status(),
             reqwest::StatusCode::NO_CONTENT
         );
+
+        // Avatar tuning GET/POST enforces x-vtuber: 1, clamps values, and broadcasts AVATAR_TUNING.
+        let t0: crate::avatar::AvatarTuning = client
+            .get(format!("{base}/avatar/tuning"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(t0, crate::avatar::AvatarTuning::default());
+        assert_eq!(
+            client
+                .post(format!("{base}/avatar/tuning"))
+                .json(&json!({"spring_stiffness": 1.4}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        let t1: crate::avatar::AvatarTuning = client
+            .post(format!("{base}/avatar/tuning"))
+            .header("x-vtuber", "1")
+            .json(&json!({"spring_stiffness": 9.0, "talk_amplitude": 1.35}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(t1.spring_stiffness, 2.5);
+        assert_eq!(t1.talk_amplitude, 1.35);
+        let tuning_evt = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let e = rx.recv().await.unwrap();
+                if e.kind == crate::events::AVATAR_TUNING {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!((tuning_evt.data["talk_amplitude"].as_f64().unwrap() - 1.35).abs() < 1e-5);
+
+        // Animations listing & traversal rejection.
+        let anims: Value = client
+            .get(format!("{base}/avatar/animations"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(anims["animations"].is_array());
+        assert_eq!(
+            client
+                .get(format!("{base}/avatar/animations/bad.name"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+
+        // Avatar telemetry POST enforces x-vtuber: 1, runs diagnose(), broadcasts, and aggregates.
+        assert_eq!(
+            client
+                .post(format!("{base}/avatar/telemetry"))
+                .json(&json!({"fps": 60.0}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        let bad_sample = crate::avatar::AvatarTelemetrySample {
+            fps: 60.0,
+            phase: "speaking".into(),
+            visemes_ok: 30,
+            torso_span_deg: 0.8,
+            arms_span_deg: 3.2,
+            snap_count: 2,
+            max_step_deg: 11.4,
+            worst_bone: "leftUpperArm".into(),
+            min_hand_mouth_cm: 24.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            client
+                .post(format!("{base}/avatar/telemetry"))
+                .header("x-vtuber", "1")
+                .json(&bad_sample)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NO_CONTENT
+        );
+        let tel_evt = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let e = rx.recv().await.unwrap();
+                if e.kind == crate::events::AVATAR_TELEMETRY {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tel_evt.data["sample"]["snap_count"], 2);
+        let ws = tel_evt.data["warnings"].as_array().unwrap();
+        assert!(ws.iter().any(|w| w.as_str().unwrap_or("").starts_with("pose_snap:")));
+        assert!(ws.iter().any(|w| w.as_str().unwrap_or("").starts_with("minimal_torso_motion:")));
+
+        let summary: Value = client
+            .get(format!("{base}/avatar/telemetry"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(summary["count"], 1);
+        assert_eq!(summary["total_snaps"], 2);
+        assert_eq!(summary["speaking_samples"], 1);
     }
 }

@@ -145,9 +145,10 @@ async fn listen(
     if let Some(rx) = _requests {
         tokio::spawn(native::commands::serve(rx, session.bus.clone(), session.muted.clone(), brain.clone()));
     }
-    match ui::serve_with_brain(
+    match ui::serve_with_avatar(
         session.bus.clone(), session.meter.clone(), session.muted.clone(), status.clone(),
         cfg.ui.port, brain.clone(), cfg.audit.freshness_ttl_s, cfg.audit.label_retention_days,
+        cfg.avatar.clone(),
     ).await {
         Ok(url) => {
             eprintln!("Console URL: {url}");
@@ -221,7 +222,11 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
             Err(e) => off(format!("{e:#}")),
         };
     }
-    let llm = match OpenAiCompat::from_env(&cfg.llm) {
+    let mut speaker_cfg = cfg.llm.clone();
+    if speaker_cfg.slot_id.is_none() {
+        speaker_cfg.slot_id = Some(0);
+    }
+    let llm = match OpenAiCompat::from_env(&speaker_cfg) {
         Ok(l) => l,
         Err(e) => return off(e.to_string()),
     };
@@ -334,8 +339,12 @@ async fn finish_brain(
         }
     }
 
+    let face_policy = vtuber::face_policy::from_config(&cfg.avatar);
+    let avatar_policy_name = face_policy.name();
+    eprintln!("Avatar face policy: {avatar_policy_name}");
+
     let voice_note = if cfg.voice.enabled {
-        match voice::from_config(&cfg.voice) {
+        match voice::from_config_with_face_policy(&cfg.voice, face_policy) {
             Ok(tts) => {
                 brain = brain.with_voice(tts, cfg.voice.clone());
                 format!("voice: {} ({})", cfg.voice.backend, cfg.voice.model_id)
@@ -353,6 +362,7 @@ async fn finish_brain(
         "ok": true,
         "brain": format!("brain: {} · {facts} facts · {voice_note}", cfg.llm.model),
         "voice": voice_note,
+        "avatar_policy": avatar_policy_name,
     });
 
     Some(brain)
@@ -362,7 +372,8 @@ async fn finish_brain(
 fn thinker_cfg(cfg: &config::Config) -> vtuber::llm::LlmConfig {
     vtuber::llm::LlmConfig {
         reasoning_effort: cfg.brain.thinker_effort.clone(),
-        max_tokens: cfg.llm.max_tokens.max(1500),
+        max_tokens: 900,
+        slot_id: Some(1),
         ..cfg.llm.clone()
     }
 }

@@ -20,15 +20,16 @@ fn card_section(
             .unwrap_or(default_open);
         card().show(ui, |ui| {
             ui.horizontal(|ui| {
-                let chevron = if open { "v" } else { ">" };
+                let chevron = if open { super::Icon::Down } else { super::Icon::Right };
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new(format!("{chevron}  {title}"))
+                        egui::Button::new((
+                            chevron.draw(BLUE),
+                            RichText::new(title)
                                 .size(14.5)
                                 .strong()
                                 .color(WHITE),
-                        )
+                        ))
                         .frame_when_inactive(false),
                     )
                     .clicked()

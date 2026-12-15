@@ -1,6 +1,7 @@
 //! Streaming TTS output: `TtsEngine` trait, ElevenLabs `eleven_v4_turbo` HTTP timestamped
 //! streaming into `pw-play`, std-only base64 decoder, and `FakeTts` for tests.
 
+use crate::face_policy::{FaceExtras, FaceFrame, FacePolicy, HeuristicFacePolicy};
 use crate::harness::CancelToken;
 use crate::safety::{SafetyGate, SafetyVerdict};
 use crate::script::{plain_text_str, to_elevenlabs_text, Line};
@@ -8,8 +9,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -63,7 +65,209 @@ pub trait TtsEngine: Send + Sync {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<SpeechOutcome>>;
 
+    fn speak_with_frames<'a>(
+        &'a self,
+        lines: &'a [Line],
+        mood_hint: &'a str,
+        cancel: CancelToken,
+        _frames: SpeechFrames,
+    ) -> BoxFuture<'a, Result<SpeechOutcome>> {
+        self.speak(lines, mood_hint, cancel)
+    }
+
     fn set_duck_flag(&self, _flag: Arc<AtomicBool>) {}
+}
+
+pub(crate) const FRAME: Duration = Duration::from_millis(20);
+
+#[derive(Clone)]
+pub(crate) struct Viseme {
+    pub viseme: &'static str,
+    pub weight: f32,
+    pub rms: f32,
+    pub extras: Option<Arc<FaceExtras>>,
+}
+
+impl serde::Serialize for Viseme {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let count = if self.extras.is_some() { 6 } else { 3 };
+        let mut s = serializer.serialize_struct("Viseme", count)?;
+        s.serialize_field("viseme", self.viseme)?;
+        s.serialize_field("weight", &self.weight)?;
+        s.serialize_field("rms", &self.rms)?;
+        if let Some(ex) = &self.extras {
+            s.serialize_field("morphs", &ex.morphs[..])?;
+            s.serialize_field("emotions", &ex.emotions[..])?;
+            s.serialize_field("head", &ex.head[..])?;
+        }
+        s.end()
+    }
+}
+
+impl Viseme {
+    pub const NEUTRAL: Self = Self {
+        viseme: "neutral",
+        weight: 0.0,
+        rms: 0.0,
+        extras: None,
+    };
+
+    pub fn from_face_frame(f: FaceFrame) -> Self {
+        Self {
+            viseme: f.viseme,
+            weight: f.weight,
+            rms: f.rms,
+            extras: f.extras,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimedCue {
+    Gesture(&'static str),
+    Expression(&'static str),
+}
+
+/// Per-call FIFO of audio accepted by the player, not the HTTP download clock.
+/// Each frame is inserted and discarded once. Space is proportional to audio ahead.
+#[derive(Clone, Default)]
+pub struct SpeechFrames(
+    Arc<Mutex<VecDeque<(Instant, usize, Viseme)>>>,
+    Arc<Mutex<VecDeque<(Instant, TimedCue)>>>,
+    Arc<AtomicUsize>,
+);
+
+/// Match vocal directions and mid-line expression shifts to spoken characters, ignoring the tags themselves.
+#[derive(Default)]
+struct VocalTrack {
+    cues: VecDeque<(usize, TimedCue)>,
+    index: usize,
+    spoken: usize,
+    in_tag: bool,
+}
+
+impl VocalTrack {
+    fn new(tagged: &str) -> Self {
+        let cues = crate::script::performance(tagged).1.into_iter().filter_map(|cue| match cue {
+            crate::script::Cue::Vocal(name, pos) => Some((pos, TimedCue::Gesture(name))),
+            crate::script::Cue::Expression(emo, pos) => Some((pos, TimedCue::Expression(emo))),
+            _ => None,
+        }).collect();
+        Self { cues, ..Self::default() }
+    }
+
+    fn advance(&mut self, chars: &[(String, f64)], midpoint: f64) {
+        while let Some((text, end)) = chars.get(self.index) {
+            if *end > midpoint { break; }
+            for c in text.chars() {
+                match c {
+                    '[' => self.in_tag = true,
+                    ']' => self.in_tag = false,
+                    _ if !self.in_tag && !c.is_whitespace() => self.spoken += 1,
+                    _ => (),
+                }
+            }
+            self.index += 1;
+        }
+    }
+
+    fn schedule(&mut self, frames: &SpeechFrames, position: usize, duration: Duration) {
+        while self.cues.front().is_some_and(|&(pos, _)| pos <= position) {
+            let (_, name) = self.cues.pop_front().unwrap();
+            let start = Instant::now() + frames.pending().saturating_sub(duration);
+            frames.1.lock().unwrap().push_back((start, name));
+        }
+    }
+}
+
+impl SpeechFrames {
+    pub(crate) fn next_cue(&self, now: Instant) -> Option<TimedCue> {
+        let mut queue = self.1.lock().unwrap();
+        if queue.front()?.0 > now { return None; }
+        queue.pop_front().map(|(_, cue)| cue)
+    }
+
+    pub(crate) fn current_seq(&self) -> usize {
+        self.2.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn upgrade_from(&self, start_seq: usize, upgraded: &[Viseme]) {
+        let mut queue = self.0.lock().unwrap();
+        for (_, seq, frame) in queue.iter_mut() {
+            if *seq >= start_seq {
+                let offset = *seq - start_seq;
+                if let Some(next) = upgraded.get(offset) {
+                    *frame = next.clone();
+                }
+            }
+        }
+    }
+
+    fn push(&self, now: Instant, duration: Duration, frame: Viseme) {
+        let seq = self.2.fetch_add(1, Ordering::Relaxed);
+        let mut queue = self.0.lock().unwrap();
+        while queue.front().is_some_and(|(end, _, _)| *end <= now) {
+            queue.pop_front();
+        }
+        let start = queue.back().map_or(now, |&(end, _, _)| end);
+        queue.push_back((start + duration, seq, frame));
+    }
+
+    fn pending(&self) -> Duration {
+        self.0.lock().unwrap().back().map_or(Duration::ZERO, |(end, _, _)| {
+            end.saturating_duration_since(Instant::now())
+        })
+    }
+
+    pub(crate) fn at(&self, now: Instant) -> Viseme {
+        let mut queue = self.0.lock().unwrap();
+        while queue.front().is_some_and(|(end, _, _)| *end <= now) {
+            queue.pop_front();
+        }
+        queue.front().map_or(Viseme::NEUTRAL, |(_, _, frame)| frame.clone())
+    }
+}
+
+fn viseme(pcm: &[u8], chars: &[(String, f64)], midpoint: f64) -> Viseme {
+    let sum = pcm.chunks_exact(2).map(|s| {
+        let sample = i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0;
+        sample * sample
+    }).sum::<f32>();
+    let rms = (sum / (pcm.len() / 2).max(1) as f32).sqrt().min(1.0);
+    if rms < 0.003 {
+        return Viseme { rms, ..Viseme::NEUTRAL };
+    }
+    let idx = chars.partition_point(|(_, end)| *end <= midpoint);
+    let ch = chars.get(idx).and_then(|(s, _)| s.chars().next());
+    let viseme = match ch.map(|c| c.to_ascii_lowercase()) {
+        Some('i' | 'y') => "ih",
+        Some('u' | 'w') => "ou",
+        Some('e') => "ee",
+        Some('o') => "oh",
+        Some('m' | 'b' | 'p') => "neutral",
+        _ => "aa", // RMS jaw fallback for missing alignment and other consonants.
+    };
+    let weight = if viseme == "neutral" { 0.0 } else { (rms * 4.0).min(1.0) };
+    Viseme { viseme, weight, rms, extras: None }
+}
+
+async fn write_frame(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    pcm: &[u8],
+    cancel: &CancelToken,
+    frames: &SpeechFrames,
+    duration: Duration,
+    chars: &[(String, f64)],
+    midpoint: f64,
+) -> Result<bool> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(false),
+        result = writer.write_all(pcm) => result?,
+    }
+    frames.push(Instant::now(), duration, viseme(pcm, chars, midpoint));
+    Ok(true)
 }
 
 /// Scales little-endian signed 16-bit PCM samples in place.
@@ -77,8 +281,16 @@ pub fn scale_s16le_pcm(pcm: &mut [u8], scale: f32) {
 
 /// Builds the configured TTS backend (`"elevenlabs"` or `"dry-run"`).
 pub fn from_config(cfg: &VoiceConfig) -> Result<Arc<dyn TtsEngine>> {
+    from_config_with_face_policy(cfg, Arc::new(HeuristicFacePolicy))
+}
+
+/// Builds the configured TTS backend with an explicit `FacePolicy` for 50 Hz facial lookahead.
+pub fn from_config_with_face_policy(
+    cfg: &VoiceConfig,
+    face_policy: Arc<dyn FacePolicy>,
+) -> Result<Arc<dyn TtsEngine>> {
     match cfg.backend.as_str() {
-        "elevenlabs" => Ok(Arc::new(ElevenLabsTts::from_config(cfg)?)),
+        "elevenlabs" => Ok(Arc::new(ElevenLabsTts::from_config(cfg)?.with_face_policy(face_policy))),
         "dry-run" => Ok(Arc::new(FakeTts::new(Duration::from_millis(30)))),
         other => bail!("unknown [voice] backend \"{other}\" (use elevenlabs or dry-run)"),
     }
@@ -132,6 +344,7 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
 #[serde(default)]
 struct Alignment {
     characters: Vec<String>,
+    character_start_times_seconds: Vec<f64>,
     character_end_times_seconds: Vec<f64>,
 }
 
@@ -251,11 +464,11 @@ pub struct ElevenLabsTts {
     api_key: String,
     http: reqwest::Client,
     ducked: Mutex<Arc<AtomicBool>>,
+    face_policy: Arc<dyn FacePolicy>,
 }
 
 const DUCK_SCALE: f32 = 0.33;
-// 1920 bytes = 40 ms at 24 kHz mono s16le, capping ducking lag on outgoing PCM.
-const DUCK_CHUNK_BYTES: usize = 1920;
+
 
 impl ElevenLabsTts {
     pub fn from_config(cfg: &VoiceConfig) -> Result<Self> {
@@ -265,7 +478,18 @@ impl ElevenLabsTts {
             bail!("{} is empty", cfg.api_key_env);
         }
         let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
-        Ok(Self { cfg: cfg.clone(), api_key, http, ducked: Mutex::new(Arc::new(AtomicBool::new(false))) })
+        Ok(Self {
+            cfg: cfg.clone(),
+            api_key,
+            http,
+            ducked: Mutex::new(Arc::new(AtomicBool::new(false))),
+            face_policy: Arc::new(HeuristicFacePolicy),
+        })
+    }
+
+    pub fn with_face_policy(mut self, policy: Arc<dyn FacePolicy>) -> Self {
+        self.face_policy = policy;
+        self
     }
 
     fn is_ducked(&self) -> bool {
@@ -299,47 +523,14 @@ impl ElevenLabsTts {
         cmd.spawn().context("spawning pw-play")
     }
 
-    async fn write_pcm_chunk(
-        &self,
-        pcm: &[u8],
-        overall_start: Instant,
-        ttfa_ms: &mut Option<f64>,
-        child: &mut Option<tokio::process::Child>,
-        stdin: &mut Option<tokio::process::ChildStdin>,
-        playback_start: &mut Option<Instant>,
-    ) -> Result<()> {
-        if pcm.is_empty() {
-            return Ok(());
-        }
-        if ttfa_ms.is_none() {
-            *ttfa_ms = Some(overall_start.elapsed().as_secs_f64() * 1000.0);
-        }
-        if child.is_none() {
-            let mut c = self.spawn_pw_play()?;
-            *stdin = c.stdin.take();
-            *child = Some(c);
-            *playback_start = Some(Instant::now());
-        }
-        if let Some(w) = stdin.as_mut() {
-            for sub in pcm.chunks(DUCK_CHUNK_BYTES) {
-                if self.is_ducked() {
-                    let mut scaled = sub.to_vec();
-                    scale_s16le_pcm(&mut scaled, DUCK_SCALE);
-                    w.write_all(&scaled).await?;
-                } else {
-                    w.write_all(sub).await?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     async fn speak_line(
         &self,
         tagged_text: &str,
+        emotion_hint: &str,
         overall_start: Instant,
         ttfa_ms: &mut Option<f64>,
         cancel: &CancelToken,
+        frames: &SpeechFrames,
     ) -> Result<(String, bool)> {
         let url = format!(
             "https://api.elevenlabs.io/v1/text-to-speech/{}/stream/with-timestamps?output_format=pcm_{}",
@@ -358,79 +549,125 @@ impl ElevenLabsTts {
         };
         if !resp.status().is_success() {
             let status = resp.status();
-            let err_body = resp.text().await.unwrap_or_default();
+            let err_body = tokio::select! {
+                _ = cancel.cancelled() => return Ok((String::new(), true)),
+                body = resp.text() => body.unwrap_or_default(),
+            };
             bail!("ElevenLabs TTS error ({status}): {err_body}");
         }
 
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         let mut child: Option<tokio::process::Child> = None;
-        let mut stdin: Option<tokio::process::ChildStdin> = None;
-        let mut playback_start: Option<Instant> = None;
-        let mut chars: Vec<(String, f64)> = Vec::new();
-
+        let mut chars = Vec::new();
+        let mut pcm = Vec::new();
+        let rate = self.cfg.sample_rate.max(1);
+        let frame_bytes = (rate / 50).max(1) as usize * 2;
+        let mut samples = 0usize;
+        let mut vocals = VocalTrack::new(tagged_text);
+        let line_start_seq = frames.current_seq();
+        let mut line_pcm: Vec<u8> = Vec::new();
+        let mut last_inferred_bytes = 0usize;
+        let lookahead_step_bytes = (rate as usize * 2 * 36) / 100;
+        let mut lookahead_task: Option<tokio::task::JoinHandle<()>> = None;
+        // Never credit queued, not-yet-written, or stalled audio as heard.
+        let played = |n: usize| n as f64 / rate as f64 - frames.pending().as_secs_f64();
         loop {
             let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok((prefix_at(&chars, played(samples)), true)),
                 c = resp.chunk() => c?,
-                _ = cancel.cancelled() => {
-                    if let Some(mut c) = child.take() {
-                        let _ = c.kill().await;
-                    }
-                    return Ok((prefix_at(&chars, playback_start), true));
-                }
             };
-            let Some(bytes) = chunk else { break };
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim().to_string();
-                buf.drain(..=nl);
-                if line.is_empty() {
-                    continue;
-                }
-                let parsed: StreamChunk = serde_json::from_str(&line).context("parsing ElevenLabs chunk")?;
-                Self::push_alignment(&mut chars, parsed.normalized_alignment.or(parsed.alignment));
-                if let Some(b64) = parsed.audio_base64 {
-                    if !b64.is_empty() {
-                        let pcm = decode_base64(&b64)?;
-                        self.write_pcm_chunk(&pcm, overall_start, ttfa_ms, &mut child, &mut stdin, &mut playback_start).await?;
-                    }
-                }
+            let eof = chunk.is_none();
+            if let Some(bytes) = chunk { buf.extend_from_slice(&bytes); } else { buf.push(b'\n'); }
+            let mut consumed = 0;
+            while let Some(n) = buf[consumed..].iter().position(|&b| b == b'\n') {
+                let line = &buf[consumed..consumed + n];
+                consumed += n + 1;
+                if line.iter().all(u8::is_ascii_whitespace) { continue; }
+                let parsed: StreamChunk = serde_json::from_slice(line).context("parsing ElevenLabs chunk")?;
+                let offset = (samples + pcm.len() / 2) as f64 / rate as f64;
+                Self::push_alignment(&mut chars, parsed.normalized_alignment.or(parsed.alignment), offset);
+                if let Some(b64) = parsed.audio_base64 { pcm.extend(decode_base64(&b64)?); }
             }
-        }
-        let tail = buf.trim();
-        if !tail.is_empty() {
-            if let Ok(parsed) = serde_json::from_str::<StreamChunk>(tail) {
-                Self::push_alignment(&mut chars, parsed.normalized_alignment.or(parsed.alignment));
-                if let Some(b64) = parsed.audio_base64 {
-                    if !b64.is_empty() {
-                        let pcm = decode_base64(&b64)?;
-                        self.write_pcm_chunk(&pcm, overall_start, ttfa_ms, &mut child, &mut stdin, &mut playback_start).await?;
-                    }
-                }
+            buf.drain(..consumed);
+            let ready = if eof { pcm.len() } else { pcm.len() / frame_bytes * frame_bytes };
+            if ready > 0 && child.is_none() {
+                ttfa_ms.get_or_insert_with(|| overall_start.elapsed().as_secs_f64() * 1000.0);
+                child = Some(self.spawn_pw_play()?);
             }
+            if ready > 0 {
+                line_pcm.extend_from_slice(&pcm[..ready]);
+            }
+            for sub in pcm[..ready].chunks_mut(frame_bytes) {
+                if self.is_ducked() { scale_s16le_pcm(sub, DUCK_SCALE); }
+                let count = sub.len() / 2;
+                let duration = Duration::from_secs_f64(count as f64 / rate as f64);
+                let midpoint = (samples as f64 + count as f64 / 2.0) / rate as f64;
+                let writer = child.as_mut().and_then(|c| c.stdin.as_mut()).context("missing pw-play stdin")?;
+                if !write_frame(writer, sub, cancel, frames, duration, &chars, midpoint).await? {
+                    // The child is kill_on_drop, including when the pipe is full.
+                    return Ok((prefix_at(&chars, played(samples)), true));
+                }
+                if !vocals.cues.is_empty() {
+                    vocals.advance(&chars, midpoint);
+                    let pos = if chars.is_empty() { (midpoint * 15.0) as usize } else { vocals.spoken };
+                    vocals.schedule(frames, pos, duration);
+                }
+                samples += count;
+            }
+            pcm.drain(..ready);
+            let grown = line_pcm.len().saturating_sub(last_inferred_bytes);
+            let ready_for_lookahead = (eof && grown > 0) || grown >= lookahead_step_bytes;
+            if ready_for_lookahead && lookahead_task.as_ref().is_none_or(|t| t.is_finished()) {
+                last_inferred_bytes = line_pcm.len();
+                let snap = line_pcm.clone();
+                let policy = self.face_policy.clone();
+                let frames_clone = frames.clone();
+                let hint = emotion_hint.to_string();
+                lookahead_task = Some(tokio::task::spawn_blocking(move || {
+                    let upgraded: Vec<Viseme> = policy
+                        .infer_pcm_s16le(&snap, rate, &hint)
+                        .into_iter()
+                        .map(Viseme::from_face_frame)
+                        .collect();
+                    frames_clone.upgrade_from(line_start_seq, &upgraded);
+                }));
+            }
+            if eof { break; }
         }
-        drop(stdin);
+        if let Some(task) = lookahead_task {
+            drop(task);
+        }
         if let Some(mut c) = child {
             tokio::select! {
-                _ = c.wait() => {}
-                _ = cancel.cancelled() => {
-                    let _ = c.kill().await;
-                    return Ok((prefix_at(&chars, playback_start), true));
+                biased;
+                _ = cancel.cancelled() => return Ok((prefix_at(&chars, played(samples)), true)),
+                status = c.wait() => {
+                    if !status?.success() { bail!("pw-play failed during speech playback"); }
                 }
             }
         }
         Ok((plain_text_str(tagged_text), false))
     }
 
-    fn push_alignment(dst: &mut Vec<(String, f64)>, aln: Option<Alignment>) {
+    fn push_alignment(dst: &mut Vec<(String, f64)>, aln: Option<Alignment>, offset: f64) {
         let Some(a) = aln else { return };
-        for (ch, end) in a.characters.into_iter().zip(a.character_end_times_seconds.into_iter()) {
-            dst.push((ch, end));
+        // Some streams restart timestamps at each chunk, others use line-relative time.
+        let first = a.character_start_times_seconds.first().or(a.character_end_times_seconds.first());
+        let base = if first.is_some_and(|&t| t + 0.001 < offset && t < offset / 2.0) { offset } else { 0.0 };
+        for (i, (ch, end)) in a.characters.into_iter().zip(a.character_end_times_seconds).enumerate() {
+            let last = dst.last().map_or(0.0, |&(_, t)| t);
+            if base + end < last { continue; }
+            let start = a.character_start_times_seconds.get(i).map_or(offset, |t| base + t);
+            if last < start && start < base + end {
+                dst.push((String::new(), start)); // No aligned character: fall back to RMS.
+            }
+            dst.push((ch, base + end));
         }
     }
 }
 
-fn prefix_at(chars: &[(String, f64)], start: Option<Instant>) -> String {
-    let elapsed = start.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+fn prefix_at(chars: &[(String, f64)], elapsed: f64) -> String {
     let raw: String = chars
         .iter()
         .take_while(|(_, end)| *end <= elapsed)
@@ -447,11 +684,16 @@ fn sanitize_outbound(text: &str) -> String {
 }
 
 impl TtsEngine for ElevenLabsTts {
-    fn speak<'a>(
+    fn speak<'a>(&'a self, lines: &'a [Line], hint: &'a str, cancel: CancelToken) -> BoxFuture<'a, Result<SpeechOutcome>> {
+        self.speak_with_frames(lines, hint, cancel, SpeechFrames::default())
+    }
+
+    fn speak_with_frames<'a>(
         &'a self,
         lines: &'a [Line],
         _mood_hint: &'a str,
         cancel: CancelToken,
+        frames: SpeechFrames,
     ) -> BoxFuture<'a, Result<SpeechOutcome>> {
         Box::pin(async move {
             let overall = Instant::now();
@@ -468,7 +710,7 @@ impl TtsEngine for ElevenLabsTts {
                 if plain_text_str(&tagged).is_empty() {
                     continue;
                 }
-                let (part, cut) = self.speak_line(&tagged, overall, &mut ttfa_ms, &cancel).await?;
+                let (part, cut) = self.speak_line(&tagged, &line.emotion, overall, &mut ttfa_ms, &cancel, &frames).await?;
                 if !part.is_empty() {
                     spoken_parts.push(part);
                 }
@@ -517,11 +759,16 @@ impl FakeTts {
 }
 
 impl TtsEngine for FakeTts {
-    fn speak<'a>(
+    fn speak<'a>(&'a self, lines: &'a [Line], hint: &'a str, cancel: CancelToken) -> BoxFuture<'a, Result<SpeechOutcome>> {
+        self.speak_with_frames(lines, hint, cancel, SpeechFrames::default())
+    }
+
+    fn speak_with_frames<'a>(
         &'a self,
         lines: &'a [Line],
         _mood_hint: &'a str,
         cancel: CancelToken,
+        frames: SpeechFrames,
     ) -> BoxFuture<'a, Result<SpeechOutcome>> {
         Box::pin(async move {
             let start = Instant::now();
@@ -532,27 +779,33 @@ impl TtsEngine for FakeTts {
                 let tagged = to_elevenlabs_text(&safe);
                 self.spoken_log.lock().unwrap().push(tagged.clone());
                 let plain = plain_text_str(&tagged);
+                let mut vocals = VocalTrack::new(&tagged);
+                let mut position = 0;
                 for word in plain.split_whitespace() {
-                    if self.ducked.lock().unwrap().load(Ordering::Relaxed) {
-                        self.duck_seen.store(true, Ordering::Relaxed);
-                        let mut sample = 10_000i16.to_le_bytes().to_vec();
-                        scale_s16le_pcm(&mut sample, DUCK_SCALE);
-                        let _ = sample;
-                    }
                     if cancel.is_cancelled() {
                         interrupted = true;
                         break;
                     }
+                    let mut sample = 10_000i16.to_le_bytes();
+                    if self.ducked.lock().unwrap().load(Ordering::Relaxed) {
+                        self.duck_seen.store(true, Ordering::Relaxed);
+                        scale_s16le_pcm(&mut sample, DUCK_SCALE);
+                    }
+                    let vowel = word.chars().find(|c| "aeiouAEIOU".contains(*c)).unwrap_or('a');
+                    frames.push(Instant::now(), self.per_word, viseme(&sample, &[(vowel.to_string(), 1.0)], 0.0));
+                    vocals.schedule(&frames, position, self.per_word);
+                    position += word.chars().count();
                     tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            interrupted = true;
+                            break;
+                        }
                         _ = tokio::time::sleep(self.per_word) => {
                             if self.ducked.lock().unwrap().load(Ordering::Relaxed) {
                                 self.duck_seen.store(true, Ordering::Relaxed);
                             }
                             spoken.push(word.to_string());
-                        }
-                        _ = cancel.cancelled() => {
-                            interrupted = true;
-                            break;
                         }
                     }
                 }
@@ -577,6 +830,70 @@ impl TtsEngine for FakeTts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vocal_gestures_wait_for_the_queued_pcm() {
+        let frames = SpeechFrames::default();
+        let start = Instant::now();
+        let mut vocals = VocalTrack::new("hi [laughs] you");
+        frames.push(start, Duration::from_secs(1), Viseme::NEUTRAL);
+        frames.push(start, FRAME, Viseme::NEUTRAL);
+        vocals.advance(&[("hi".into(), 1.0)], 1.01);
+        vocals.schedule(&frames, vocals.spoken, FRAME);
+        assert_eq!(frames.next_cue(start), None);
+        assert_eq!(frames.next_cue(start + Duration::from_millis(1010)), Some(TimedCue::Gesture("laugh")));
+        assert_eq!(frames.next_cue(start + Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn fast_pcm_download_follows_playhead_and_ducking() {
+        let frames = SpeechFrames::default();
+        let start = Instant::now();
+        let chars = vec![("i".into(), 0.02), ("o".into(), 0.04)];
+        let mut pcm = 16_384i16.to_le_bytes().repeat(480);
+        frames.push(start, FRAME, viseme(&pcm, &chars, 0.01));
+        scale_s16le_pcm(&mut pcm, DUCK_SCALE);
+        frames.push(start, FRAME, viseme(&pcm, &chars, 0.03));
+        let first = frames.at(start);
+        assert_eq!(first.viseme, "ih");
+        assert_eq!(first.rms, 0.5);
+        let next = frames.at(start + FRAME);
+        assert_eq!(next.viseme, "oh");
+        assert!((next.rms - 0.165).abs() < 0.001);
+        assert_eq!(frames.at(start + FRAME * 2).weight, 0.0);
+        assert_eq!(viseme(&pcm, &[], 0.0).viseme, "aa");
+        assert_eq!(viseme(&[0; 16], &chars, 0.0).viseme, "neutral");
+    }
+
+    #[test]
+    fn alignment_handles_chunk_local_times_and_rms_gaps() {
+        let mut chars = Vec::new();
+        for (offset, start, end) in [(0.0, 0.0, 0.04), (0.1, 0.0, 0.04), (0.2, 0.2, 0.24)] {
+            ElevenLabsTts::push_alignment(&mut chars, Some(Alignment {
+                characters: vec!["u".into()],
+                character_start_times_seconds: vec![start],
+                character_end_times_seconds: vec![end],
+            }), offset);
+        }
+        let pcm = 10_000i16.to_le_bytes();
+        assert_eq!(viseme(&pcm, &chars, 0.07).viseme, "aa");
+        assert_eq!(viseme(&pcm, &chars, 0.11).viseme, "ou");
+        assert_eq!(viseme(&pcm, &chars, 0.22).viseme, "ou");
+        assert_eq!(prefix_at(&chars, 0.15), "uu");
+    }
+
+    #[tokio::test]
+    async fn blocked_pcm_write_stops_on_cancel_without_queuing_frames() {
+        let (mut writer, _reader) = tokio::io::duplex(1);
+        let cancel = CancelToken::new();
+        let frames = SpeechFrames::default();
+        let write = write_frame(&mut writer, &[1; 960], &cancel, &frames, FRAME, &[], 0.0);
+        tokio::pin!(write);
+        assert!(tokio::time::timeout(FRAME, &mut write).await.is_err());
+        cancel.cancel();
+        assert!(!tokio::time::timeout(FRAME, write).await.unwrap().unwrap());
+        assert_eq!(frames.at(Instant::now()).weight, 0.0);
+    }
 
     #[test]
     fn base64_round_trip_and_invalid() {

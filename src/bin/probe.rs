@@ -22,6 +22,8 @@ struct Args {
     gains: Vec<f32>,
     #[arg(long)]
     enroll_wav: Vec<String>,
+    #[arg(long)]
+    bench_avatar: bool,
     #[arg(long, default_value = "config.toml")]
     config: PathBuf,
 }
@@ -51,6 +53,47 @@ async fn main() -> Result<()> {
                 tag.name,
                 tag.similarity,
                 prof.samples
+            );
+        }
+        return Ok(());
+    }
+    if a.bench_avatar {
+        let cfg = config::load(&a.config)?;
+        let policy = vtuber::face_policy::from_config(&cfg.avatar);
+        println!("Avatar face policy: {}", policy.name());
+        for f in &a.files {
+            let audio = read_file(f).await?;
+            let dur_s = audio.len() as f64 / 16_000.0;
+            let mut s16 = Vec::with_capacity(audio.len() * 2);
+            for s in &audio {
+                let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                s16.extend_from_slice(&v.to_le_bytes());
+            }
+            let t0 = Instant::now();
+            let frames = policy.infer_pcm_s16le(&s16, 16_000, "neutral");
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let rtf = (dur_s * 1000.0) / ms.max(0.001);
+            let peak_jaw = frames
+                .iter()
+                .filter_map(|fr| fr.extras.as_ref().map(|e| e.morphs[17]))
+                .fold(0.0_f32, f32::max);
+            let mut em_sum = [0.0_f32; 7];
+            for fr in &frames {
+                if let Some(ex) = &fr.extras {
+                    for k in 0..7 {
+                        em_sum[k] += ex.emotions[k];
+                    }
+                }
+            }
+            let top_em = em_sum
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| vtuber::face_policy::NEURO_EMOTIONS[i])
+                .unwrap_or("neutral");
+            println!(
+                "  {f}: dur={dur_s:.2}s, frames={}, infer={ms:.1} ms ({rtf:.2}x realtime), peak_jaw={peak_jaw:.3}, top_emotion={top_em}",
+                frames.len()
             );
         }
         return Ok(());

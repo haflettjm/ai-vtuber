@@ -14,7 +14,7 @@ end_prob = 0.35       # below this counts as silence
 start_frames = 3      # this many speech frames in a row starts an utterance (~96 ms)
 speaking_start_prob = 0.75   # stricter speech probability while Nova is speaking (rejects speaker bleed)
 speaking_start_frames = 6    # consecutive loud frames needed to barge in while Nova speaks (~192 ms)
-end_ms = 700          # this much silence ends it
+end_ms = 480          # this much silence ends it
 preroll_ms = 300      # audio kept from just before the start, so first words aren't cut
 max_utterance_s = 30  # Whisper works on 30 s windows; longer talk is split
 tail_keep_ms = 250    # silence kept at the end; the rest is trimmed before Whisper
@@ -41,9 +41,9 @@ backend = "api"
 base_url = "http://127.0.0.1:8080/v1"
 model = "qwen4-35b-a3b-uncensored"
 api_key_env = ""
-reasoning_effort = "low"  # speaker: fast micro-thinking (<20 words); thinker overrides to [brain] thinker_effort
-temperature = 0.8
-max_tokens = 260
+reasoning_effort = "off"  # speaker: zero <think> delay; thinker uses [brain] thinker_effort
+temperature = 0.88
+max_tokens = 180
 timeout_s = 30
 # Codex CLI fallback:
 # backend = "codex-cli"
@@ -87,9 +87,17 @@ allow_tier3_input = false
 allow_windows = []
 
 [avatar]
+vrm_path = "assets/avatars/default.vrm"
+animations_dir = "assets/animations"
 enabled = true
 backend = "dry-run"
 osc_addr = "127.0.0.1:9000"
+face_policy = "auto"
+neurosync_dir = "models/neurosync"
+spring_stiffness = 1.0
+talk_amplitude = 1.0
+gesture_amplitude = 1.0
+idle_sway = 1.0
 
 [voice]
 enabled = true
@@ -104,7 +112,7 @@ voice_id = "1RgOAZT1cscKjTFOVVW6"
 model_id = "eleven_v4_turbo"
 sample_rate = 24000
 sink = ""
-filler_after_ms = 2800
+filler_after_ms = 2600
 filler_cooldown_s = 45.0
 speaker_timeout_s = 10
 

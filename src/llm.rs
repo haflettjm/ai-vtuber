@@ -21,6 +21,8 @@ pub struct LlmConfig {
     pub temperature: f32,
     pub max_tokens: u32,
     pub timeout_s: u64,
+    #[serde(default)]
+    pub slot_id: Option<i32>,
 }
 
 impl Default for LlmConfig {
@@ -34,6 +36,7 @@ impl Default for LlmConfig {
             temperature: 0.8,
             max_tokens: 600,
             timeout_s: 30,
+            slot_id: None,
         }
     }
 }
@@ -67,6 +70,23 @@ pub struct ChatReply {
 pub trait Llm: Send + Sync {
     /// `json` asks the model for a single JSON object.
     fn chat(&self, messages: Vec<Msg>, json: bool) -> BoxFuture<'_, Result<ChatReply>>;
+
+    /// Streams content deltas as they arrive; defaults to a single `chat` call.
+    fn chat_stream(
+        &self,
+        messages: Vec<Msg>,
+        json: bool,
+        on_delta: Box<dyn FnMut(&str) + Send>,
+    ) -> BoxFuture<'_, Result<ChatReply>> {
+        Box::pin(async move {
+            let mut cb = on_delta;
+            let r = self.chat(messages, json).await?;
+            if !r.text.is_empty() {
+                cb(&r.text);
+            }
+            Ok(r)
+        })
+    }
 }
 
 pub struct OpenAiCompat {
@@ -98,6 +118,16 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
         body["response_format"] = json!({"type": "json_object"});
     }
     if local_qwen {
+        if is_local_url(&cfg.base_url) {
+            body["cache_prompt"] = json!(true);
+            if !json_mode {
+                body["repeat_penalty"] = json!(1.12);
+                body["presence_penalty"] = json!(0.25);
+            }
+            if let Some(slot) = cfg.slot_id {
+                body["id_slot"] = json!(slot);
+            }
+        }
         let kwargs = match effort.as_str() {
             "off" => Some(json!({"reasoning_effort": "off", "enable_thinking": false})),
             "low" | "medium" => Some(json!({"reasoning_effort": "low"})),
@@ -174,6 +204,166 @@ impl Llm for OpenAiCompat {
                 secs: t.elapsed().as_secs_f64(),
             })
         })
+    }
+
+    fn chat_stream(
+        &self,
+        messages: Vec<Msg>,
+        json_mode: bool,
+        mut on_delta: Box<dyn FnMut(&str) + Send>,
+    ) -> BoxFuture<'_, Result<ChatReply>> {
+        Box::pin(async move {
+            let mut body = build_chat_body(&self.cfg, &messages, json_mode);
+            body["stream"] = json!(true);
+            body["stream_options"] = json!({"include_usage": true});
+            let t = Instant::now();
+            let mut req = self
+                .http
+                .post(format!("{}/chat/completions", self.cfg.base_url))
+                .json(&body);
+            if !self.key.is_empty() {
+                req = req.bearer_auth(&self.key);
+            }
+            let mut resp = req.send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = resp.text().await.unwrap_or_default();
+                bail!("LLM error ({status}): {err_body}");
+            }
+            let mut line_buf = Vec::<u8>::new();
+            let mut filter = ThinkStreamFilter::default();
+            let mut full_raw = String::new();
+            let mut prompt_tokens = 0u64;
+            let mut completion_tokens = 0u64;
+            let mut done = false;
+            while let Some(chunk) = resp.chunk().await? {
+                line_buf.extend_from_slice(&chunk);
+                let mut consumed = 0usize;
+                while let Some(nl) = line_buf[consumed..].iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&line_buf[consumed..consumed + nl]).trim().to_string();
+                    consumed += nl + 1;
+                    if let Some(ev) = parse_sse_line(&line) {
+                        if let Some((pt, ct)) = ev.usage {
+                            prompt_tokens = pt;
+                            completion_tokens = ct;
+                        }
+                        if !ev.delta.is_empty() {
+                            full_raw.push_str(&ev.delta);
+                            if let Some(out) = filter.push(&ev.delta) {
+                                on_delta(&out);
+                            }
+                        }
+                        if ev.done {
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+                line_buf.drain(..consumed);
+                if done {
+                    break;
+                }
+            }
+            if !done && !line_buf.is_empty() {
+                let line = String::from_utf8_lossy(&line_buf).trim().to_string();
+                if let Some(ev) = parse_sse_line(&line) {
+                    if let Some((pt, ct)) = ev.usage {
+                        prompt_tokens = pt;
+                        completion_tokens = ct;
+                    }
+                    if !ev.delta.is_empty() {
+                        full_raw.push_str(&ev.delta);
+                        if let Some(out) = filter.push(&ev.delta) {
+                            on_delta(&out);
+                        }
+                    }
+                }
+            }
+            if let Some(tail) = filter.flush() {
+                on_delta(&tail);
+            }
+            let text = strip_think_and_fences(&full_raw).to_string();
+            Ok(ChatReply {
+                text,
+                prompt_tokens,
+                completion_tokens,
+                secs: t.elapsed().as_secs_f64(),
+            })
+        })
+    }
+}
+
+#[derive(Default)]
+struct SseLineOutcome {
+    delta: String,
+    usage: Option<(u64, u64)>,
+    done: bool,
+}
+
+fn parse_sse_line(line: &str) -> Option<SseLineOutcome> {
+    let payload = line.strip_prefix("data:")?.trim();
+    if payload.is_empty() {
+        return None;
+    }
+    if payload == "[DONE]" {
+        return Some(SseLineOutcome { done: true, ..Default::default() });
+    }
+    let v: Value = serde_json::from_str(payload).ok()?;
+    let mut out = SseLineOutcome::default();
+    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+        let pt = u["prompt_tokens"].as_u64().unwrap_or(0);
+        let ct = u["completion_tokens"].as_u64().unwrap_or(0);
+        if pt > 0 || ct > 0 {
+            out.usage = Some((pt, ct));
+        }
+    }
+    if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
+        out.delta = delta.to_string();
+    }
+    Some(out)
+}
+
+#[derive(Default)]
+struct ThinkStreamFilter {
+    buf: String,
+    streaming: bool,
+}
+
+impl ThinkStreamFilter {
+    fn push(&mut self, delta: &str) -> Option<String> {
+        if self.streaming {
+            return (!delta.is_empty()).then(|| delta.to_string());
+        }
+        self.buf.push_str(delta);
+        let trimmed = self.buf.trim_start();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("<think>") {
+            if let Some(end) = trimmed.find("</think>") {
+                let after = trimmed[end + "</think>".len()..].trim_start().to_string();
+                self.buf.clear();
+                self.streaming = true;
+                return (!after.is_empty()).then_some(after);
+            }
+            return None;
+        }
+        if "<think>".starts_with(trimmed) {
+            return None;
+        }
+        let out = std::mem::take(&mut self.buf);
+        self.streaming = true;
+        Some(out)
+    }
+
+    fn flush(&mut self) -> Option<String> {
+        if self.streaming || self.buf.is_empty() {
+            return None;
+        }
+        self.streaming = true;
+        let out = std::mem::take(&mut self.buf);
+        let cleaned = strip_think_and_fences(&out).to_string();
+        (!cleaned.is_empty()).then_some(cleaned)
     }
 }
 
@@ -402,6 +592,61 @@ mod tests {
     fn strips_think_block_and_fences_before_parse() {
         let raw = "<think>let me consider {\"fake\": 1}</think>\n```json\n{\"lines\":[{\"emotion\":\"calm\",\"text\":\"ok\"}]}\n```";
         assert_eq!(extract_json(raw).unwrap(), r#"{"lines":[{"emotion":"calm","text":"ok"}]}"#);
+    }
+
+    #[test]
+    fn local_body_sets_cache_prompt_and_slot_id_and_remote_omits_them() {
+        let msgs = vec![Msg::user("hi")];
+        let local = LlmConfig {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "qwen4-35b-a3b-uncensored".into(),
+            slot_id: Some(0),
+            ..Default::default()
+        };
+        let b = build_chat_body(&local, &msgs, false);
+        assert_eq!(b["cache_prompt"], json!(true));
+        assert_eq!(b["id_slot"], json!(0));
+
+        let remote = LlmConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-6-luna".into(),
+            slot_id: Some(0),
+            ..Default::default()
+        };
+        let rb = build_chat_body(&remote, &msgs, false);
+        assert!(rb.get("cache_prompt").is_none());
+        assert!(rb.get("id_slot").is_none());
+    }
+
+    #[test]
+    fn sse_stream_and_think_filter_emit_clean_deltas() {
+        let mut filter = ThinkStreamFilter::default();
+        let chunks = [
+            r#"data: {"choices":[{"delta":{"content":"<thi"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"nk>secret thought</think>\nMOOD: happy | 0.1 | 0.0 | warm\n"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"Hey bro."}}],"usage":{"prompt_tokens":120,"completion_tokens":18}}"#,
+            "data: [DONE]",
+        ];
+        let mut emitted = String::new();
+        let mut usage = (0, 0);
+        let mut done = false;
+        for line in chunks {
+            let ev = parse_sse_line(line).unwrap();
+            if let Some(u) = ev.usage {
+                usage = u;
+            }
+            if !ev.delta.is_empty() {
+                if let Some(out) = filter.push(&ev.delta) {
+                    emitted.push_str(&out);
+                }
+            }
+            if ev.done {
+                done = true;
+            }
+        }
+        assert!(done);
+        assert_eq!(usage, (120, 18));
+        assert_eq!(emitted, "MOOD: happy | 0.1 | 0.0 | warm\nHey bro.");
     }
 }
 

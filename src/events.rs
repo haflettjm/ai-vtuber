@@ -34,6 +34,8 @@ pub const LLM_ERROR: &str = "llm_error";
 pub const TURN_CANCEL: &str = "turn_cancel";
 pub const SPEECH_START: &str = "speech_start";
 pub const SPEECH_END: &str = "speech_end";
+/// Current playback mouth pose: {viseme, weight, rms}, including a final neutral frame.
+pub const SPEECH_VISEME: &str = "speech_viseme";
 pub const SPEECH_FILLER: &str = "speech_filler";
 pub const ECHO_DROPPED: &str = "echo_dropped";
 pub const EPISODE_SUMMARY: &str = "episode_summary";
@@ -41,6 +43,8 @@ pub const GOAL_UPDATE: &str = "goal_update";
 pub const OPINION_UPDATE: &str = "opinion_update";
 pub const COMPUTER_ACTION: &str = "computer_action";
 pub const AVATAR_STATE: &str = "avatar_state";
+pub const AVATAR_TUNING: &str = "avatar_tuning";
+pub const AVATAR_TELEMETRY: &str = "avatar_telemetry";
 pub const OPERATOR_DECISION: &str = "operator_decision";
 pub const SITUATION_CHANGE: &str = "situation_change";
 pub const CHAT_MESSAGE: &str = "chat_message";
