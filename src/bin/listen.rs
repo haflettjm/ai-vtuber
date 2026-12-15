@@ -372,7 +372,7 @@ async fn finish_brain(
 fn thinker_cfg(cfg: &config::Config) -> vtuber::llm::LlmConfig {
     vtuber::llm::LlmConfig {
         reasoning_effort: cfg.brain.thinker_effort.clone(),
-        max_tokens: 450,
+        max_tokens: 900,
         slot_id: Some(1),
         ..cfg.llm.clone()
     }

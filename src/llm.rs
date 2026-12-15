@@ -120,6 +120,10 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
     if local_qwen {
         if is_local_url(&cfg.base_url) {
             body["cache_prompt"] = json!(true);
+            if !json_mode {
+                body["repeat_penalty"] = json!(1.12);
+                body["presence_penalty"] = json!(0.25);
+            }
             if let Some(slot) = cfg.slot_id {
                 body["id_slot"] = json!(slot);
             }

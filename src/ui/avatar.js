@@ -21,7 +21,7 @@ scene.add(key, rim, new THREE.HemisphereLight(0xffffff, 0xdbdbea, 1.65));
 const gaze = new THREE.Object3D();
 scene.add(gaze);
 let vrm, mixer, modelName, height, head, floor, facing;
-const presets = { bust: 0.37, half: 0.61, full: 1.13 };
+const presets = { bust: 0.38, half: 0.76, full: 1.13 };
 let preset = new URLSearchParams(location.search).get('cam');
 if (!Object.hasOwn(presets, preset)) preset = 'half';
 
@@ -255,6 +255,93 @@ function applyDirectMorphs() {
     }
   }
 }
+let stance = 0, stanceTarget = .55, nextStanceAt = 2.5, hipBounce = 0;
+const fingerProfiles = {
+  relaxed: { thumb: [.16, .22, .12], curl: [.18, .25, .32, .39] },
+  splay_open: { thumb: [-.1, .04, .02], curl: [.02, .04, .06, .08] },
+  index_lead: { thumb: [.32, .45, .35], curl: [.02, 1.05, 1.15, 1.22] },
+  cupped: { thumb: [.12, .22, .18], curl: [.34, .38, .44, .5] },
+  pinch_talk: { thumb: [.35, .48, .38], curl: [.42, .52, .72, .85] },
+  hip_rest: { thumb: [.25, .35, .2], curl: [.55, .62, .68, .75] },
+};
+const handFingers = {
+  left: { thumb: [.16, .22, .12], curl: [.18, .25, .32, .39], override: null },
+  right: { thumb: [.16, .22, .12], curl: [.18, .25, .32, .39], override: null },
+};
+
+function animateFingers(t, dt) {
+  if (mixer) return;
+  const fNames = ['Index', 'Middle', 'Ring', 'Little'];
+  for (const side of ['left', 'right']) {
+    const sign = side === 'left' ? -1 : 1;
+    const hf = handFingers[side];
+    const h = hands[side === 'left' ? 0 : 1];
+    let profName = 'relaxed';
+    if (hf.override) {
+      profName = hf.override;
+    } else if (h.lift > .2) {
+      if (h.arch === 1 && sign !== lead) profName = 'hip_rest';
+      else if (h.arch === 2 && sign === lead) profName = 'index_lead';
+      else if (h.arch === 3 || h.arch === 5) profName = 'splay_open';
+      else if (h.arch === 4) profName = 'pinch_talk';
+      else profName = h.turn > .5 ? 'cupped' : 'pinch_talk';
+    } else if (ponder > .3 && side === 'right') {
+      profName = 'pinch_talk';
+    }
+    const tgt = fingerProfiles[profName] ?? fingerProfiles.relaxed;
+    const beat = h.lift > .15 ? pulse * .24 : 0;
+    for (let j = 0; j < 3; j++) {
+      hf.thumb[j] = damp(hf.thumb[j], tgt.thumb[j] + beat * .4, 14, dt);
+    }
+    rotate(side + 'ThumbMetacarpal', 0, sign * hf.thumb[0], -sign * hf.thumb[0] * .45);
+    rotate(side + 'ThumbProximal', 0, sign * hf.thumb[1], -sign * hf.thumb[1] * .2);
+    rotate(side + 'ThumbDistal', 0, sign * hf.thumb[2], 0);
+    for (let i = 0; i < 4; i++) {
+      const drift = .075 * sin(t * 1.35 + i * .85 + (sign > 0 ? 0 : 1.7));
+      const c = clamp(tgt.curl[i] + drift + beat * (i === 0 ? .5 : 1), 0, 1.35);
+      hf.curl[i] = damp(hf.curl[i], c, 15, dt);
+      const val = hf.curl[i];
+      rotate(side + fNames[i] + 'Proximal', 0, 0, sign * val);
+      rotate(side + fNames[i] + 'Intermediate', 0, 0, sign * val * .85);
+      rotate(side + fNames[i] + 'Distal', 0, 0, sign * val * .6);
+    }
+    hf.override = null;
+  }
+}
+
+function hipsAndLegs(t, dt, breath, sway) {
+  if (t >= nextStanceAt) {
+    nextStanceAt = t + 3.5 + Math.random() * 3.0;
+    stanceTarget = (stanceTarget >= 0 ? -1 : 1) * (.48 + Math.random() * .42);
+  }
+  const attBias = (emotion === 'teasing' || emotion === 'annoyed') ? 1.15 : 1;
+  stance = damp(stance, clamp(stanceTarget * attBias, -1, 1), speaking ? 3.5 : 2.1, dt);
+  const bounceTgt = -.008 * pulse + .005 * affect.happy * sin(t * 5.2);
+  hipBounce = damp(hipBounce, bounceTgt, 12, dt);
+
+  const hips = bones.get('hips')?.node;
+  if (hips) {
+    hips.position.x += facing * height * (.046 * stance + .012 * sway);
+    hips.position.y += height * (-.011 * Math.abs(stance) + .004 * breath + hipBounce);
+    hips.position.z += facing * height * (.014 * listen - .01 * affect.surprised);
+  }
+  const pelvisRoll = -.095 * stance - .025 * sway;
+  const pelvisYaw = .11 * stance + .035 * sin(t * .7);
+  const pelvisPitch = .035 * listen - .02 * Math.abs(stance);
+  rotate('hips', pelvisPitch, pelvisYaw, pelvisRoll);
+
+  const legZ = -.095 * stance - .024 * sway;
+  for (const side of ['left', 'right']) {
+    const sign = side === 'left' ? -1 : 1;
+    const free = clamp(-sign * stance, 0, 1);
+    const knee = .06 + .22 * free + Math.max(0, -hipBounce * 6);
+    rotate(side + 'UpperLeg', -knee, -pelvisYaw * .45, legZ - pelvisRoll * .85);
+    rotate(side + 'LowerLeg', 1.85 * knee, 0, 0);
+    rotate(side + 'Foot', -.85 * knee, pelvisYaw * .3, -legZ + pelvisRoll * .85);
+  }
+  return { pelvisRoll, pelvisYaw };
+}
+
 function idle(t, dt) {
   if (t > glanceAt) {
     glanceAt = t + .65 + Math.random() * 2.3;
@@ -272,35 +359,26 @@ function idle(t, dt) {
   if (mixer) return;
   const breath = sin(t * 1.9) + .25 * sin(t * 3.5);
   const sway = sin(t * .92);
-  const hips = bones.get('hips').node;
-  hips.position.x += facing * height * .016 * sway;
-  hips.position.y += height * .003 * breath;
-  rotate('hips', 0, .042 * sway, -.024 * sway);
-  rotate('spine', -.018 * breath + .075 * listen, .042 * sin(t * .67) - .03 * sway, .034 * sway);
-  rotate('chest', -.026 * breath, .024 * sin(t * .53), -.015 * sway);
+  hipsAndLegs(t, dt, breath, sway);
+  rotate('spine', -.018 * breath + .075 * listen, .042 * sin(t * .67) - .03 * sway, .045 * stance + .028 * sway);
+  rotate('chest', -.026 * breath, .024 * sin(t * .53), .04 * stance - .015 * sway);
+  rotate('upperChest', -.022 * breath, -.02 * stance, .035 * stance);
   rotate('neck', -.11 * lookY + .035 * sin(t * 1.1), .15 * lookX, .018 * sin(t * .77));
-  rotate('head', .045 * sin(t * 1.25) - .18 * lookY, .21 * lookX + .035 * sin(t * .61), .04 * sin(t * .9) + .13 * listen - .19 * ponder);
+  rotate('head', .045 * sin(t * 1.25) - .18 * lookY, .21 * lookX + .035 * sin(t * .61), .04 * sin(t * .9) + .13 * listen - .19 * ponder - .04 * stance);
   for (const side of ['left', 'right']) {
     const sign = side === 'left' ? -1 : 1;
-    const armShift = side === 'right' ? ponder * .45 : 0;
-    rotate(side + 'Shoulder', 0, 0, -sign * (.04 + .018 * breath));
-    rotate(side + 'UpperArm', .08 + armShift * .3, sign * (.16 + .05 * sway), sign * (1.22 + .035 * breath - armShift * .25));
-    rotate(side + 'LowerArm', 0, sign * (.42 + .06 * breath + armShift * 1.15), sign * .12);
-    rotate(side + 'Hand', -.06, sign * .12, sign * .14);
-    // Relax the fingers progressively from index to pinky instead of a flat T-pose hand.
-    let curl = .18;
-    for (const finger of ['Index', 'Middle', 'Ring', 'Little']) {
-      rotate(side + finger + 'Proximal', 0, 0, sign * curl);
-      rotate(side + finger + 'Intermediate', 0, 0, sign * curl * .8);
-      curl += .07;
-    }
+    const armShift = side === 'right' ? ponder * .48 : 0;
+    rotate(side + 'Shoulder', 0, 0, -sign * (.045 + .02 * breath));
+    rotate(side + 'UpperArm', .08 + armShift * .25, sign * (.18 + .05 * sway + armShift * .65), sign * (1.20 + .035 * breath - armShift * .22));
+    rotate(side + 'LowerArm', 0, sign * (.44 + .06 * breath + armShift * 1.1), sign * .12);
+    rotate(side + 'Hand', -.06, sign * .14, sign * .14);
   }
 }
-// A phrase chooses the pose. Syllables only accent it, so the arms don't pump with the jaw.
+// A phrase chooses an archetype and weight shift. Syllables accent it without pumping the jaw.
 const hands = ['left', 'right'].map((side, i) => ({
-  side, sign: i ? 1 : -1, lift: 0, bend: 0, wrist: 0, turn: 0,
+  side, sign: i ? 1 : -1, lift: 0, bend: 0, wrist: 0, turn: 0, arch: 0,
 }));
-let lead = 1, paired = false, open = false, nextPhrase = 0;
+let lead = 1, paired = false, open = false, phraseArch = 0, nextPhrase = 0;
 let lastSound = -Infinity, lastAccent = -Infinity, envelope = 0, accent = 0, pulse = 0;
 function speechMotion(t, dt) {
   const volume = speaking ? clamp(Math.max(rms * 7.5, weight), 0, 1) : 0;
@@ -308,12 +386,15 @@ function speechMotion(t, dt) {
   if (volume > .025) lastSound = t;
   if (volume > .025 && (onset || t >= nextPhrase)) {
     lead = -lead;
-    paired = !paired && Math.random() < .35 + .35 * energy;
-    // Two inward sweeps would cross at the sternum. Keep paired palms apart.
-    open = paired || Math.random() < .6;
-    nextPhrase = t + 1.1 + Math.random() * .95 - .45 * energy;
+    let nextArch = Math.floor(Math.random() * 6);
+    if (nextArch === phraseArch) nextArch = (nextArch + 1 + Math.floor(Math.random() * 4)) % 6;
+    phraseArch = nextArch;
+    paired = phraseArch === 3 || phraseArch === 5 || (!paired && Math.random() < .35 + .35 * energy);
+    open = phraseArch === 0 || phraseArch === 3 || Math.random() < .6;
+    if (Math.random() < .55) stanceTarget = lead * (.55 + Math.random() * .35);
+    nextPhrase = t + 1.05 + Math.random() * .95 - .45 * energy;
   }
-  if (volume > envelope + .12 && t - lastAccent > .42 - .15 * energy) {
+  if (volume > envelope + .12 && t - lastAccent > .38 - .15 * energy) {
     accent = volume;
     lastAccent = t;
   }
@@ -321,31 +402,49 @@ function speechMotion(t, dt) {
   pulse = damp(pulse, accent, 14, dt);
   accent = damp(accent, 0, 5, dt);
   const voice = speaking ? 1 - smoothstep(t - lastSound, .18, .65) : 0;
-  const emphasis = (.45 + energy * .55) * (envelope * .4 + pulse);
+  const emphasis = (.5 + energy * .5) * (envelope * .45 + pulse);
   const occupied = mixer || active.has('shrug') || active.has('bow');
   for (const hand of hands) {
     const { side, sign } = hand;
+    hand.arch = phraseArch;
     const busy = occupied || (sign === 1 && (active.has('wave') || active.has('point')));
-    const strength = sign === lead ? 1 : paired ? .82 : .14;
-    const target = busy ? 0 : voice * strength * (.8 + energy * .15 + emphasis * .15);
-    // Shoulder initiates, forearm follows, wrist settles last.
-    const speed = sign === lead ? 6 + energy * 3 : 5;
+    const strength = phraseArch === 1 ? (sign === lead ? 1 : .65) : (sign === lead ? 1 : paired ? .85 : .2);
+    const target = busy ? 0 : voice * strength * (.82 + energy * .18 + emphasis * .16);
+    const speed = sign === lead ? 6.5 + energy * 3 : 5;
     hand.lift = damp(hand.lift, target, busy ? 18 : speed, dt);
     hand.bend = damp(hand.bend, hand.lift, busy ? 24 : 12, dt);
     hand.wrist = damp(hand.wrist, hand.bend, busy ? 28 : 10, dt);
     hand.turn = damp(hand.turn, open ? 1 : 0, 5, dt);
     if (mixer || hand.wrist + hand.lift < .002) continue;
     const { lift, bend, wrist, turn } = hand;
-    rotate(side + 'Shoulder', 0, sign * .1 * lift, -sign * .1 * lift);
-    rotate(side + 'UpperArm', (.48 - .48 * turn) * lift, sign * .32 * lift, -sign * (.18 + .14 * turn) * lift);
-    rotate(side + 'LowerArm', 0, sign * (1.44 + .23 * emphasis) * bend, -sign * .26 * bend);
-    rotate(side + 'Hand', -(.67 + .92 * turn) * wrist, sign * .28 * wrist, sign * (.26 - .48 * emphasis) * wrist);
-    rotate(side + 'ThumbProximal', 0, -sign * .22 * wrist, 0);
-    rotate(side + 'IndexProximal', 0, 0, -sign * .13 * wrist * turn);
+    const isOffHip = phraseArch === 1 && sign !== lead;
+    if (isOffHip) {
+      rotate(side + 'Shoulder', 0, 0, -sign * .08 * lift);
+      rotate(side + 'UpperArm', -.1 * lift, -sign * .15 * lift, -sign * .28 * lift);
+      rotate(side + 'LowerArm', 0, sign * 1.65 * bend, sign * .35 * bend);
+      rotate(side + 'Hand', .22 * wrist, -sign * .25 * wrist, -sign * .3 * wrist);
+    } else if (phraseArch === 2 && sign === lead) {
+      rotate(side + 'Shoulder', 0, sign * .14 * lift, -sign * .16 * lift);
+      rotate(side + 'UpperArm', .18 * lift, sign * (.85 + .15 * emphasis) * lift, -sign * .26 * lift);
+      rotate(side + 'LowerArm', 0, sign * (1.1 + .25 * emphasis) * bend, -sign * .18 * bend);
+      rotate(side + 'Hand', -.32 * wrist, sign * .18 * wrist, -sign * .28 * emphasis * wrist);
+    } else if (phraseArch === 4 && sign === lead) {
+      rotate(side + 'Shoulder', 0, sign * .1 * lift, -sign * .12 * lift);
+      rotate(side + 'UpperArm', .35 * lift, sign * .55 * lift, -sign * .15 * lift);
+      rotate(side + 'LowerArm', 0, sign * (1.85 + .15 * emphasis) * bend, sign * .32 * bend);
+      rotate(side + 'Hand', -.45 * wrist, -sign * .2 * wrist, sign * .22 * wrist);
+    } else {
+      const wide = phraseArch === 3 ? 1.35 : phraseArch === 5 ? 1.2 : 1;
+      rotate(side + 'Shoulder', 0, sign * .11 * lift, -sign * .12 * lift);
+      rotate(side + 'UpperArm', (.45 - .45 * turn) * lift, sign * (.38 * wide) * lift, -sign * (.22 + .18 * turn) * wide * lift);
+      rotate(side + 'LowerArm', 0, sign * (1.42 + .26 * emphasis) * bend, -sign * (.28 * wide) * bend);
+      rotate(side + 'Hand', -(.62 + .85 * turn) * wrist, sign * .3 * wrist, sign * (.26 - .5 * emphasis) * wrist);
+    }
   }
   const lean = hands[1].lift - hands[0].lift;
-  rotate('spine', .025 * envelope, .07 * lean, -.035 * lean);
-  rotate('chest', -.035 * emphasis, .04 * lean, 0);
+  rotate('spine', .03 * envelope, .08 * lean, -.045 * lean);
+  rotate('chest', -.04 * emphasis, .05 * lean, -.02 * lean);
+  rotate('upperChest', -.03 * emphasis, .04 * lean, 0);
   rotate('head', .095 * emphasis - .045 * envelope * valence, -.06 * lean, .055 * lean);
 }
 function conversation(t, dt) {
@@ -360,54 +459,94 @@ function conversation(t, dt) {
   rotate('head', .24 * sad + .12 * angry - .09 * happy - .23 * surprised + headDelta[1] * .65,
     -.18 * angry + .08 * relaxed + headDelta[0] * .65, .14 * happy - .15 * sad - .08 * relaxed + headDelta[2] * .65);
   rotate('spine', .14 * sad - .11 * surprised + .07 * angry, 0, -.05 * happy);
+  rotate('upperChest', -.08 * surprised + .06 * sad - .05 * happy, 0, -.03 * happy);
   rotate('head', micro, 0, 0);
 }
 
-// Each gesture receives a smooth envelope and a normalized clock; unrelated gestures can overlap.
+// Each gesture engages torso, shoulders, arms, and fingers; unrelated gestures can overlap.
 const gestures = {
   wave: [1.9, (a, u) => {
-    rotate('rightUpperArm', 0, .22 * a, -1.12 * a);
+    handFingers.right.override = 'splay_open';
+    rotate('upperChest', -.04 * a, .08 * a, -.06 * a);
+    rotate('rightShoulder', 0, 0, -.16 * a);
+    rotate('rightUpperArm', 0, .25 * a, -1.16 * a);
     rotate('rightLowerArm', 0, -.25 * a, -1.96 * a);
-    rotate('rightHand', 0, 0, .6 * a * sin(u * 6 * PI));
+    rotate('rightHand', 0, 0, .65 * a * sin(u * 6 * PI));
   }],
-  nod: [.86, (a, u) => rotate('head', .26 * a * sin(u * 3 * PI), 0, 0)],
-  shake: [1, (a, u) => rotate('head', 0, .36 * a * sin(u * 4 * PI), 0)],
+  nod: [.86, (a, u) => {
+    rotate('upperChest', .07 * a * sin(u * 3 * PI), 0, 0);
+    rotate('head', .26 * a * sin(u * 3 * PI), 0, 0);
+  }],
+  shake: [1, (a, u) => {
+    rotate('upperChest', 0, .09 * a * sin(u * 4 * PI), 0);
+    rotate('head', 0, .36 * a * sin(u * 4 * PI), 0);
+  }],
   shrug: [1.2, a => {
-    rotate('head', .08 * a, 0, -.13 * a);
-    rotate('leftShoulder', 0, 0, .36 * a);
-    rotate('rightShoulder', 0, 0, -.36 * a);
-    rotate('leftLowerArm', 0, -1.15 * a, .35 * a);
-    rotate('rightLowerArm', 0, 1.15 * a, -.35 * a);
+    handFingers.left.override = 'splay_open';
+    handFingers.right.override = 'splay_open';
+    rotate('hips', 0, .06 * a, -.05 * a);
+    rotate('upperChest', -.06 * a, 0, .04 * a);
+    rotate('head', .08 * a, 0, -.15 * a);
+    rotate('leftShoulder', 0, 0, .38 * a);
+    rotate('rightShoulder', 0, 0, -.38 * a);
+    rotate('leftUpperArm', .15 * a, -.22 * a, .2 * a);
+    rotate('rightUpperArm', .15 * a, .22 * a, -.2 * a);
+    rotate('leftLowerArm', 0, -1.2 * a, .35 * a);
+    rotate('rightLowerArm', 0, 1.2 * a, -.35 * a);
   }],
-  bow: [1.65, a => { rotate('spine', .57 * a, 0, 0); rotate('head', .23 * a, 0, 0); }],
+  bow: [1.65, a => {
+    rotate('hips', .12 * a, 0, 0);
+    rotate('spine', .48 * a, 0, 0);
+    rotate('upperChest', .14 * a, 0, 0);
+    rotate('head', .23 * a, 0, 0);
+  }],
   point: [1.4, a => {
+    handFingers.right.override = 'index_lead';
+    rotate('upperChest', .06 * a, -.14 * a, 0);
+    rotate('rightShoulder', 0, .14 * a, -.12 * a);
     rotate('rightUpperArm', 0, 1.18 * a, -.86 * a);
-    for (const finger of ['Middle', 'Ring', 'Little']) {
-      rotate('right' + finger + 'Proximal', 0, 0, 1.25 * a);
-      rotate('right' + finger + 'Intermediate', 0, 0, 1.4 * a);
-    }
+    rotate('rightLowerArm', 0, .25 * a, 0);
   }],
   laugh: [1.25, (a, u) => {
     smile = .8 * a;
     squint = .67 * a;
+    handFingers.left.override = 'cupped';
+    handFingers.right.override = 'cupped';
     const pulse = a * sin(u * PI * 9);
+    rotate('hips', -.04 * a, 0, .05 * a);
     rotate('head', -.19 * a + .09 * pulse, 0, .075 * a);
     rotate('chest', .075 * pulse, 0, 0);
+    rotate('upperChest', .08 * pulse, 0, -.04 * a);
   }],
-  think: [2, a => { rotate('head', -.15 * a, .3 * a, -.19 * a); rotate('spine', 0, -.12 * a, 0); }],
+  think: [2, a => {
+    handFingers.right.override = 'pinch_talk';
+    rotate('hips', 0, -.07 * a, .06 * a);
+    rotate('spine', 0, -.12 * a, 0);
+    rotate('upperChest', .04 * a, -.08 * a, -.04 * a);
+    rotate('head', -.15 * a, .3 * a, -.19 * a);
+    rotate('rightUpperArm', .25 * a, .55 * a, -.18 * a);
+    rotate('rightLowerArm', 0, 1.65 * a, .28 * a);
+  }],
   sigh: [1.6, (a, u) => {
-    rotate('leftShoulder', 0, 0, -.18 * a);
-    rotate('rightShoulder', 0, 0, .18 * a);
+    rotate('leftShoulder', 0, 0, -.2 * a);
+    rotate('rightShoulder', 0, 0, .2 * a);
     rotate('spine', a * (u - .32) * .38, 0, 0);
+    rotate('upperChest', a * (u - .32) * .22, 0, 0);
     rotate('head', .23 * a, 0, 0);
   }],
   scoff: [.9, a => {
     squint = Math.max(squint, .48 * a);
+    rotate('hips', 0, .08 * a, -.06 * a);
+    rotate('upperChest', -.05 * a, -.14 * a, .06 * a);
     rotate('head', -.13 * a, -.42 * a, .12 * a);
   }],
   gasp: [.8, a => {
     surprise = .95 * a;
+    handFingers.left.override = 'splay_open';
+    handFingers.right.override = 'splay_open';
+    rotate('hips', -.05 * a, 0, 0);
     rotate('chest', -.14 * a, 0, 0);
+    rotate('upperChest', -.12 * a, 0, 0);
     rotate('head', -.21 * a, 0, 0);
   }],
 };
@@ -713,6 +852,7 @@ function animate(ms) {
   idle(t, dt);
   conversation(t, dt);
   overlay(t);
+  animateFingers(t, dt);
   updateFaceState(t, dt);
   vrm.update(dt);
   applyDirectMorphs();

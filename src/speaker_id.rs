@@ -119,7 +119,8 @@ impl EcapaOnnx {
 impl SpeakerEmbedder for EcapaOnnx {
     fn embed_voice(&self, samples_16k: &[f32]) -> Result<Vec<f32>> {
         use ort::value::Tensor;
-        let mut pcm = crate::asr::normalize_speech(samples_16k);
+        let trimmed = trim_quiet_edges(samples_16k, 256, 0.015, 3_200);
+        let mut pcm = crate::asr::normalize_speech(trimmed);
         if pcm.len() < 1600 {
             pcm.resize(1600, 0.0);
         }
@@ -221,9 +222,9 @@ impl SpeakerRegistry {
         let Some(embedder) = &self.embedder else {
             return (SpeakerTag::owner_mic(&self.cfg.owner_name, None), None);
         };
-        if samples_16k.len() < 9_600 {
+        if samples_16k.len() < 16_000 {
             if let Some((tag, at)) = self.recent_tag.lock().unwrap().as_ref() {
-                if at.elapsed() < Duration::from_secs(10) {
+                if at.elapsed() < Duration::from_secs(45) {
                     return (tag.clone(), None);
                 }
             }
@@ -266,8 +267,21 @@ impl SpeakerRegistry {
             }
         }
 
+        let recent_owner = self
+            .recent_tag
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(t, at)| t.role == "owner" && at.elapsed() < Duration::from_secs(45));
+        let single_owner_only = profiles.len() == 1 && profiles[0].role == "owner";
+        let eff_threshold = if samples_16k.len() < 25_600 && single_owner_only && recent_owner {
+            self.cfg.match_threshold * 0.55
+        } else {
+            self.cfg.match_threshold
+        };
+
         let tag = match best {
-            Some((p, sim)) if sim >= self.cfg.match_threshold => SpeakerTag {
+            Some((p, sim)) if sim >= eff_threshold => SpeakerTag {
                 id: p.id.clone(),
                 name: p.name.clone(),
                 role: p.role.clone(),
@@ -350,6 +364,29 @@ impl SpeakerRegistry {
             .context("speaker embedder not loaded")?;
         let emb = embedder.embed_voice(samples_16k)?;
         Ok(self.enroll_embedding(name, role, &emb))
+    }
+}
+
+fn trim_quiet_edges(samples: &[f32], win: usize, min_rms: f32, min_keep: usize) -> &[f32] {
+    if samples.len() <= min_keep || win == 0 {
+        return samples;
+    }
+    let chunks = samples.len() / win;
+    let is_loud = |idx: usize| {
+        let s = &samples[idx * win..(idx + 1) * win];
+        let sum: f32 = s.iter().map(|&x| x * x).sum();
+        (sum / win as f32).sqrt() >= min_rms
+    };
+    let Some(first) = (0..chunks).find(|&i| is_loud(i)) else {
+        return samples;
+    };
+    let last = (0..chunks).rev().find(|&i| is_loud(i)).unwrap_or(first);
+    let start = first * win;
+    let end = ((last + 1) * win).min(samples.len());
+    if end.saturating_sub(start) >= min_keep {
+        &samples[start..end]
+    } else {
+        samples
     }
 }
 

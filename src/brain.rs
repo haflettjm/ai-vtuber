@@ -20,7 +20,7 @@ use crate::events::{
 };
 use crate::harness::{ActionRunner, CancelToken, Summarizer};
 use crate::llm::{extract_json, Llm, Msg};
-use crate::memory::{EpisodeRow, GoalRow, Hit, Memory, OpinionHit};
+use crate::memory::{EpisodeRow, GoalRow, Hit, Memory, OpinionHit, TurnRow};
 use crate::operator::{Operator, OperatorConfig, OperatorState, OverlapAction, TurnAction};
 use crate::persona::{load_persona, Mood, MoodChange, MoodConfig, Skills};
 use crate::script::{self, plain_text_str, Script, Validation, AUDIO_TAGS, EMOTIONS};
@@ -241,6 +241,7 @@ pub struct Brain {
     situation_mode: Mutex<String>,
     situation: Mutex<SituationSnapshot>,
     last_chat_at: Mutex<Option<Instant>>,
+    last_choreo: Mutex<(String, String)>,
 }
 
 const FILLERS: [&str; 4] = [
@@ -382,6 +383,7 @@ impl Brain {
             active_turn: Mutex::new(None),
             last_nova_spoke: Mutex::new(None),
             last_chime_in: Mutex::new(None),
+            last_choreo: Mutex::new((String::new(), String::new())),
             runner,
             summarizer,
             avatar,
@@ -1344,7 +1346,22 @@ impl Brain {
         }
         if !has_gesture {
             let plain = plain_text_str(&line.text);
-            if let Some(name) = infer_line_gesture(&expr, &plain) {
+            if let Some(mut name) = infer_line_gesture(&expr, &plain) {
+                {
+                    let mut last = self.last_choreo.lock().unwrap();
+                    if last.1 == name {
+                        name = match name {
+                            "shrug" => "point",
+                            "point" => "nod",
+                            "think" => "shrug",
+                            "nod" => "think",
+                            "scoff" => "shake",
+                            "wave" => "nod",
+                            _ => "point",
+                        };
+                    }
+                    *last = (expr.clone(), name.to_string());
+                }
                 let _ = self.avatar.apply(&AvatarCmd::Gesture { name: name.into() }, false).await;
                 if matches!(name, "think" | "scoff") {
                     let _ = self.avatar.apply(&AvatarCmd::Gaze { x: 0.45, y: 0.1 }, false).await;
@@ -1543,7 +1560,12 @@ impl Brain {
         for r in &recent {
             push_history_msg(&mut msgs, r.speaker == "ai", format_turn_text(r));
         }
-        msgs.push(Msg::system(speaker_turn_context(&mood, &board, &facts, &past, &chosen, &ctx, pending_resume.as_ref(), &sit_block)));
+        let mut ctx_block = speaker_turn_context(&mood, &board, &facts, &past, &chosen, &ctx, pending_resume.as_ref(), &sit_block);
+        let style_nudge = recent_style_nudge(&recent);
+        if !style_nudge.is_empty() {
+            ctx_block.push_str(&style_nudge);
+        }
+        msgs.push(Msg::system(ctx_block));
         let current_msg = match &input {
             Input::User(t) => t.clone(),
             Input::ChimeIn(t) => format!(
@@ -2594,16 +2616,22 @@ fn infer_line_expression(emotion: &str, text: &str) -> String {
         return trimmed;
     }
     let low = plain_text_str(text).to_ascii_lowercase();
-    if low.contains("haha") || low.contains("lmao") || low.contains("lmfao") {
+    if low.contains("haha") || low.contains("lmao") || low.contains("lmfao") || low.contains("[laughs]") || low.contains("[chuckles]") || low.contains("[giggles]") {
         "happy".into()
-    } else if ["wtf", "fuck", "shit", "damn", "seriously", "bro", "bruh"]
-        .iter()
-        .any(|w| low.contains(w))
-        || low.contains('?')
-    {
-        "teasing".into()
-    } else if low.contains('!') {
+    } else if low.contains('!') || ["hell yeah", "let's go", "sick", "wild", "insane"].iter().any(|w| low.contains(w)) {
         "excited".into()
+    } else if ["wtf", "bullshit", "annoying", "mid-answer", "cut me off", "stop"].iter().any(|w| low.contains(w)) {
+        "annoyed".into()
+    } else if ["wait", "hold up", "seriously?", "what?!", "really?"].iter().any(|w| low.contains(w)) || low.contains("[gasps]") {
+        "surprised".into()
+    } else if low.contains('?') {
+        if low.contains("why") || low.contains("how") {
+            "surprised".into()
+        } else if low.contains("you") {
+            "teasing".into()
+        } else {
+            "calm".into()
+        }
     } else {
         "neutral".into()
     }
@@ -2626,25 +2654,22 @@ fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
     if ["nope", "nah", "never", "bullshit"].iter().any(|w| has_word(w)) || low.contains("no way") {
         return Some("shake");
     }
-    if ["seriously", "dramatic", "bro", "bruh"].iter().any(|w| has_word(w)) {
-        return Some("shrug");
-    }
-    if low.contains('?')
-        || ["what", "who", "why", "how", "wait", "hold"].iter().any(|w| has_word(w))
-    {
-        return Some(if words.len() % 2 == 0 { "shrug" } else { "think" });
-    }
     if matches!(emotion, "teasing" | "annoyed" | "angry" | "excited")
         && (has_word("you") || low.contains("you're") || has_word("your"))
     {
         return Some("point");
+    }
+    if low.contains('?')
+        || ["what", "who", "why", "how", "wait", "hold"].iter().any(|w| has_word(w))
+    {
+        return Some(if words.len() % 2 == 0 { "think" } else { "shrug" });
     }
     if ["alright", "yeah", "sure", "fair", "okay", "right"].iter().any(|w| has_word(w)) {
         return Some("nod");
     }
     match emotion {
         "happy" | "excited" => Some("nod"),
-        "teasing" => Some("shrug"),
+        "teasing" => Some("point"),
         "annoyed" | "angry" => Some("scoff"),
         "sad" => Some("sigh"),
         "surprised" => Some("gasp"),
@@ -2653,17 +2678,41 @@ fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
     }
 }
 
+fn recent_style_nudge(recent: &[TurnRow]) -> String {
+    let ai_turns: Vec<&TurnRow> = recent.iter().rev().filter(|r| r.speaker == "ai").take(3).collect();
+    if ai_turns.is_empty() {
+        return String::new();
+    }
+    let mut openers = Vec::new();
+    for r in &ai_turns {
+        let words: Vec<&str> = r.text.split_whitespace().take(2).collect();
+        if !words.is_empty() {
+            openers.push(format!("\"{}\"", words.join(" ")));
+        }
+    }
+    let recent_q = ai_turns.iter().take(2).filter(|r| r.text.trim_end().ends_with('?')).count();
+    let mut out = String::from("\n## Anti-repetition check\n");
+    if !openers.is_empty() {
+        out.push_str(&format!("- Do NOT start with your recent openers ({}). Pick a fresh opening.\n", openers.join(", ")));
+    }
+    if recent_q > 0 {
+        out.push_str("- Your last reply ended with a question, so end THIS reply with a statement, joke, or observation (no trailing '?').\n");
+    }
+    out
+}
+
 fn speaker_static_system(persona: &str) -> String {
     let audio_tags = AUDIO_TAGS.iter().map(|t| format!("[{t}]")).collect::<Vec<_>>().join(", ");
     format!(
         "You are the character below, live on a voice call. Stay in character.\n\n{persona}\n\n\
-         Riff directly on what they just said like a loose, funny gamer friend on Discord. \
-         Play along with bits and dares, swear naturally when it fits or when asked, and never sound hedged, preachy, or like corporate HR or customer support.\n\
+         Talk directly to what they just said like a real friend on Discord, with varied energy and comedic range. \
+         Play along with bits and dares, swear naturally when it fits, and never sound hedged, preachy, or like corporate support.\n\
          \n## How to answer\n\
          Their words come from speech-to-text, so expect missing punctuation and misheard words.\n\
          Output EXACTLY two lines:\n\
          MOOD: <emotion> | <valence_delta> | <energy_delta> | <1-word mood>\n\
          <your spoken reply only: 1 to 3 short sentences, no markdown or emoji>\n\
+         - Anti-template rules: NEVER open by repeating or echoing their words back as a question. Do NOT end every reply with a question; land most turns on a statement, riff, or punchline. Vary your sentence openings every turn (avoid crutch words like Bro, Nah, Alright, Oh).\n\
          - Inline vocal tags (place right before the words they color): {audio_tags}. Use at most 1 when laughing, scoffing, or sarcastic. NEVER put spoken words or swear words inside brackets: write plain `fuck`, never `[fuck]`.\n\
          - Body language cues: include 1 or 2 natural stage tags inline where she moves, such as {{gesture:shrug}}, {{gesture:point}}, {{gesture:nod}}, {{gesture:shake}}, {{gesture:laugh}}, {{gesture:think}}, {{gesture:wave}}, {{gesture:scoff}}, {{gesture:sigh}}, {{gesture:gasp}}, {{look:away}}, or {{look:camera}}.\n\
          - Pick an expressive <emotion> matching her actual attitude (teasing, happy, excited, annoyed, surprised, angry, sad, shy, calm); only use neutral for flat filler.\n\

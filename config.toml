@@ -42,7 +42,7 @@ base_url = "http://127.0.0.1:8080/v1"
 model = "qwen4-35b-a3b-uncensored"
 api_key_env = ""
 reasoning_effort = "off"  # speaker: zero <think> delay; thinker uses [brain] thinker_effort
-temperature = 0.8
+temperature = 0.88
 max_tokens = 180
 timeout_s = 30
 # Codex CLI fallback:
@@ -103,7 +103,7 @@ api_key_env = "ELEVENLABS_API_KEY"
 # chloe  = 1RgOAZT1cscKjTFOVVW6 (Chloe - Bright, Relatable)
 # sakura = Mre81FT5WrNgC4rax2Lu (Sakura - Clear, Warm, Japanese, narrator)
 # nya    = himC1tMkC8kwMzzibjH2 (Nya - Warm, Smooth)
-voice_id = "Mre81FT5WrNgC4rax2Lu"
+voice_id = "1RgOAZT1cscKjTFOVVW6"
 model_id = "eleven_v4_turbo"
 sample_rate = 24000
 sink = ""
