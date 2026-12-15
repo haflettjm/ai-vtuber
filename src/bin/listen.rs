@@ -339,8 +339,12 @@ async fn finish_brain(
         }
     }
 
+    let face_policy = vtuber::face_policy::from_config(&cfg.avatar);
+    let avatar_policy_name = face_policy.name();
+    eprintln!("Avatar face policy: {avatar_policy_name}");
+
     let voice_note = if cfg.voice.enabled {
-        match voice::from_config(&cfg.voice) {
+        match voice::from_config_with_face_policy(&cfg.voice, face_policy) {
             Ok(tts) => {
                 brain = brain.with_voice(tts, cfg.voice.clone());
                 format!("voice: {} ({})", cfg.voice.backend, cfg.voice.model_id)
@@ -358,6 +362,7 @@ async fn finish_brain(
         "ok": true,
         "brain": format!("brain: {} · {facts} facts · {voice_note}", cfg.llm.model),
         "voice": voice_note,
+        "avatar_policy": avatar_policy_name,
     });
 
     Some(brain)

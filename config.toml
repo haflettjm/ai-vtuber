@@ -91,6 +91,8 @@ vrm_path = "assets/avatars/default.vrm"
 enabled = true
 backend = "dry-run"
 osc_addr = "127.0.0.1:9000"
+face_policy = "auto"
+neurosync_dir = "models/neurosync"
 
 [voice]
 enabled = true

@@ -16,6 +16,7 @@ pub mod ui;
 pub mod vad;
 pub mod voice;
 pub mod embed;
+pub mod face_policy;
 pub mod llm;
 pub mod memory;
 pub mod operator;

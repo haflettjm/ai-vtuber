@@ -74,6 +74,39 @@ function rememberPose() {
     p.copy(node.position);
   }
 }
+const ARKIT_52 = [
+  'eyeBlinkLeft', 'eyeLookDownLeft', 'eyeLookInLeft', 'eyeLookOutLeft', 'eyeLookUpLeft', 'eyeSquintLeft', 'eyeWideLeft',
+  'eyeBlinkRight', 'eyeLookDownRight', 'eyeLookInRight', 'eyeLookOutRight', 'eyeLookUpRight', 'eyeSquintRight', 'eyeWideRight',
+  'jawForward', 'jawLeft', 'jawRight', 'jawOpen',
+  'mouthClose', 'mouthFunnel', 'mouthPucker', 'mouthLeft', 'mouthRight',
+  'mouthSmileLeft', 'mouthSmileRight', 'mouthFrownLeft', 'mouthFrownRight',
+  'mouthDimpleLeft', 'mouthDimpleRight', 'mouthStretchLeft', 'mouthStretchRight',
+  'mouthRollLower', 'mouthRollUpper', 'mouthShrugLower', 'mouthShrugUpper',
+  'mouthPressLeft', 'mouthPressRight', 'mouthLowerDownLeft', 'mouthLowerDownRight',
+  'mouthUpperUpLeft', 'mouthUpperUpRight',
+  'browDownLeft', 'browDownRight', 'browInnerUp', 'browOuterUpLeft', 'browOuterUpRight',
+  'cheekPuff', 'cheekSquintLeft', 'cheekSquintRight',
+  'noseSneerLeft', 'noseSneerRight', 'tongueOut',
+];
+const ARKIT_IDX = Object.fromEntries(ARKIT_52.map((n, i) => [n, i]));
+let rigTier = 'preset';
+const meshMorphs = new Map();
+const arkitBindings = new Map();
+const morphState = new Float32Array(52);
+const morphTarget = new Float32Array(52);
+const neuroEm = new Float32Array(7);
+const neuroEmTarget = new Float32Array(7);
+const headDelta = [0, 0, 0];
+const headTarget = [0, 0, 0];
+let afterglowUntil = -Infinity, bargeFlashUntil = -Infinity;
+
+function setRawMorph(name, value) {
+  const list = meshMorphs.get(name);
+  if (!list) return;
+  const v = clamp(value, 0, 1);
+  for (const { influences, index } of list) influences[index] = v;
+}
+
 const emotions = {
   neutral: {}, happy: { happy: .83, relaxed: .1 }, excited: { happy: .72, surprised: .28 },
   teasing: { happy: .5, angry: .18 }, sad: { sad: .87, relaxed: .09 },
@@ -84,7 +117,7 @@ const affect = { happy: 0, sad: 0, relaxed: 0, angry: 0, surprised: 0 };
 const mouth = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
 let emotion = 'neutral', viseme = '', weight = 0, rms = 0, frameTime = -Infinity;
 let speaking = false, listening = false, thinking = false, energy = .55, valence = 0;
-let talk = 0, listen = 0, ponder = 0, cadence = 0, pauseAt = -Infinity;
+let listen = 0, ponder = 0, pauseAt = -Infinity;
 let lookX = 0, lookY = 0, squint = 0, smile = 0, surprise = 0;
 let blinkAt = 2, glanceAt = 0, glanceX = 0, glanceY = 0, gazeX = 0, gazeY = 0;
 function expression(name) {
@@ -96,26 +129,114 @@ function silence() {
   frameTime = -Infinity;
   viseme = '';
   weight = rms = 0;
+  morphTarget.fill(0);
+  headTarget[0] = headTarget[1] = headTarget[2] = 0;
   for (const vowel in mouth) {
     mouth[vowel] = 0;
     vrm?.expressionManager?.setValue(vowel, 0);
+  }
+  if (rigTier === 'vroid-fcl') {
+    for (const m of ['Fcl_MTH_A', 'Fcl_MTH_I', 'Fcl_MTH_U', 'Fcl_MTH_E', 'Fcl_MTH_O', 'Fcl_MTH_Large', 'Fcl_MTH_Small']) {
+      setRawMorph(m, 0);
+    }
   }
 }
 function face(t, dt) {
   const manager = vrm.expressionManager;
   if (t > blinkAt + .155) blinkAt = t + 2 + Math.random() * 4;
   const blink = t < blinkAt ? 0 : sin((t - blinkAt) * PI / .155);
-  if (!mixer || squint) manager?.setValue('blink', Math.max(blink, squint));
+  const eyeClose = Math.max(blink, squint);
+  const inAfterglow = !speaking && t < afterglowUntil;
+  const restScale = (!speaking && !inAfterglow) ? .22 : 1;
+  const bargeFlash = t < bargeFlashUntil ? clamp((bargeFlashUntil - t) / .45, 0, 1) : 0;
+
+  for (let i = 0; i < 52; i++) {
+    const tgt = speaking ? morphTarget[i] : 0;
+    morphState[i] = damp(morphState[i], tgt, 32, dt);
+  }
+  for (let i = 0; i < 7; i++) {
+    const tgt = speaking ? neuroEmTarget[i] : inAfterglow ? neuroEmTarget[i] * .65 : 0;
+    neuroEm[i] = damp(neuroEm[i], tgt, 10, dt);
+  }
+  for (let k = 0; k < 3; k++) {
+    headDelta[k] = damp(headDelta[k], speaking ? headTarget[k] : 0, 14, dt);
+  }
+
   for (const channel in affect) {
-    let target = emotions[emotion][channel] ?? 0;
-    if (channel === 'happy') target += smile + .14 * Math.max(0, valence);
-    if (channel === 'sad') target += .14 * Math.max(0, -valence);
-    if (channel === 'surprised') target += surprise;
+    let target = (emotions[emotion][channel] ?? 0) * restScale;
+    if (channel === 'happy') target += smile + .14 * Math.max(0, valence) + neuroEm[3] * .55;
+    if (channel === 'sad') target += .14 * Math.max(0, -valence) + neuroEm[5] * .55;
+    if (channel === 'angry') target += neuroEm[0] * .55;
+    if (channel === 'surprised') target += surprise + neuroEm[6] * .6 + bargeFlash * .65;
     affect[channel] = damp(affect[channel], Math.min(1, target), 8, dt);
-    if (!mixer || speaking) manager?.setValue(channel, affect[channel]);
   }
   for (const vowel in mouth) {
     mouth[vowel] = damp(mouth[vowel], vowel === viseme ? weight : 0, 36, dt);
+  }
+
+  if (rigTier === 'vroid-fcl' && !mixer) {
+    // Keep coarse Fcl_ALL_* presets zeroed so decoupled Fcl_BRW/EYE/MTH_* never double-deform.
+    for (const c of ['happy', 'sad', 'relaxed', 'angry', 'surprised', 'blink', 'aa', 'ih', 'ou', 'ee', 'oh']) {
+      manager?.setValue(c, 0);
+    }
+    const m = name => morphState[ARKIT_IDX[name]];
+    const jaw = Math.max(m('jawOpen'), weight * .75);
+    const openDuck = clamp(1 - .55 * jaw, 0, 1);
+    const blinkDuck = clamp(1 - eyeClose, 0, 1);
+
+    setRawMorph('Fcl_EYE_Close_L', eyeClose);
+    setRawMorph('Fcl_EYE_Close_R', eyeClose);
+    setRawMorph('Fcl_EYE_Joy_L', Math.max(affect.happy * .7, m('cheekSquintLeft')) * blinkDuck);
+    setRawMorph('Fcl_EYE_Joy_R', Math.max(affect.happy * .7, m('cheekSquintRight')) * blinkDuck);
+    setRawMorph('Fcl_EYE_Angry', affect.angry * .8);
+    setRawMorph('Fcl_EYE_Sorrow', affect.sad * .8);
+    setRawMorph('Fcl_EYE_Surprised', Math.max(affect.surprised, m('eyeWideLeft'), m('eyeWideRight')) * blinkDuck);
+
+    setRawMorph('Fcl_BRW_Surprised', Math.max(affect.surprised, m('browInnerUp') * .9, (m('browOuterUpLeft') + m('browOuterUpRight')) * .5));
+    setRawMorph('Fcl_BRW_Angry', Math.max(affect.angry, (m('browDownLeft') + m('browDownRight')) * .55));
+    setRawMorph('Fcl_BRW_Sorrow', Math.max(affect.sad, neuroEm[2] * .7, m('browInnerUp') * .45 * (1 - affect.surprised)));
+    setRawMorph('Fcl_BRW_Fun', affect.happy * .65);
+    setRawMorph('Fcl_BRW_Joy', affect.happy * .35);
+
+    const aW = Math.max(mouth.aa, jaw * .85 * (1 - m('mouthPucker') * .5));
+    const iW = Math.max(mouth.ih, (m('mouthStretchLeft') + m('mouthStretchRight')) * .45);
+    const uW = Math.max(mouth.ou, m('mouthPucker') * .9);
+    const eW = Math.max(mouth.ee, (m('mouthStretchLeft') + m('mouthStretchRight')) * .35 * clamp(jaw * 1.4, 0, 1));
+    const oW = Math.max(mouth.oh, m('mouthFunnel') * .85);
+    setRawMorph('Fcl_MTH_A', aW);
+    setRawMorph('Fcl_MTH_I', iW);
+    setRawMorph('Fcl_MTH_U', uW);
+    setRawMorph('Fcl_MTH_E', eW);
+    setRawMorph('Fcl_MTH_O', oW);
+    setRawMorph('Fcl_MTH_Large', clamp((jaw - .45) * 1.1, 0, .75));
+    setRawMorph('Fcl_MTH_Small', m('mouthClose') * .5);
+    setRawMorph('Fcl_MTH_Fun', Math.max(affect.happy * .55, (m('mouthSmileLeft') + m('mouthSmileRight')) * .45) * openDuck);
+    setRawMorph('Fcl_MTH_Up', (m('mouthSmileLeft') + m('mouthSmileRight')) * .35 * openDuck);
+    setRawMorph('Fcl_MTH_Down', Math.max(affect.sad * .55, (m('mouthFrownLeft') + m('mouthFrownRight')) * .5) * openDuck);
+    setRawMorph('Fcl_MTH_Angry', Math.max(affect.angry * .55, (m('mouthPressLeft') + m('mouthPressRight')) * .4) * openDuck);
+    return;
+  }
+
+  if (rigTier === 'arkit52' && !mixer) {
+    for (let i = 0; i < 52; i++) {
+      const n = ARKIT_52[i];
+      const val = (n === 'eyeBlinkLeft' || n === 'eyeBlinkRight') ? eyeClose : morphState[i];
+      const setter = arkitBindings.get(n);
+      if (setter) setter(val);
+    }
+    return;
+  }
+
+  if (!mixer || squint) manager?.setValue('blink', eyeClose);
+  const mouthOpen = Math.max(mouth.aa, mouth.oh, mouth.ee, mouth.ih, mouth.ou, weight);
+  const mouthDuck = clamp(1 - .42 * mouthOpen, 0, 1);
+  for (const channel in affect) {
+    if (!mixer || speaking) {
+      const v = (channel === 'happy' || channel === 'sad' || channel === 'angry') ? affect[channel] * mouthDuck : affect[channel];
+      manager?.setValue(channel, v);
+    }
+  }
+  for (const vowel in mouth) {
     if (!mixer || speaking) manager?.setValue(vowel, mouth[vowel]);
   }
 }
@@ -149,25 +270,80 @@ function idle(t, dt) {
     rotate(side + 'UpperArm', 0, sign * (.1 + .04 * sway), sign * (1.32 + .025 * breath));
     rotate(side + 'LowerArm', 0, sign * .24, sign * .07);
     rotate(side + 'Hand', 0, 0, sign * .08);
+    // Relax the fingers progressively from index to pinky instead of a flat T-pose hand.
+    let curl = .14;
+    for (const finger of ['Index', 'Middle', 'Ring', 'Little']) {
+      rotate(side + finger + 'Proximal', 0, 0, sign * curl);
+      rotate(side + finger + 'Intermediate', 0, 0, sign * curl * .75);
+      curl += .065;
+    }
   }
+}
+// A phrase chooses the pose. Syllables only accent it, so the arms don't pump with the jaw.
+const hands = ['left', 'right'].map((side, i) => ({
+  side, sign: i ? 1 : -1, lift: 0, bend: 0, wrist: 0, turn: 0,
+}));
+let lead = 1, paired = false, open = false, nextPhrase = 0;
+let lastSound = -Infinity, lastAccent = -Infinity, envelope = 0, accent = 0, pulse = 0;
+function speechMotion(t, dt) {
+  const volume = speaking ? clamp(Math.max(rms * 5, weight), 0, 1) : 0;
+  const onset = volume > .05 && t - lastSound > .24;
+  if (volume > .05) lastSound = t;
+  if (volume > .05 && (onset || t >= nextPhrase)) {
+    lead = -lead;
+    paired = !paired && Math.random() < .3 + .3 * energy;
+    // Two inward sweeps would cross at the sternum. Keep paired palms apart.
+    open = paired || Math.random() < .55;
+    nextPhrase = t + 1.65 + Math.random() * 1.35 - .7 * energy;
+  }
+  if (volume > envelope + .12 && t - lastAccent > .42 - .15 * energy) {
+    accent = volume;
+    lastAccent = t;
+  }
+  envelope = damp(envelope, volume, volume > envelope ? 14 : 6, dt);
+  pulse = damp(pulse, accent, 14, dt);
+  accent = damp(accent, 0, 5, dt);
+  const voice = speaking ? 1 - smoothstep(t - lastSound, .18, .65) : 0;
+  const emphasis = (.45 + energy * .55) * (envelope * .4 + pulse);
+  const occupied = mixer || active.has('shrug') || active.has('bow');
+  for (const hand of hands) {
+    const { side, sign } = hand;
+    const busy = occupied || (sign === 1 && (active.has('wave') || active.has('point')));
+    const strength = sign === lead ? 1 : paired ? .82 : .14;
+    const target = busy ? 0 : voice * strength * (.8 + energy * .15 + emphasis * .15);
+    // Shoulder initiates, forearm follows, wrist settles last.
+    const speed = sign === lead ? 6 + energy * 3 : 5;
+    hand.lift = damp(hand.lift, target, busy ? 18 : speed, dt);
+    hand.bend = damp(hand.bend, hand.lift, busy ? 24 : 12, dt);
+    hand.wrist = damp(hand.wrist, hand.bend, busy ? 28 : 10, dt);
+    hand.turn = damp(hand.turn, open ? 1 : 0, 5, dt);
+    if (mixer || hand.wrist + hand.lift < .002) continue;
+    const { lift, bend, wrist, turn } = hand;
+    rotate(side + 'Shoulder', 0, sign * .1 * lift, -sign * .1 * lift);
+    rotate(side + 'UpperArm', (.48 - .48 * turn) * lift, sign * .32 * lift, -sign * (.18 + .14 * turn) * lift);
+    rotate(side + 'LowerArm', 0, sign * (1.44 + .23 * emphasis) * bend, -sign * .26 * bend);
+    rotate(side + 'Hand', -(.67 + .92 * turn) * wrist, sign * .28 * wrist, sign * (.26 - .48 * emphasis) * wrist);
+    rotate(side + 'ThumbProximal', 0, -sign * .22 * wrist, 0);
+    rotate(side + 'IndexProximal', 0, 0, -sign * .13 * wrist * turn);
+  }
+  const lean = hands[1].lift - hands[0].lift;
+  rotate('spine', .025 * envelope, .07 * lean, -.035 * lean);
+  rotate('chest', -.035 * emphasis, .04 * lean, 0);
+  rotate('head', .095 * emphasis - .045 * envelope * valence, -.06 * lean, .055 * lean);
 }
 function conversation(t, dt) {
   listen = damp(listen, +listening, 6, dt);
   ponder = damp(ponder, +thinking, 5, dt);
-  talk = damp(talk, +speaking, 9, dt);
-  cadence += dt * (4.5 + 3 * energy);
-  const beat = talk * (.22 + .78 * energy) * (.44 + Math.min(.9, rms * 5) + weight * .35);
+  speechMotion(t, dt);
   const nod = t - pauseAt;
   const micro = nod >= 0 && nod < .52 ? .105 * sin(nod * PI / .52) ** 2 : 0;
   // Posture carries the same affect on rigs that only have vowels and blink.
   const { happy, sad, angry, relaxed, surprised } = affect;
-  rotate('head', .24 * sad + .12 * angry - .09 * happy - .23 * surprised,
-    -.18 * angry + .08 * relaxed, .14 * happy - .15 * sad - .08 * relaxed);
+  rotate('neck', headDelta[1] * .35, headDelta[0] * .35, headDelta[2] * .35);
+  rotate('head', .24 * sad + .12 * angry - .09 * happy - .23 * surprised + headDelta[1] * .65,
+    -.18 * angry + .08 * relaxed + headDelta[0] * .65, .14 * happy - .15 * sad - .08 * relaxed + headDelta[2] * .65);
   rotate('spine', .14 * sad - .11 * surprised + .07 * angry, 0, -.05 * happy);
-  rotate('head', micro + beat * .085 * sin(cadence) - talk * valence * .045,
-    .065 * beat * sin(cadence * .44), .04 * beat * sin(cadence * .68));
-  rotate('spine', .03 * beat * sin(cadence - .65), .045 * beat * sin(cadence * .52), 0);
-  rotate('leftLowerArm', 0, -beat * (.21 + .16 * sin(cadence)), 0);
+  rotate('head', micro, 0, 0);
 }
 
 // Each gesture receives a smooth envelope and a normalized clock; unrelated gestures can overlap.
@@ -232,14 +408,26 @@ function overlay(t) {
   }
 }
 
-function stopSpeech() {
+function stopSpeech(interrupted = false) {
   speaking = false;
-  talk = 0;
+  lastSound = -Infinity;
   active.clear();
   silence();
+  if (interrupted) {
+    bargeFlashUntil = now() + .45;
+  } else {
+    afterglowUntil = now() + .9;
+  }
 }
 function reset() {
-  stopSpeech();
+  stopSpeech(false);
+  afterglowUntil = -Infinity;
+  bargeFlashUntil = -Infinity;
+  neuroEm.fill(0);
+  neuroEmTarget.fill(0);
+  envelope = accent = pulse = 0;
+  lastAccent = -Infinity;
+  for (const hand of hands) hand.lift = hand.bend = hand.wrist = 0;
   listening = thinking = false;
   gazeX = gazeY = 0;
   pauseAt = -Infinity;
@@ -275,8 +463,16 @@ function receive({ type, data, wall }) {
     case 'voice_discard': listening = false; break;
     case 'user_turn': thinking = true; listening = false; break;
     case 'reply': case 'llm_error': thinking = false; break;
+    case 'thought':
+      if (data?.mood) {
+        energy = clamp(data.mood.energy ?? energy, 0, 1);
+        valence = clamp(data.mood.valence ?? valence, -1, 1);
+      }
+      break;
     case 'speech_start':
       silence();
+      afterglowUntil = -Infinity;
+      bargeFlashUntil = -Infinity;
       speaking = true;
       thinking = listening = false;
       energy = clamp(data.mood?.energy ?? .55, 0, 1);
@@ -291,11 +487,20 @@ function receive({ type, data, wall }) {
       viseme = Object.hasOwn(mouth, data.viseme) ? data.viseme : '';
       weight = viseme ? clamp(data.weight, 0, 1) : 0;
       rms = data.rms;
+      if (Array.isArray(data.morphs) && data.morphs.length === 52) {
+        for (let i = 0; i < 52; i++) morphTarget[i] = clamp(data.morphs[i], 0, 1);
+      }
+      if (Array.isArray(data.emotions) && data.emotions.length === 7) {
+        for (let i = 0; i < 7; i++) neuroEmTarget[i] = clamp(data.emotions[i], 0, 1);
+      }
+      if (Array.isArray(data.head) && data.head.length === 3) {
+        for (let i = 0; i < 3; i++) headTarget[i] = clamp(data.head[i], -.25, .25);
+      }
       break;
     }
     case 'avatar_state': command(data); break;
-    case 'speech_end': stopSpeech(); break;
-    case 'speech_cancel': case 'turn_cancel': reset(); break;
+    case 'speech_end': stopSpeech(false); break;
+    case 'speech_cancel': case 'turn_cancel': stopSpeech(true); break;
     case 'session_end': reset(); break;
   }
 }
@@ -358,11 +563,35 @@ function install(model, name) {
   if (vrm.lookAt) vrm.lookAt.target = gaze;
   // A happy/surprised expression must not suppress audio-driven vowels.
   for (const e of vrm.expressionManager?.expressions ?? []) e.overrideMouth = 'none';
+  meshMorphs.clear();
+  arkitBindings.clear();
+  vrm.scene.traverse(obj => {
+    if (!obj.isMesh || !obj.morphTargetDictionary || !obj.morphTargetInfluences) return;
+    for (const [key, index] of Object.entries(obj.morphTargetDictionary)) {
+      if (!meshMorphs.has(key)) meshMorphs.set(key, []);
+      meshMorphs.get(key).push({ influences: obj.morphTargetInfluences, index });
+    }
+  });
+  for (const name of ARKIT_52) {
+    const pascal = name[0].toUpperCase() + name.slice(1);
+    if (vrm.expressionManager?.getExpression?.(name)) {
+      arkitBindings.set(name, v => vrm.expressionManager.setValue(name, v));
+    } else if (vrm.expressionManager?.getExpression?.(pascal)) {
+      arkitBindings.set(name, v => vrm.expressionManager.setValue(pascal, v));
+    } else if (meshMorphs.has(name)) {
+      arkitBindings.set(name, v => setRawMorph(name, v));
+    } else if (meshMorphs.has(pascal)) {
+      arkitBindings.set(name, v => setRawMorph(pascal, v));
+    }
+  }
+  const hasVroidFcl = meshMorphs.has('Fcl_BRW_Angry') && meshMorphs.has('Fcl_MTH_A') && meshMorphs.has('Fcl_EYE_Close_L');
+  rigTier = arkitBindings.size >= 24 ? 'arkit52' : hasVroidFcl ? 'vroid-fcl' : 'preset';
+  const tierLabel = rigTier === 'arkit52' ? '52-blendshape rig' : rigTier === 'vroid-fcl' ? `VRoid ${meshMorphs.size}-morph rig` : 'VRM preset rig';
   frame(preset);
   gaze.position.copy(camera.position);
   $('empty').hidden = true;
   modelName = name;
-  status(name);
+  status(`${name} · ${tierLabel}`);
 }
 
 // GLTFLoader creates blob URLs for embedded buffer views. Reject file-provided URLs before decoding.

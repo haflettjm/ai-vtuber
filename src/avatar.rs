@@ -20,6 +20,8 @@ pub struct AvatarConfig {
     pub backend: String,
     pub osc_addr: String,
     pub vrm_path: String,
+    pub face_policy: String,
+    pub neurosync_dir: String,
 }
 
 impl Default for AvatarConfig {
@@ -29,6 +31,8 @@ impl Default for AvatarConfig {
             backend: "dry-run".into(),
             osc_addr: "127.0.0.1:9000".into(),
             vrm_path: "assets/avatars/default.vrm".into(),
+            face_policy: "auto".into(),
+            neurosync_dir: "models/neurosync".into(),
         }
     }
 }
@@ -450,8 +454,8 @@ mod tests {
         };
         rig.start_speech(&token).await;
         expect("Speaking", OscArg::Bool(true));
-        let frame = Viseme { viseme: "aa", weight: 0.75, rms: 0.25 };
-        rig.speech_frame(&token, frame).await;
+        let frame = Viseme { viseme: "aa", weight: 0.75, rms: 0.25, extras: None };
+        rig.speech_frame(&token, frame.clone()).await;
         expect("Voice", OscArg::Float(0.25));
         expect("MouthOpen", OscArg::Float(0.75));
         kill.trip();
@@ -467,7 +471,7 @@ mod tests {
         let mut buf = [0; 256];
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], encode_osc("/chatbox/input", &[OscArg::Str("hello".into()), OscArg::Bool(true)]));
-        rig.speech_frame(&token, frame).await;
+        rig.speech_frame(&token, frame.clone()).await;
         assert!(token.is_cancelled());
         rx.set_nonblocking(true).unwrap();
         assert_eq!(rx.recv(&mut [0; 256]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);

@@ -1,6 +1,7 @@
 //! Streaming TTS output: `TtsEngine` trait, ElevenLabs `eleven_v4_turbo` HTTP timestamped
 //! streaming into `pw-play`, std-only base64 decoder, and `FakeTts` for tests.
 
+use crate::face_policy::{FaceExtras, FaceFrame, FacePolicy, HeuristicFacePolicy};
 use crate::harness::CancelToken;
 use crate::safety::{SafetyGate, SafetyVerdict};
 use crate::script::{plain_text_str, to_elevenlabs_text, Line};
@@ -10,7 +11,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -79,23 +80,56 @@ pub trait TtsEngine: Send + Sync {
 
 pub(crate) const FRAME: Duration = Duration::from_millis(20);
 
-#[derive(Clone, Copy, serde::Serialize)]
+#[derive(Clone)]
 pub(crate) struct Viseme {
     pub viseme: &'static str,
     pub weight: f32,
     pub rms: f32,
+    pub extras: Option<Arc<FaceExtras>>,
+}
+
+impl serde::Serialize for Viseme {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let count = if self.extras.is_some() { 6 } else { 3 };
+        let mut s = serializer.serialize_struct("Viseme", count)?;
+        s.serialize_field("viseme", self.viseme)?;
+        s.serialize_field("weight", &self.weight)?;
+        s.serialize_field("rms", &self.rms)?;
+        if let Some(ex) = &self.extras {
+            s.serialize_field("morphs", &ex.morphs[..])?;
+            s.serialize_field("emotions", &ex.emotions[..])?;
+            s.serialize_field("head", &ex.head[..])?;
+        }
+        s.end()
+    }
 }
 
 impl Viseme {
-    pub const NEUTRAL: Self = Self { viseme: "neutral", weight: 0.0, rms: 0.0 };
+    pub const NEUTRAL: Self = Self {
+        viseme: "neutral",
+        weight: 0.0,
+        rms: 0.0,
+        extras: None,
+    };
+
+    pub fn from_face_frame(f: FaceFrame) -> Self {
+        Self {
+            viseme: f.viseme,
+            weight: f.weight,
+            rms: f.rms,
+            extras: f.extras,
+        }
+    }
 }
 
 /// Per-call FIFO of audio accepted by the player, not the HTTP download clock.
 /// Each frame is inserted and discarded once. Space is proportional to audio ahead.
 #[derive(Clone, Default)]
 pub struct SpeechFrames(
-    Arc<Mutex<VecDeque<(Instant, Viseme)>>>,
+    Arc<Mutex<VecDeque<(Instant, usize, Viseme)>>>,
     Arc<Mutex<VecDeque<(Instant, &'static str)>>>,
+    Arc<AtomicUsize>,
 );
 
 /// Match vocal directions to spoken characters, ignoring the tags themselves.
@@ -148,27 +182,44 @@ impl SpeechFrames {
         queue.pop_front().map(|(_, name)| name)
     }
 
-    fn push(&self, now: Instant, duration: Duration, frame: Viseme) {
+    pub(crate) fn current_seq(&self) -> usize {
+        self.2.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn upgrade_from(&self, start_seq: usize, upgraded: &[Viseme]) {
         let mut queue = self.0.lock().unwrap();
-        while queue.front().is_some_and(|(end, _)| *end <= now) {
+        for (_, seq, frame) in queue.iter_mut() {
+            if *seq >= start_seq {
+                let offset = *seq - start_seq;
+                if let Some(next) = upgraded.get(offset) {
+                    *frame = next.clone();
+                }
+            }
+        }
+    }
+
+    fn push(&self, now: Instant, duration: Duration, frame: Viseme) {
+        let seq = self.2.fetch_add(1, Ordering::Relaxed);
+        let mut queue = self.0.lock().unwrap();
+        while queue.front().is_some_and(|(end, _, _)| *end <= now) {
             queue.pop_front();
         }
-        let start = queue.back().map_or(now, |&(end, _)| end);
-        queue.push_back((start + duration, frame));
+        let start = queue.back().map_or(now, |&(end, _, _)| end);
+        queue.push_back((start + duration, seq, frame));
     }
 
     fn pending(&self) -> Duration {
-        self.0.lock().unwrap().back().map_or(Duration::ZERO, |(end, _)| {
+        self.0.lock().unwrap().back().map_or(Duration::ZERO, |(end, _, _)| {
             end.saturating_duration_since(Instant::now())
         })
     }
 
     pub(crate) fn at(&self, now: Instant) -> Viseme {
         let mut queue = self.0.lock().unwrap();
-        while queue.front().is_some_and(|(end, _)| *end <= now) {
+        while queue.front().is_some_and(|(end, _, _)| *end <= now) {
             queue.pop_front();
         }
-        queue.front().map_or(Viseme::NEUTRAL, |&(_, frame)| frame)
+        queue.front().map_or(Viseme::NEUTRAL, |(_, _, frame)| frame.clone())
     }
 }
 
@@ -192,7 +243,7 @@ fn viseme(pcm: &[u8], chars: &[(String, f64)], midpoint: f64) -> Viseme {
         _ => "aa", // RMS jaw fallback for missing alignment and other consonants.
     };
     let weight = if viseme == "neutral" { 0.0 } else { (rms * 4.0).min(1.0) };
-    Viseme { viseme, weight, rms }
+    Viseme { viseme, weight, rms, extras: None }
 }
 
 async fn write_frame(
@@ -224,8 +275,16 @@ pub fn scale_s16le_pcm(pcm: &mut [u8], scale: f32) {
 
 /// Builds the configured TTS backend (`"elevenlabs"` or `"dry-run"`).
 pub fn from_config(cfg: &VoiceConfig) -> Result<Arc<dyn TtsEngine>> {
+    from_config_with_face_policy(cfg, Arc::new(HeuristicFacePolicy))
+}
+
+/// Builds the configured TTS backend with an explicit `FacePolicy` for 50 Hz facial lookahead.
+pub fn from_config_with_face_policy(
+    cfg: &VoiceConfig,
+    face_policy: Arc<dyn FacePolicy>,
+) -> Result<Arc<dyn TtsEngine>> {
     match cfg.backend.as_str() {
-        "elevenlabs" => Ok(Arc::new(ElevenLabsTts::from_config(cfg)?)),
+        "elevenlabs" => Ok(Arc::new(ElevenLabsTts::from_config(cfg)?.with_face_policy(face_policy))),
         "dry-run" => Ok(Arc::new(FakeTts::new(Duration::from_millis(30)))),
         other => bail!("unknown [voice] backend \"{other}\" (use elevenlabs or dry-run)"),
     }
@@ -399,6 +458,7 @@ pub struct ElevenLabsTts {
     api_key: String,
     http: reqwest::Client,
     ducked: Mutex<Arc<AtomicBool>>,
+    face_policy: Arc<dyn FacePolicy>,
 }
 
 const DUCK_SCALE: f32 = 0.33;
@@ -412,7 +472,18 @@ impl ElevenLabsTts {
             bail!("{} is empty", cfg.api_key_env);
         }
         let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
-        Ok(Self { cfg: cfg.clone(), api_key, http, ducked: Mutex::new(Arc::new(AtomicBool::new(false))) })
+        Ok(Self {
+            cfg: cfg.clone(),
+            api_key,
+            http,
+            ducked: Mutex::new(Arc::new(AtomicBool::new(false))),
+            face_policy: Arc::new(HeuristicFacePolicy),
+        })
+    }
+
+    pub fn with_face_policy(mut self, policy: Arc<dyn FacePolicy>) -> Self {
+        self.face_policy = policy;
+        self
     }
 
     fn is_ducked(&self) -> bool {
@@ -449,6 +520,7 @@ impl ElevenLabsTts {
     async fn speak_line(
         &self,
         tagged_text: &str,
+        emotion_hint: &str,
         overall_start: Instant,
         ttfa_ms: &mut Option<f64>,
         cancel: &CancelToken,
@@ -486,6 +558,11 @@ impl ElevenLabsTts {
         let frame_bytes = (rate / 50).max(1) as usize * 2;
         let mut samples = 0usize;
         let mut vocals = VocalTrack::new(tagged_text);
+        let line_start_seq = frames.current_seq();
+        let mut line_pcm: Vec<u8> = Vec::new();
+        let mut last_inferred_bytes = 0usize;
+        let lookahead_step_bytes = (rate as usize * 2 * 36) / 100;
+        let mut lookahead_task: Option<tokio::task::JoinHandle<()>> = None;
         // Never credit queued, not-yet-written, or stalled audio as heard.
         let played = |n: usize| n as f64 / rate as f64 - frames.pending().as_secs_f64();
         loop {
@@ -512,6 +589,9 @@ impl ElevenLabsTts {
                 ttfa_ms.get_or_insert_with(|| overall_start.elapsed().as_secs_f64() * 1000.0);
                 child = Some(self.spawn_pw_play()?);
             }
+            if ready > 0 {
+                line_pcm.extend_from_slice(&pcm[..ready]);
+            }
             for sub in pcm[..ready].chunks_mut(frame_bytes) {
                 if self.is_ducked() { scale_s16le_pcm(sub, DUCK_SCALE); }
                 let count = sub.len() / 2;
@@ -530,7 +610,27 @@ impl ElevenLabsTts {
                 samples += count;
             }
             pcm.drain(..ready);
+            let grown = line_pcm.len().saturating_sub(last_inferred_bytes);
+            let ready_for_lookahead = (eof && grown > 0) || grown >= lookahead_step_bytes;
+            if ready_for_lookahead && lookahead_task.as_ref().is_none_or(|t| t.is_finished()) {
+                last_inferred_bytes = line_pcm.len();
+                let snap = line_pcm.clone();
+                let policy = self.face_policy.clone();
+                let frames_clone = frames.clone();
+                let hint = emotion_hint.to_string();
+                lookahead_task = Some(tokio::task::spawn_blocking(move || {
+                    let upgraded: Vec<Viseme> = policy
+                        .infer_pcm_s16le(&snap, rate, &hint)
+                        .into_iter()
+                        .map(Viseme::from_face_frame)
+                        .collect();
+                    frames_clone.upgrade_from(line_start_seq, &upgraded);
+                }));
+            }
             if eof { break; }
+        }
+        if let Some(task) = lookahead_task {
+            drop(task);
         }
         if let Some(mut c) = child {
             tokio::select! {
@@ -604,7 +704,7 @@ impl TtsEngine for ElevenLabsTts {
                 if plain_text_str(&tagged).is_empty() {
                     continue;
                 }
-                let (part, cut) = self.speak_line(&tagged, overall, &mut ttfa_ms, &cancel, &frames).await?;
+                let (part, cut) = self.speak_line(&tagged, &line.emotion, overall, &mut ttfa_ms, &cancel, &frames).await?;
                 if !part.is_empty() {
                     spoken_parts.push(part);
                 }
