@@ -145,10 +145,10 @@ async fn listen(
     if let Some(rx) = _requests {
         tokio::spawn(native::commands::serve(rx, session.bus.clone(), session.muted.clone(), brain.clone()));
     }
-    match ui::serve_with_brain(
+    match ui::serve_with_avatar(
         session.bus.clone(), session.meter.clone(), session.muted.clone(), status.clone(),
         cfg.ui.port, brain.clone(), cfg.audit.freshness_ttl_s, cfg.audit.label_retention_days,
-        cfg.avatar.vrm_path.clone().into(),
+        cfg.avatar.clone(),
     ).await {
         Ok(url) => {
             eprintln!("Console URL: {url}");

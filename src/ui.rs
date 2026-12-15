@@ -32,6 +32,8 @@ struct AppState {
     freshness_ttl_s: f64,
     label_retention_days: u32,
     vrm_path: std::path::PathBuf,
+    animations_dir: std::path::PathBuf,
+    avatar_tuning: Arc<Mutex<crate::avatar::AvatarTuning>>,
 }
 
 fn now_wall() -> f64 {
@@ -80,7 +82,29 @@ pub async fn serve_with_brain(
     label_retention_days: u32,
     vrm_path: std::path::PathBuf,
 ) -> anyhow::Result<String> {
+    let avatar_cfg = crate::avatar::AvatarConfig {
+        vrm_path: vrm_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    serve_with_avatar(bus, meter, muted, status, port, brain, freshness_ttl_s, label_retention_days, avatar_cfg).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_avatar(
+    bus: Bus,
+    meter: Arc<Mutex<Meter>>,
+    muted: Arc<AtomicBool>,
+    status: Arc<Mutex<Value>>,
+    port: u16,
+    brain: Option<Arc<Brain>>,
+    freshness_ttl_s: f64,
+    label_retention_days: u32,
+    avatar_cfg: crate::avatar::AvatarConfig,
+) -> anyhow::Result<String> {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    let vrm_path = std::path::PathBuf::from(&avatar_cfg.vrm_path);
+    let animations_dir = std::path::PathBuf::from(&avatar_cfg.animations_dir);
+    let avatar_tuning = Arc::new(Mutex::new(avatar_cfg.tuning()));
     let app = Router::new()
         .route("/avatar", get(|| async {
             ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/avatar.html")))
@@ -92,6 +116,9 @@ pub async fn serve_with_brain(
             ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/vendor/avatar.js"))
         }))
         .route("/avatar/model.vrm", get(avatar_model))
+        .route("/avatar/tuning", get(get_avatar_tuning).post(set_avatar_tuning))
+        .route("/avatar/animations", get(list_avatar_animations))
+        .route("/avatar/animations/{name}", get(get_avatar_animation))
         .route("/", get(|| async {
             ([(CACHE_CONTROL, "no-store")], Html(PAGE))
         }))
@@ -118,7 +145,18 @@ pub async fn serve_with_brain(
         .route("/audit/skip/{key}", post(audit_skip))
         .route("/audit/label/{key}", post(audit_label))
         .route("/interrupt", post(interrupt))
-        .with_state(AppState { bus, meter, muted, status, brain, freshness_ttl_s, label_retention_days, vrm_path });
+        .with_state(AppState {
+            bus,
+            meter,
+            muted,
+            status,
+            brain,
+            freshness_ttl_s,
+            label_retention_days,
+            vrm_path,
+            animations_dir,
+            avatar_tuning,
+        });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let url = format!("http://{}/", listener.local_addr()?);
     tokio::spawn(async move {
@@ -545,6 +583,83 @@ async fn avatar_model(State(s): State<AppState>) -> Response {
     }
 }
 
+fn is_safe_anim_stem(stem: &str) -> bool {
+    (1..=64).contains(&stem.len())
+        && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[derive(Deserialize)]
+struct AvatarTuningPatch {
+    spring_stiffness: Option<f32>,
+    talk_amplitude: Option<f32>,
+    gesture_amplitude: Option<f32>,
+    idle_sway: Option<f32>,
+}
+
+async fn get_avatar_tuning(State(s): State<AppState>) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    let tuning = *s.avatar_tuning.lock().unwrap();
+    ([(CACHE_CONTROL, "no-store")], Json(tuning)).into_response()
+}
+
+async fn set_avatar_tuning(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AvatarTuningPatch>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let next = {
+        let mut guard = s.avatar_tuning.lock().unwrap();
+        let mut t = *guard;
+        if let Some(v) = body.spring_stiffness { t.spring_stiffness = v; }
+        if let Some(v) = body.talk_amplitude { t.talk_amplitude = v; }
+        if let Some(v) = body.gesture_amplitude { t.gesture_amplitude = v; }
+        if let Some(v) = body.idle_sway { t.idle_sway = v; }
+        let clamped = t.clamped();
+        *guard = clamped;
+        clamped
+    };
+    s.bus.publish(crate::events::Event::new(
+        crate::events::AVATAR_TUNING,
+        serde_json::to_value(next).unwrap_or_default(),
+    ));
+    Json(next).into_response()
+}
+
+async fn list_avatar_animations(State(s): State<AppState>) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    let mut names = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(&s.animations_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("vrma")) {
+                if let Some(stem) = path.file_stem().and_then(|n| n.to_str()) {
+                    if is_safe_anim_stem(stem) {
+                        names.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    ([(CACHE_CONTROL, "no-store")], Json(json!({ "animations": names }))).into_response()
+}
+
+async fn get_avatar_animation(State(s): State<AppState>, AxumPath(name): AxumPath<String>) -> Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    let stem = name.strip_suffix(".vrma").unwrap_or(&name);
+    if !is_safe_anim_stem(stem) {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid animation name");
+    }
+    let path = s.animations_dir.join(format!("{stem}.vrma"));
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => ([(CONTENT_TYPE, "model/gltf-binary"), (CACHE_CONTROL, "no-store")], bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn events(
     axum::extract::State(s): axum::extract::State<AppState>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
@@ -781,6 +896,70 @@ mod tests {
                 .unwrap()
                 .status(),
             reqwest::StatusCode::NO_CONTENT
+        );
+
+        // Avatar tuning GET/POST enforces x-vtuber: 1, clamps values, and broadcasts AVATAR_TUNING.
+        let t0: crate::avatar::AvatarTuning = client
+            .get(format!("{base}/avatar/tuning"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(t0, crate::avatar::AvatarTuning::default());
+        assert_eq!(
+            client
+                .post(format!("{base}/avatar/tuning"))
+                .json(&json!({"spring_stiffness": 1.4}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        let t1: crate::avatar::AvatarTuning = client
+            .post(format!("{base}/avatar/tuning"))
+            .header("x-vtuber", "1")
+            .json(&json!({"spring_stiffness": 9.0, "talk_amplitude": 1.35}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(t1.spring_stiffness, 2.5);
+        assert_eq!(t1.talk_amplitude, 1.35);
+        let tuning_evt = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let e = rx.recv().await.unwrap();
+                if e.kind == crate::events::AVATAR_TUNING {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!((tuning_evt.data["talk_amplitude"].as_f64().unwrap() - 1.35).abs() < 1e-5);
+
+        // Animations listing & traversal rejection.
+        let anims: Value = client
+            .get(format!("{base}/avatar/animations"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(anims["animations"].is_array());
+        assert_eq!(
+            client
+                .get(format!("{base}/avatar/animations/bad.name"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
         );
     }
 }

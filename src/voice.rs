@@ -123,20 +123,25 @@ impl Viseme {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimedCue {
+    Gesture(&'static str),
+    Expression(&'static str),
+}
+
 /// Per-call FIFO of audio accepted by the player, not the HTTP download clock.
 /// Each frame is inserted and discarded once. Space is proportional to audio ahead.
 #[derive(Clone, Default)]
 pub struct SpeechFrames(
     Arc<Mutex<VecDeque<(Instant, usize, Viseme)>>>,
-    Arc<Mutex<VecDeque<(Instant, &'static str)>>>,
+    Arc<Mutex<VecDeque<(Instant, TimedCue)>>>,
     Arc<AtomicUsize>,
 );
 
-/// Match vocal directions to spoken characters, ignoring the tags themselves.
-/// If alignment is missing, use a rough 15 characters/s instead of firing all at once.
+/// Match vocal directions and mid-line expression shifts to spoken characters, ignoring the tags themselves.
 #[derive(Default)]
 struct VocalTrack {
-    cues: VecDeque<(usize, &'static str)>,
+    cues: VecDeque<(usize, TimedCue)>,
     index: usize,
     spoken: usize,
     in_tag: bool,
@@ -145,7 +150,8 @@ struct VocalTrack {
 impl VocalTrack {
     fn new(tagged: &str) -> Self {
         let cues = crate::script::performance(tagged).1.into_iter().filter_map(|cue| match cue {
-            crate::script::Cue::Vocal(name, pos) => Some((pos, name)),
+            crate::script::Cue::Vocal(name, pos) => Some((pos, TimedCue::Gesture(name))),
+            crate::script::Cue::Expression(emo, pos) => Some((pos, TimedCue::Expression(emo))),
             _ => None,
         }).collect();
         Self { cues, ..Self::default() }
@@ -176,10 +182,10 @@ impl VocalTrack {
 }
 
 impl SpeechFrames {
-    pub(crate) fn next_gesture(&self, now: Instant) -> Option<&'static str> {
+    pub(crate) fn next_cue(&self, now: Instant) -> Option<TimedCue> {
         let mut queue = self.1.lock().unwrap();
         if queue.front()?.0 > now { return None; }
-        queue.pop_front().map(|(_, name)| name)
+        queue.pop_front().map(|(_, cue)| cue)
     }
 
     pub(crate) fn current_seq(&self) -> usize {
@@ -834,9 +840,9 @@ mod tests {
         frames.push(start, FRAME, Viseme::NEUTRAL);
         vocals.advance(&[("hi".into(), 1.0)], 1.01);
         vocals.schedule(&frames, vocals.spoken, FRAME);
-        assert_eq!(frames.next_gesture(start), None);
-        assert_eq!(frames.next_gesture(start + Duration::from_millis(1010)), Some("laugh"));
-        assert_eq!(frames.next_gesture(start + Duration::from_secs(2)), None);
+        assert_eq!(frames.next_cue(start), None);
+        assert_eq!(frames.next_cue(start + Duration::from_millis(1010)), Some(TimedCue::Gesture("laugh")));
+        assert_eq!(frames.next_cue(start + Duration::from_secs(2)), None);
     }
 
     #[test]

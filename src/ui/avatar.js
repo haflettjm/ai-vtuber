@@ -13,17 +13,68 @@ renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(29, 1, 0.01, 100);
 const controls = studio ? new OrbitControls(camera, canvas) : null;
-const key = new THREE.DirectionalLight(0xfff4ed, 2.1);
-key.position.set(-2, 3, 4);
-const rim = new THREE.DirectionalLight(0xc3deff, 1.6);
+const key = new THREE.DirectionalLight(0xfff4ed, 1.25);
+key.position.set(-1.8, 2.6, 3.8);
+const rim = new THREE.DirectionalLight(0xc3deff, 0.7);
 rim.position.set(2, 2, -3);
-scene.add(key, rim, new THREE.HemisphereLight(0xffffff, 0xdbdbea, 1.65));
+scene.add(key, rim, new THREE.HemisphereLight(0xffffff, 0xdbdbea, 0.92));
 const gaze = new THREE.Object3D();
 scene.add(gaze);
-let vrm, mixer, modelName, height, head, floor, facing;
+let vrm, modelName, height, head, floor, facing;
 const presets = { bust: 0.38, half: 0.76, full: 1.13 };
 let preset = new URLSearchParams(location.search).get('cam');
 if (!Object.hasOwn(presets, preset)) preset = 'half';
+
+const tuning = { spring_stiffness: 1, talk_amplitude: 1, gesture_amplitude: 1, idle_sway: 1 };
+const tuningPresets = {
+  calm: { spring_stiffness: 0.7, talk_amplitude: 0.65, gesture_amplitude: 0.75, idle_sway: 0.75 },
+  balanced: { spring_stiffness: 1, talk_amplitude: 1, gesture_amplitude: 1, idle_sway: 1 },
+  lively: { spring_stiffness: 1.25, talk_amplitude: 1.35, gesture_amplitude: 1.25, idle_sway: 1.2 },
+  snappy: { spring_stiffness: 1.6, talk_amplitude: 1.25, gesture_amplitude: 1.2, idle_sway: 1 },
+};
+let tunePostTimer = null;
+function applyTuning(data) {
+  if (!data) return;
+  if (Number.isFinite(data.spring_stiffness)) tuning.spring_stiffness = clamp(data.spring_stiffness, .35, 2.5);
+  if (Number.isFinite(data.talk_amplitude)) tuning.talk_amplitude = clamp(data.talk_amplitude, 0, 2.2);
+  if (Number.isFinite(data.gesture_amplitude)) tuning.gesture_amplitude = clamp(data.gesture_amplitude, .2, 2);
+  if (Number.isFinite(data.idle_sway)) tuning.idle_sway = clamp(data.idle_sway, 0, 2);
+  if (!studio) return;
+  const map = [
+    ['tune-spring', 'val-spring', tuning.spring_stiffness],
+    ['tune-talk', 'val-talk', tuning.talk_amplitude],
+    ['tune-gesture', 'val-gesture', tuning.gesture_amplitude],
+    ['tune-sway', 'val-sway', tuning.idle_sway],
+  ];
+  for (const [inId, outId, val] of map) {
+    const inp = $(inId);
+    const out = $(outId);
+    if (inp) inp.value = String(val);
+    if (out) out.textContent = `${val.toFixed(2)}x`;
+  }
+  const presetsEl = $('tune-presets');
+  if (presetsEl) {
+    for (const btn of presetsEl.children) {
+      const p = tuningPresets[btn.textContent];
+      const match = p && Math.abs(p.spring_stiffness - tuning.spring_stiffness) < .03
+        && Math.abs(p.talk_amplitude - tuning.talk_amplitude) < .03
+        && Math.abs(p.gesture_amplitude - tuning.gesture_amplitude) < .03
+        && Math.abs(p.idle_sway - tuning.idle_sway) < .03;
+      btn.setAttribute('aria-pressed', Boolean(match));
+    }
+  }
+}
+function pushTuning(patch) {
+  applyTuning(patch);
+  clearTimeout(tunePostTimer);
+  tunePostTimer = setTimeout(() => {
+    fetch('/avatar/tuning', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-vtuber': '1' },
+      body: JSON.stringify(tuning),
+    }).catch(() => {});
+  }, 80);
+}
 
 function frame(name) {
   preset = name;
@@ -48,13 +99,125 @@ const resize = new ResizeObserver(() => {
 });
 resize.observe(canvas);
 
-// Only animate normalized bones. Keep the mixer pose separate so additive offsets never accumulate.
+// Only animate normalized bones. Accumulate targets per frame and advance a critically-damped
+// 2nd-order spring so switching poses, gestures, or speech phrases never snaps or jerks.
 const bones = new Map();
 const delta = new THREE.Quaternion(), angles = new THREE.Euler();
+const frameTargets = new Map();
+const springPose = new Map();
+const hipsTarget = { x: 0, y: 0, z: 0 };
+const hipsSpring = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0 };
+
 function rotate(name, x, y, z) {
-  const bone = bones.get(name)?.node;
-  // VRM 0 faces -Z before rotateVRM0; its normalized bones still use that local basis.
-  if (bone) bone.quaternion.multiply(delta.setFromEuler(angles.set(x * facing, y, z * facing, 'ZXY')));
+  let tgt = frameTargets.get(name);
+  if (!tgt) {
+    tgt = { x: 0, y: 0, z: 0 };
+    frameTargets.set(name, tgt);
+  }
+  tgt.x += x;
+  tgt.y += y;
+  tgt.z += z;
+}
+function addHipsOffset(x, y, z) {
+  hipsTarget.x += x;
+  hipsTarget.y += y;
+  hipsTarget.z += z;
+}
+function stepSpring1D(val, vel, target, omega, dt) {
+  const f = 1 + 2 * dt * omega;
+  const oo = omega * omega;
+  const hoo = dt * oo;
+  const hhoo = dt * hoo;
+  const detInv = 1 / (f + hhoo);
+  const nextVal = (f * val + dt * vel + hhoo * target) * detInv;
+  const nextVel = (vel + hoo * (target - val)) * detInv;
+  return [nextVal, nextVel];
+}
+function boneOmega(name) {
+  if (name === 'head' || name === 'neck') return 9.5;
+  if (name.includes('Thumb') || name.includes('Index') || name.includes('Middle') || name.includes('Ring') || name.includes('Little')) return 11;
+  if (name.includes('Arm') || name.includes('Hand') || name.includes('Shoulder')) return 7.2;
+  return 6.2;
+}
+const clipQ = new THREE.Quaternion(), clipP = new THREE.Vector3();
+const vrmaRaw = new Map(), vrmaLibrary = new Map(), clipLayers = [];
+function stepClips(dt) {
+  for (let i = clipLayers.length - 1; i >= 0; i--) {
+    const layer = clipLayers[i];
+    layer.elapsed += dt;
+    if (layer.stopping) {
+      layer.weight = Math.max(0, layer.weight - dt / .32);
+      if (layer.weight <= .001) clipLayers.splice(i, 1);
+    } else if (layer.loop) {
+      layer.weight = Math.min(1, layer.weight + dt / .3);
+    } else {
+      const dur = layer.compiled.duration;
+      if (layer.elapsed >= dur) {
+        clipLayers.splice(i, 1);
+        if (studio && clipLayers.length === 0) {
+          highlight('emotes', '');
+          $('stop').hidden = true;
+        }
+      } else {
+        const fadeIn = Math.min(.3, dur * .22);
+        const fadeOut = Math.min(.42, dur * .26);
+        layer.weight = smoothstep(layer.elapsed, 0, fadeIn) * smoothstep(dur - layer.elapsed, 0, fadeOut);
+      }
+    }
+  }
+}
+function applySpringRig(dt) {
+  for (const name of bones.keys()) {
+    const tgt = frameTargets.get(name) ?? { x: 0, y: 0, z: 0 };
+    let st = springPose.get(name);
+    if (!st) {
+      st = { x: tgt.x, y: tgt.y, z: tgt.z, vx: 0, vy: 0, vz: 0 };
+      springPose.set(name, st);
+    } else {
+      const w = boneOmega(name) * tuning.spring_stiffness;
+      [st.x, st.vx] = stepSpring1D(st.x, st.vx, tgt.x, w, dt);
+      [st.y, st.vy] = stepSpring1D(st.y, st.vy, tgt.y, w, dt);
+      [st.z, st.vz] = stepSpring1D(st.z, st.vz, tgt.z, w, dt);
+    }
+    const bone = bones.get(name)?.node;
+    if (bone) bone.quaternion.multiply(delta.setFromEuler(angles.set(st.x * facing, st.y, st.z * facing, 'ZXY')));
+  }
+  const hips = bones.get('hips')?.node;
+  if (hips) {
+    const hw = 6.2 * tuning.spring_stiffness;
+    const hwy = 6.8 * tuning.spring_stiffness;
+    [hipsSpring.x, hipsSpring.vx] = stepSpring1D(hipsSpring.x, hipsSpring.vx, hipsTarget.x, hw, dt);
+    [hipsSpring.y, hipsSpring.vy] = stepSpring1D(hipsSpring.y, hipsSpring.vy, hipsTarget.y, hwy, dt);
+    [hipsSpring.z, hipsSpring.vz] = stepSpring1D(hipsSpring.z, hipsSpring.vz, hipsTarget.z, hw, dt);
+    hips.position.x += hipsSpring.x;
+    hips.position.y += hipsSpring.y;
+    hips.position.z += hipsSpring.z;
+  }
+  for (const layer of clipLayers) {
+    if (layer.weight <= .001) continue;
+    const effW = clamp(layer.weight * (layer.loop ? 1 : Math.min(1.15, tuning.gesture_amplitude)), 0, 1);
+    const dur = layer.compiled.duration;
+    const sampleT = layer.loop ? (layer.elapsed % dur) : Math.min(layer.elapsed, dur);
+    for (const [boneKey, interp] of layer.compiled.rotTracks) {
+      const bone = bones.get(boneKey)?.node;
+      if (!bone) continue;
+      const arr = interp.evaluate(sampleT);
+      clipQ.set(arr[0], arr[1], arr[2], arr[3]).normalize();
+      bone.quaternion.slerp(clipQ, effW);
+      if (speaking && boneKey === 'head') {
+        bone.quaternion.multiply(delta.setFromEuler(angles.set(headDelta[1] * .45 * effW * facing, headDelta[0] * .45 * effW, headDelta[2] * .45 * effW * facing, 'ZXY')));
+      }
+    }
+    if (layer.compiled.hipsTrack && hips) {
+      const hp = layer.compiled.hipsTrack.evaluate(sampleT);
+      clipP.set(hp[0], hp[1], hp[2]);
+      hips.position.lerp(clipP, effW);
+    }
+  }
+}
+function resetFrameTargets() {
+  for (const tgt of frameTargets.values()) tgt.x = tgt.y = tgt.z = 0;
+  hipsTarget.x = hipsTarget.y = hipsTarget.z = 0;
 }
 function restorePose() {
   for (const { node, q, p } of bones.values()) {
@@ -62,17 +225,8 @@ function restorePose() {
     node.position.copy(p);
   }
 }
-function basePose(dt) {
+function basePose() {
   restorePose();
-  if (!mixer) return;
-  mixer.update(dt);
-  rememberPose();
-}
-function rememberPose() {
-  for (const { node, q, p } of bones.values()) {
-    q.copy(node.quaternion);
-    p.copy(node.position);
-  }
 }
 const ARKIT_52 = [
   'eyeBlinkLeft', 'eyeLookDownLeft', 'eyeLookInLeft', 'eyeLookOutLeft', 'eyeLookUpLeft', 'eyeSquintLeft', 'eyeWideLeft',
@@ -146,9 +300,22 @@ function updateFaceState(t, dt) {
   const manager = vrm.expressionManager;
   if (t > blinkAt + .155) blinkAt = t + 2 + Math.random() * 4;
   const blink = t < blinkAt ? 0 : sin((t - blinkAt) * PI / .155);
-  eyeClose = Math.max(blink, squint);
+  let clipBlink = 0;
+  const clipExpr = { happy: 0, sad: 0, relaxed: 0, angry: 0, surprised: 0 };
+  for (const layer of clipLayers) {
+    if (layer.weight <= .001) continue;
+    const effW = clamp(layer.weight * (layer.loop ? 1 : Math.min(1.15, tuning.gesture_amplitude)), 0, 1);
+    const dur = layer.compiled.duration;
+    const sampleT = layer.loop ? (layer.elapsed % dur) : Math.min(layer.elapsed, dur);
+    for (const [presetName, interp] of layer.compiled.exprTracks) {
+      const val = clamp(interp.evaluate(sampleT)[0], 0, 1) * effW;
+      if (presetName === 'blink') clipBlink = Math.max(clipBlink, val);
+      else if (Object.hasOwn(clipExpr, presetName)) clipExpr[presetName] = Math.max(clipExpr[presetName], val);
+    }
+  }
+  eyeClose = Math.max(blink, squint, clipBlink);
   const inAfterglow = !speaking && t < afterglowUntil;
-  const restScale = (!speaking && !inAfterglow) ? .22 : 1;
+  const restScale = (!speaking && !inAfterglow && emotion === 'neutral') ? .65 : 1;
   const bargeFlash = t < bargeFlashUntil ? clamp((bargeFlashUntil - t) / .45, 0, 1) : 0;
 
   for (let i = 0; i < 52; i++) {
@@ -164,42 +331,37 @@ function updateFaceState(t, dt) {
   }
 
   for (const channel in affect) {
-    let target = (emotions[emotion][channel] ?? 0) * restScale;
-    if (channel === 'happy') target += smile + .14 * Math.max(0, valence) + neuroEm[3] * .55;
-    if (channel === 'sad') target += .14 * Math.max(0, -valence) + neuroEm[5] * .55;
-    if (channel === 'angry') target += neuroEm[0] * .55;
-    if (channel === 'surprised') target += surprise + neuroEm[6] * .6 + bargeFlash * .65;
-    affect[channel] = damp(affect[channel], Math.min(1, target), 8, dt);
+    let target = Math.max((emotions[emotion][channel] ?? 0) * restScale, clipExpr[channel] ?? 0);
+    const emGain = emotion === 'neutral' ? .85 : .55;
+    if (channel === 'happy') target += smile + .16 * Math.max(0, valence) + neuroEm[3] * emGain;
+    if (channel === 'sad') target += .16 * Math.max(0, -valence) + neuroEm[5] * emGain;
+    if (channel === 'angry') target += neuroEm[0] * emGain;
+    if (channel === 'surprised') target += surprise + neuroEm[6] * emGain + bargeFlash * .65;
+    affect[channel] = damp(affect[channel], Math.min(1, target), 9, dt);
   }
   for (const vowel in mouth) {
     const tgt = vowel === viseme ? weight : 0;
     mouth[vowel] = damp(mouth[vowel], tgt, tgt > mouth[vowel] ? 48 : 34, dt);
   }
 
-  if ((rigTier === 'vroid-fcl' || rigTier === 'arkit52') && !mixer) {
-    // Zero presets before vrm.update(dt); applyDirectMorphs() writes raw morphs right after vrm.update(dt).
+  if (rigTier === 'vroid-fcl' || rigTier === 'arkit52') {
     for (const c of ['happy', 'sad', 'relaxed', 'angry', 'surprised', 'blink', 'aa', 'ih', 'ou', 'ee', 'oh']) {
       manager?.setValue(c, 0);
     }
     return;
   }
 
-  if (!mixer || squint) manager?.setValue('blink', eyeClose);
+  manager?.setValue('blink', eyeClose);
   const mouthOpen = Math.max(mouth.aa, mouth.oh, mouth.ee, mouth.ih, mouth.ou, weight);
   const mouthDuck = clamp(1 - .42 * mouthOpen, 0, 1);
   for (const channel in affect) {
-    if (!mixer || speaking) {
-      const v = (channel === 'happy' || channel === 'sad' || channel === 'angry') ? affect[channel] * mouthDuck : affect[channel];
-      manager?.setValue(channel, v);
-    }
+    const v = (channel === 'happy' || channel === 'sad' || channel === 'angry') ? affect[channel] * mouthDuck : affect[channel];
+    manager?.setValue(channel, v);
   }
-  for (const vowel in mouth) {
-    if (!mixer || speaking) manager?.setValue(vowel, mouth[vowel]);
-  }
+  for (const vowel in mouth) manager?.setValue(vowel, mouth[vowel]);
 }
 
 function applyDirectMorphs() {
-  if (mixer) return;
   if (rigTier === 'vroid-fcl') {
     const m = name => morphState[ARKIT_IDX[name]];
     const rawJaw = Math.max(m('jawOpen') * 1.85, weight * 1.15) * (1 - m('mouthClose') * .65);
@@ -209,22 +371,23 @@ function applyDirectMorphs() {
     const isTeasing = emotion === 'teasing';
     const isAnnoyed = emotion === 'annoyed' || emotion === 'angry';
     const isShy = emotion === 'shy';
+    const isLaughing = active.has('laugh') || active.has('laugh_hard');
 
     setRawMorph('Fcl_EYE_Close_L', isTeasing ? Math.max(eyeClose, .18) : isAnnoyed ? Math.max(eyeClose, .16) : eyeClose);
     setRawMorph('Fcl_EYE_Close_R', isAnnoyed ? Math.max(eyeClose, .16) : eyeClose);
-    setRawMorph('Fcl_EYE_Fun', (isTeasing ? .72 : affect.happy * .35) * blinkDuck);
-    setRawMorph('Fcl_EYE_Joy_L', Math.max(affect.happy * .75, m('cheekSquintLeft') * 1.3) * blinkDuck);
-    setRawMorph('Fcl_EYE_Joy_R', Math.max(affect.happy * .75, m('cheekSquintRight') * 1.3) * blinkDuck);
-    setRawMorph('Fcl_EYE_Angry', Math.max(affect.angry * .85, isAnnoyed ? .55 : 0));
-    setRawMorph('Fcl_EYE_Sorrow', Math.max(affect.sad * .85, isShy ? .45 : 0));
-    setRawMorph('Fcl_EYE_Surprised', Math.max(affect.surprised, m('eyeWideLeft') * 1.2, m('eyeWideRight') * 1.2) * blinkDuck);
-    setRawMorph('Fcl_EYE_Spread', affect.surprised * .65 * blinkDuck);
+    setRawMorph('Fcl_EYE_Fun', (isTeasing ? .75 : Math.max(affect.happy * .65, affect.relaxed * .45)) * blinkDuck);
+    setRawMorph('Fcl_EYE_Joy_L', Math.max(isLaughing ? affect.happy * .75 : affect.happy * .32, affect.relaxed * .45, m('cheekSquintLeft') * .8) * blinkDuck);
+    setRawMorph('Fcl_EYE_Joy_R', Math.max(isLaughing ? affect.happy * .75 : affect.happy * .32, affect.relaxed * .45, m('cheekSquintRight') * .8) * blinkDuck);
+    setRawMorph('Fcl_EYE_Angry', Math.max(affect.angry * .92, isAnnoyed ? .65 : 0));
+    setRawMorph('Fcl_EYE_Sorrow', Math.max(affect.sad * .92, isShy ? .55 : 0));
+    setRawMorph('Fcl_EYE_Surprised', Math.max(affect.surprised * .95, m('eyeWideLeft') * 1.2, m('eyeWideRight') * 1.2) * blinkDuck);
+    setRawMorph('Fcl_EYE_Spread', affect.surprised * .68 * blinkDuck);
 
-    setRawMorph('Fcl_BRW_Surprised', Math.max(affect.surprised, m('browInnerUp') * 1.1, (m('browOuterUpLeft') + m('browOuterUpRight')) * .65));
-    setRawMorph('Fcl_BRW_Angry', Math.max(affect.angry, (m('browDownLeft') + m('browDownRight')) * .7, isAnnoyed ? .45 : 0));
-    setRawMorph('Fcl_BRW_Sorrow', Math.max(affect.sad, neuroEm[2] * .7, m('browInnerUp') * .5 * (1 - affect.surprised)));
-    setRawMorph('Fcl_BRW_Fun', Math.max(affect.happy * .7, isTeasing ? .65 : 0));
-    setRawMorph('Fcl_BRW_Joy', affect.happy * .45);
+    setRawMorph('Fcl_BRW_Surprised', Math.max(affect.surprised * .95, m('browInnerUp') * 1.1, (m('browOuterUpLeft') + m('browOuterUpRight')) * .65));
+    setRawMorph('Fcl_BRW_Angry', Math.max(affect.angry * .95, (m('browDownLeft') + m('browDownRight')) * .7, isAnnoyed ? .6 : 0));
+    setRawMorph('Fcl_BRW_Sorrow', Math.max(affect.sad * .95, neuroEm[2] * .7, m('browInnerUp') * .5 * (1 - affect.surprised)));
+    setRawMorph('Fcl_BRW_Fun', Math.max(affect.happy * .75, affect.relaxed * .42, isTeasing ? .72 : 0));
+    setRawMorph('Fcl_BRW_Joy', affect.happy * .55);
 
     const aW = clamp(Math.max(mouth.aa, jaw * .92 * (1 - m('mouthPucker') * .45)), 0, 1);
     const iW = clamp(Math.max(mouth.ih, (m('mouthStretchLeft') + m('mouthStretchRight')) * .65), 0, 1);
@@ -237,15 +400,15 @@ function applyDirectMorphs() {
     setRawMorph('Fcl_MTH_E', eW);
     setRawMorph('Fcl_MTH_O', oW);
     setRawMorph('Fcl_MTH_Large', clamp((jaw - .38) * 1.2, 0, .85));
-    setRawMorph('Fcl_MTH_Small', m('mouthClose') * .55);
-    setRawMorph('Fcl_MTH_Fun', Math.max(affect.happy * .6, isTeasing ? .5 : 0, (m('mouthSmileLeft') + m('mouthSmileRight')) * .6) * openDuck);
-    setRawMorph('Fcl_MTH_Joy', affect.happy * .45 * openDuck);
-    setRawMorph('Fcl_MTH_SkinFung_L', isTeasing ? .55 * openDuck : 0);
+    setRawMorph('Fcl_MTH_Small', Math.max(m('mouthClose') * .55, isShy ? .45 * openDuck : 0));
+    setRawMorph('Fcl_MTH_Fun', Math.max(affect.happy * .7, isTeasing ? .6 : 0, (m('mouthSmileLeft') + m('mouthSmileRight')) * .6) * openDuck);
+    setRawMorph('Fcl_MTH_Joy', affect.happy * .58 * openDuck);
+    setRawMorph('Fcl_MTH_SkinFung_L', isTeasing ? .65 * openDuck : 0);
     setRawMorph('Fcl_MTH_Up', (m('mouthSmileLeft') + m('mouthSmileRight')) * .45 * openDuck);
-    setRawMorph('Fcl_MTH_Down', Math.max(affect.sad * .6, (m('mouthFrownLeft') + m('mouthFrownRight')) * .65) * openDuck);
-    setRawMorph('Fcl_MTH_Angry', Math.max(affect.angry * .6, (m('mouthPressLeft') + m('mouthPressRight')) * .5) * openDuck);
-    setRawMorph('Fcl_MTH_Sorrow', affect.sad * .45 * openDuck);
-    setRawMorph('Fcl_MTH_Surprised', affect.surprised * .45 * openDuck);
+    setRawMorph('Fcl_MTH_Down', Math.max(affect.sad * .7, (m('mouthFrownLeft') + m('mouthFrownRight')) * .65) * openDuck);
+    setRawMorph('Fcl_MTH_Angry', Math.max(affect.angry * .72, (m('mouthPressLeft') + m('mouthPressRight')) * .5) * openDuck);
+    setRawMorph('Fcl_MTH_Sorrow', affect.sad * .75 * openDuck);
+    setRawMorph('Fcl_MTH_Surprised', affect.surprised * .55 * openDuck);
   } else if (rigTier === 'arkit52') {
     for (let i = 0; i < 52; i++) {
       const n = ARKIT_52[i];
@@ -270,7 +433,6 @@ const handFingers = {
 };
 
 function animateFingers(t, dt) {
-  if (mixer) return;
   const fNames = ['Index', 'Middle', 'Ring', 'Little'];
   for (const side of ['left', 'right']) {
     const sign = side === 'left' ? -1 : 1;
@@ -314,27 +476,27 @@ function hipsAndLegs(t, dt, breath, sway) {
     nextStanceAt = t + 3.5 + Math.random() * 3.0;
     stanceTarget = (stanceTarget >= 0 ? -1 : 1) * (.48 + Math.random() * .42);
   }
+  const swayAmp = tuning.idle_sway;
   const attBias = (emotion === 'teasing' || emotion === 'annoyed') ? 1.15 : 1;
-  stance = damp(stance, clamp(stanceTarget * attBias, -1, 1), speaking ? 3.5 : 2.1, dt);
-  const bounceTgt = -.008 * pulse + .005 * affect.happy * sin(t * 5.2);
+  stance = damp(stance, clamp(stanceTarget * attBias * swayAmp, -1, 1), speaking ? 3.5 : 2.1, dt);
+  const bounceTgt = (-.008 * pulse + .005 * affect.happy * sin(t * 5.2)) * Math.max(.35, swayAmp);
   hipBounce = damp(hipBounce, bounceTgt, 12, dt);
 
-  const hips = bones.get('hips')?.node;
-  if (hips) {
-    hips.position.x += facing * height * (.046 * stance + .012 * sway);
-    hips.position.y += height * (-.011 * Math.abs(stance) + .004 * breath + hipBounce);
-    hips.position.z += facing * height * (.014 * listen - .01 * affect.surprised);
-  }
-  const pelvisRoll = -.095 * stance - .025 * sway;
-  const pelvisYaw = .11 * stance + .035 * sin(t * .7);
-  const pelvisPitch = .035 * listen - .02 * Math.abs(stance);
+  addHipsOffset(
+    facing * height * (.042 * stance + .01 * sway * swayAmp),
+    height * (-.01 * Math.abs(stance) + .004 * breath * swayAmp + hipBounce),
+    facing * height * (.012 * listen - .008 * affect.surprised),
+  );
+  const pelvisRoll = -.085 * stance - .022 * sway * swayAmp;
+  const pelvisYaw = .10 * stance + .03 * sin(t * .7) * swayAmp;
+  const pelvisPitch = .03 * listen - .02 * Math.abs(stance);
   rotate('hips', pelvisPitch, pelvisYaw, pelvisRoll);
 
-  const legZ = -.095 * stance - .024 * sway;
+  const legZ = -.085 * stance - .022 * sway * swayAmp;
   for (const side of ['left', 'right']) {
     const sign = side === 'left' ? -1 : 1;
     const free = clamp(-sign * stance, 0, 1);
-    const knee = .06 + .22 * free + Math.max(0, -hipBounce * 6);
+    const knee = .05 + .20 * free + Math.max(0, -hipBounce * 5);
     rotate(side + 'UpperLeg', -knee, -pelvisYaw * .45, legZ - pelvisRoll * .85);
     rotate(side + 'LowerLeg', 1.85 * knee, 0, 0);
     rotate(side + 'Foot', -.85 * knee, pelvisYaw * .3, -legZ + pelvisRoll * .85);
@@ -356,25 +518,26 @@ function idle(t, dt) {
   gaze.position.y = damp(gaze.position.y, head.y + height * y, 24, dt);
   gaze.position.z = camera.position.z;
   gaze.updateMatrixWorld();
-  if (mixer) return;
-  const breath = sin(t * 1.9) + .25 * sin(t * 3.5);
-  const sway = sin(t * .92);
+  const swayAmp = tuning.idle_sway;
+  const breath = (sin(t * 1.9) + .25 * sin(t * 3.5)) * swayAmp;
+  const sway = sin(t * .92) * swayAmp;
   hipsAndLegs(t, dt, breath, sway);
-  rotate('spine', -.018 * breath + .075 * listen, .042 * sin(t * .67) - .03 * sway, .045 * stance + .028 * sway);
-  rotate('chest', -.026 * breath, .024 * sin(t * .53), .04 * stance - .015 * sway);
-  rotate('upperChest', -.022 * breath, -.02 * stance, .035 * stance);
-  rotate('neck', -.11 * lookY + .035 * sin(t * 1.1), .15 * lookX, .018 * sin(t * .77));
-  rotate('head', .045 * sin(t * 1.25) - .18 * lookY, .21 * lookX + .035 * sin(t * .61), .04 * sin(t * .9) + .13 * listen - .19 * ponder - .04 * stance);
+  rotate('spine', -.016 * breath + .065 * listen, (.038 * sin(t * .67) - .025 * sway) * swayAmp, .042 * stance + .024 * sway);
+  rotate('chest', -.022 * breath, .022 * sin(t * .53) * swayAmp, .036 * stance - .012 * sway);
+  rotate('upperChest', -.018 * breath, -.018 * stance, .03 * stance);
+  rotate('neck', -.10 * lookY + .03 * sin(t * 1.1) * swayAmp, .14 * lookX, .015 * sin(t * .77) * swayAmp);
+  rotate('head', .04 * sin(t * 1.25) * swayAmp - .16 * lookY, .19 * lookX + .03 * sin(t * .61) * swayAmp, .035 * sin(t * .9) * swayAmp + .12 * listen - .18 * ponder - .04 * stance);
   for (const side of ['left', 'right']) {
     const sign = side === 'left' ? -1 : 1;
-    const armShift = side === 'right' ? ponder * .48 : 0;
-    rotate(side + 'Shoulder', 0, 0, -sign * (.045 + .02 * breath));
-    rotate(side + 'UpperArm', .08 + armShift * .25, sign * (.18 + .05 * sway + armShift * .65), sign * (1.20 + .035 * breath - armShift * .22));
-    rotate(side + 'LowerArm', 0, sign * (.44 + .06 * breath + armShift * 1.1), sign * .12);
-    rotate(side + 'Hand', -.06, sign * .14, sign * .14);
+    const armShift = side === 'right' ? ponder * .32 : 0;
+    rotate(side + 'Shoulder', 0, 0, -sign * (.035 + .016 * breath));
+    // Natural relaxed arms down by her sides, never jutting forward like a zombie.
+    rotate(side + 'UpperArm', -.06, sign * (.06 + .03 * sway + armShift * .35), sign * (1.30 + .025 * breath - armShift * .22));
+    rotate(side + 'LowerArm', 0, sign * (.16 + .03 * breath + armShift * .75), -sign * .05);
+    rotate(side + 'Hand', -.04, sign * .06, sign * .06);
   }
 }
-// A phrase chooses an archetype and weight shift. Syllables accent it without pumping the jaw.
+// Smooth conversational hand poses kept below mid-chest and clear of the face.
 const hands = ['left', 'right'].map((side, i) => ({
   side, sign: i ? 1 : -1, lift: 0, bend: 0, wrist: 0, turn: 0, arch: 0,
 }));
@@ -382,70 +545,64 @@ let lead = 1, paired = false, open = false, phraseArch = 0, nextPhrase = 0;
 let lastSound = -Infinity, lastAccent = -Infinity, envelope = 0, accent = 0, pulse = 0;
 function speechMotion(t, dt) {
   const volume = speaking ? clamp(Math.max(rms * 7.5, weight), 0, 1) : 0;
-  const onset = volume > .025 && t - lastSound > .22;
+  const onset = volume > .025 && t - lastSound > .65;
   if (volume > .025) lastSound = t;
   if (volume > .025 && (onset || t >= nextPhrase)) {
     lead = -lead;
-    let nextArch = Math.floor(Math.random() * 6);
-    if (nextArch === phraseArch) nextArch = (nextArch + 1 + Math.floor(Math.random() * 4)) % 6;
-    phraseArch = nextArch;
-    paired = phraseArch === 3 || phraseArch === 5 || (!paired && Math.random() < .35 + .35 * energy);
-    open = phraseArch === 0 || phraseArch === 3 || Math.random() < .6;
-    if (Math.random() < .55) stanceTarget = lead * (.55 + Math.random() * .35);
-    nextPhrase = t + 1.05 + Math.random() * .95 - .45 * energy;
+    phraseArch = (phraseArch + 1) % 4;
+    paired = phraseArch === 2 || phraseArch === 3;
+    open = phraseArch === 0 || phraseArch === 2;
+    if (Math.random() < .65) stanceTarget = lead * (.5 + Math.random() * .35);
+    nextPhrase = t + 2.4 + Math.random() * 1.4 - .5 * energy;
   }
-  if (volume > envelope + .12 && t - lastAccent > .38 - .15 * energy) {
+  if (volume > envelope + .14 && t - lastAccent > .48 - .15 * energy) {
     accent = volume;
     lastAccent = t;
   }
-  envelope = damp(envelope, volume, volume > envelope ? 14 : 6, dt);
-  pulse = damp(pulse, accent, 14, dt);
+  envelope = damp(envelope, volume, volume > envelope ? 12 : 5, dt);
+  pulse = damp(pulse, accent, 12, dt);
   accent = damp(accent, 0, 5, dt);
-  const voice = speaking ? 1 - smoothstep(t - lastSound, .18, .65) : 0;
-  const emphasis = (.5 + energy * .5) * (envelope * .45 + pulse);
-  const occupied = mixer || active.has('shrug') || active.has('bow');
+  const voice = speaking ? 1 - smoothstep(t - lastSound, .25, .85) : 0;
+  const emphasis = (.45 + energy * .55) * (envelope * .45 + pulse);
+  const talkAmp = tuning.talk_amplitude;
+  const occupied = active.has('shrug') || active.has('bow');
   for (const hand of hands) {
     const { side, sign } = hand;
     hand.arch = phraseArch;
-    const busy = occupied || (sign === 1 && (active.has('wave') || active.has('point')));
-    const strength = phraseArch === 1 ? (sign === lead ? 1 : .65) : (sign === lead ? 1 : paired ? .85 : .2);
-    const target = busy ? 0 : voice * strength * (.82 + energy * .18 + emphasis * .16);
-    const speed = sign === lead ? 6.5 + energy * 3 : 5;
-    hand.lift = damp(hand.lift, target, busy ? 18 : speed, dt);
-    hand.bend = damp(hand.bend, hand.lift, busy ? 24 : 12, dt);
-    hand.wrist = damp(hand.wrist, hand.bend, busy ? 28 : 10, dt);
-    hand.turn = damp(hand.turn, open ? 1 : 0, 5, dt);
-    if (mixer || hand.wrist + hand.lift < .002) continue;
-    const { lift, bend, wrist, turn } = hand;
+    const busy = occupied || (sign === 1 && (active.has('wave') || active.has('point') || active.has('think')));
+    const strength = phraseArch === 1 ? (sign === lead ? 1 : .6) : (sign === lead ? 1 : paired ? .78 : .18);
+    const target = busy ? 0 : voice * strength * (.78 + energy * .16 + emphasis * .14) * talkAmp;
+    const speed = sign === lead ? 5.5 + energy * 2 : 4.5;
+    hand.lift = damp(hand.lift, target, busy ? 12 : speed, dt);
+    hand.bend = damp(hand.bend, hand.lift, busy ? 14 : 9, dt);
+    hand.wrist = damp(hand.wrist, hand.bend, busy ? 16 : 8, dt);
+    hand.turn = damp(hand.turn, open ? 1 : 0, 4, dt);
+    if (hand.wrist + hand.lift < .002) continue;
+    const lift = clamp(hand.lift, 0, 1.35);
+    const bend = clamp(hand.bend, 0, 1.25);
+    const wrist = clamp(hand.wrist, 0, 1.25);
+    const turn = hand.turn;
     const isOffHip = phraseArch === 1 && sign !== lead;
     if (isOffHip) {
-      rotate(side + 'Shoulder', 0, 0, -sign * .08 * lift);
-      rotate(side + 'UpperArm', -.1 * lift, -sign * .15 * lift, -sign * .28 * lift);
-      rotate(side + 'LowerArm', 0, sign * 1.65 * bend, sign * .35 * bend);
-      rotate(side + 'Hand', .22 * wrist, -sign * .25 * wrist, -sign * .3 * wrist);
-    } else if (phraseArch === 2 && sign === lead) {
-      rotate(side + 'Shoulder', 0, sign * .14 * lift, -sign * .16 * lift);
-      rotate(side + 'UpperArm', .18 * lift, sign * (.85 + .15 * emphasis) * lift, -sign * .26 * lift);
-      rotate(side + 'LowerArm', 0, sign * (1.1 + .25 * emphasis) * bend, -sign * .18 * bend);
-      rotate(side + 'Hand', -.32 * wrist, sign * .18 * wrist, -sign * .28 * emphasis * wrist);
-    } else if (phraseArch === 4 && sign === lead) {
-      rotate(side + 'Shoulder', 0, sign * .1 * lift, -sign * .12 * lift);
-      rotate(side + 'UpperArm', .35 * lift, sign * .55 * lift, -sign * .15 * lift);
-      rotate(side + 'LowerArm', 0, sign * (1.85 + .15 * emphasis) * bend, sign * .32 * bend);
-      rotate(side + 'Hand', -.45 * wrist, -sign * .2 * wrist, sign * .22 * wrist);
+      rotate(side + 'Shoulder', 0, 0, -sign * .05 * lift);
+      rotate(side + 'UpperArm', -.05 * lift, -sign * .10 * lift, -sign * .22 * lift);
+      rotate(side + 'LowerArm', 0, sign * clamp(.72 * bend, 0, .92), -sign * .12 * bend);
+      rotate(side + 'Hand', .14 * wrist, -sign * .15 * wrist, -sign * .18 * wrist);
     } else {
-      const wide = phraseArch === 3 ? 1.35 : phraseArch === 5 ? 1.2 : 1;
-      rotate(side + 'Shoulder', 0, sign * .11 * lift, -sign * .12 * lift);
-      rotate(side + 'UpperArm', (.45 - .45 * turn) * lift, sign * (.38 * wide) * lift, -sign * (.22 + .18 * turn) * wide * lift);
-      rotate(side + 'LowerArm', 0, sign * (1.42 + .26 * emphasis) * bend, -sign * (.28 * wide) * bend);
-      rotate(side + 'Hand', -(.62 + .85 * turn) * wrist, sign * .3 * wrist, sign * (.26 - .5 * emphasis) * wrist);
+      // Keep elbows low and slightly outward (-sign on Z) so hands gesture at waist/rib height, never near mouth.
+      const wide = phraseArch === 2 ? 1.25 : 1.0;
+      rotate(side + 'Shoulder', 0, sign * .07 * lift, -sign * .08 * lift);
+      rotate(side + 'UpperArm', (.28 - .24 * turn) * lift, sign * (.24 * wide) * lift, -sign * (.16 + .10 * turn) * wide * lift);
+      rotate(side + 'LowerArm', 0, sign * clamp((.52 + .22 * emphasis) * bend, 0, .92), -sign * (.10 * wide) * bend);
+      rotate(side + 'Hand', -(.35 + .45 * turn) * wrist, sign * .22 * wrist, sign * (.18 - .32 * emphasis) * wrist);
     }
   }
-  const lean = hands[1].lift - hands[0].lift;
-  rotate('spine', .03 * envelope, .08 * lean, -.045 * lean);
-  rotate('chest', -.04 * emphasis, .05 * lean, -.02 * lean);
-  rotate('upperChest', -.03 * emphasis, .04 * lean, 0);
-  rotate('head', .095 * emphasis - .045 * envelope * valence, -.06 * lean, .055 * lean);
+  const lean = (hands[1].lift - hands[0].lift) * Math.min(1.2, Math.max(.4, talkAmp));
+  const talkHead = Math.min(1.4, talkAmp);
+  rotate('spine', .025 * envelope * talkHead, .065 * lean, -.035 * lean);
+  rotate('chest', -.03 * emphasis * talkHead, .045 * lean, -.018 * lean);
+  rotate('upperChest', -.025 * emphasis * talkHead, .035 * lean, 0);
+  rotate('head', (.08 * emphasis - .04 * envelope * valence) * talkHead, -.055 * lean, .048 * lean);
 }
 function conversation(t, dt) {
   listen = damp(listen, +listening, 6, dt);
@@ -463,14 +620,14 @@ function conversation(t, dt) {
   rotate('head', micro, 0, 0);
 }
 
-// Each gesture engages torso, shoulders, arms, and fingers; unrelated gestures can overlap.
+// Each gesture engages torso, shoulders, arms, and fingers while keeping hands clear of the face.
 const gestures = {
   wave: [1.9, (a, u) => {
     handFingers.right.override = 'splay_open';
     rotate('upperChest', -.04 * a, .08 * a, -.06 * a);
     rotate('rightShoulder', 0, 0, -.16 * a);
-    rotate('rightUpperArm', 0, .25 * a, -1.16 * a);
-    rotate('rightLowerArm', 0, -.25 * a, -1.96 * a);
+    rotate('rightUpperArm', 0, .15 * a, -1.05 * a);
+    rotate('rightLowerArm', 0, -.15 * a, -1.45 * a);
     rotate('rightHand', 0, 0, .65 * a * sin(u * 6 * PI));
   }],
   nod: [.86, (a, u) => {
@@ -487,12 +644,12 @@ const gestures = {
     rotate('hips', 0, .06 * a, -.05 * a);
     rotate('upperChest', -.06 * a, 0, .04 * a);
     rotate('head', .08 * a, 0, -.15 * a);
-    rotate('leftShoulder', 0, 0, .38 * a);
-    rotate('rightShoulder', 0, 0, -.38 * a);
-    rotate('leftUpperArm', .15 * a, -.22 * a, .2 * a);
-    rotate('rightUpperArm', .15 * a, .22 * a, -.2 * a);
-    rotate('leftLowerArm', 0, -1.2 * a, .35 * a);
-    rotate('rightLowerArm', 0, 1.2 * a, -.35 * a);
+    rotate('leftShoulder', 0, 0, .34 * a);
+    rotate('rightShoulder', 0, 0, -.34 * a);
+    rotate('leftUpperArm', .12 * a, -.16 * a, .18 * a);
+    rotate('rightUpperArm', .12 * a, .16 * a, -.18 * a);
+    rotate('leftLowerArm', 0, -.75 * a, .25 * a);
+    rotate('rightLowerArm', 0, .75 * a, -.25 * a);
   }],
   bow: [1.65, a => {
     rotate('hips', .12 * a, 0, 0);
@@ -502,10 +659,10 @@ const gestures = {
   }],
   point: [1.4, a => {
     handFingers.right.override = 'index_lead';
-    rotate('upperChest', .06 * a, -.14 * a, 0);
-    rotate('rightShoulder', 0, .14 * a, -.12 * a);
-    rotate('rightUpperArm', 0, 1.18 * a, -.86 * a);
-    rotate('rightLowerArm', 0, .25 * a, 0);
+    rotate('upperChest', .05 * a, -.12 * a, 0);
+    rotate('rightShoulder', 0, .12 * a, -.12 * a);
+    rotate('rightUpperArm', 0, .65 * a, -.65 * a);
+    rotate('rightLowerArm', 0, .35 * a, -.15 * a);
   }],
   laugh: [1.25, (a, u) => {
     smile = .8 * a;
@@ -523,9 +680,9 @@ const gestures = {
     rotate('hips', 0, -.07 * a, .06 * a);
     rotate('spine', 0, -.12 * a, 0);
     rotate('upperChest', .04 * a, -.08 * a, -.04 * a);
-    rotate('head', -.15 * a, .3 * a, -.19 * a);
-    rotate('rightUpperArm', .25 * a, .55 * a, -.18 * a);
-    rotate('rightLowerArm', 0, 1.65 * a, .28 * a);
+    rotate('head', -.10 * a, .22 * a, -.18 * a);
+    rotate('rightUpperArm', .10 * a, .28 * a, -.35 * a);
+    rotate('rightLowerArm', 0, 1.05 * a, -.22 * a);
   }],
   sigh: [1.6, (a, u) => {
     rotate('leftShoulder', 0, 0, -.2 * a);
@@ -549,9 +706,50 @@ const gestures = {
     rotate('upperChest', -.12 * a, 0, 0);
     rotate('head', -.21 * a, 0, 0);
   }],
+  stretch: [2.4, a => {
+    handFingers.left.override = 'splay_open';
+    handFingers.right.override = 'splay_open';
+    rotate('spine', -.09 * a, 0, 0);
+    rotate('chest', -.1 * a, 0, 0);
+    rotate('head', -.15 * a, 0, .08 * a);
+    rotate('leftUpperArm', -.18 * a, -.16 * a, 1.55 * a);
+    rotate('rightUpperArm', -.18 * a, .16 * a, -1.55 * a);
+  }],
+  laugh_hard: [2.0, (a, u) => {
+    smile = .9 * a;
+    squint = .72 * a;
+    const pulse = a * sin(u * PI * 10);
+    rotate('spine', .1 * a + .05 * pulse, 0, 0);
+    rotate('chest', .08 * a + .05 * pulse, 0, 0);
+    rotate('head', .06 * a + .09 * pulse, 0, .07 * a);
+  }],
+  victory: [2.0, a => {
+    smile = .85 * a;
+    handFingers.right.override = 'index_lead';
+    rotate('hips', 0, .08 * a, -.06 * a);
+    rotate('rightUpperArm', -.08 * a, .15 * a, -1.1 * a);
+    rotate('rightLowerArm', 0, .14 * a, -1.2 * a);
+  }],
+  cheer: [1.8, (a, u) => {
+    smile = .85 * a;
+    const pump = .5 - .5 * Math.cos(u * PI * 4);
+    rotate('leftUpperArm', -.08 * a, -.16 * a, (-1.05 - .35 * pump) * a);
+    rotate('rightUpperArm', -.08 * a, .16 * a, (1.05 + .35 * pump) * a);
+    rotate('leftLowerArm', 0, -.25 * a, 1.2 * a);
+    rotate('rightLowerArm', 0, .25 * a, -1.2 * a);
+  }],
+  slump: [2.1, a => {
+    rotate('spine', .2 * a, 0, 0);
+    rotate('chest', .14 * a, 0, 0);
+    rotate('head', .22 * a, 0, .06 * a);
+  }],
 };
 const active = new Map();
 function gesture(name) {
+  if (vrmaLibrary.has(name)) {
+    playVrmaEmote(name);
+    return;
+  }
   if (Object.hasOwn(gestures, name)) active.set(name, now());
 }
 function overlay(t) {
@@ -560,7 +758,10 @@ function overlay(t) {
     const [duration, apply] = gestures[name];
     const u = (t - start) / duration;
     if (u >= 1) active.delete(name);
-    else apply(smoothstep(u, 0, .24) * smoothstep(1 - u, 0, .3), u);
+    else {
+      const amp = smoothstep(u, 0, .24) * smoothstep(1 - u, 0, .3) * tuning.gesture_amplitude;
+      apply(clamp(amp, 0, 1.6), u);
+    }
   }
 }
 
@@ -611,7 +812,20 @@ events.onerror = () => {
   reset();
 };
 let lastWall = 0;
-const stale = .22;
+const stale = .95;
+function moodLabelToExpr(lbl) {
+  const s = (lbl || '').trim().toLowerCase();
+  if (/playful|cheeky|smug|sassy|sarcastic|wry|mischievous/.test(s)) return 'teasing';
+  if (/amused|happy|glad|warm|joy|cheer/.test(s)) return 'happy';
+  if (/hyped|excited|pumped|eager/.test(s)) return 'excited';
+  if (/wistful|sad|melancholy|lonely|down|hurt/.test(s)) return 'sad';
+  if (/salty|annoyed|unimpressed|skeptical|dry|deadpan/.test(s)) return 'annoyed';
+  if (/angry|mad|furious|defensive/.test(s)) return 'angry';
+  if (/curious|surprised|alert|shocked|intrigued/.test(s)) return 'surprised';
+  if (/shy|flustered|awkward/.test(s)) return 'shy';
+  if (/chill|calm|relaxed|attentive|ready/.test(s)) return 'calm';
+  return null;
+}
 function receive({ type, data, wall }) {
   switch (type) {
     case 'voice_start': listening = true; thinking = false; break;
@@ -623,6 +837,10 @@ function receive({ type, data, wall }) {
       if (data?.mood) {
         energy = clamp(data.mood.energy ?? energy, 0, 1);
         valence = clamp(data.mood.valence ?? valence, -1, 1);
+        if (!speaking && data.mood.label) {
+          const mapped = moodLabelToExpr(data.mood.label);
+          if (mapped) expression(mapped);
+        }
       }
       break;
     case 'speech_start':
@@ -655,6 +873,7 @@ function receive({ type, data, wall }) {
       break;
     }
     case 'avatar_state': command(data); break;
+    case 'avatar_tuning': applyTuning(data); break;
     case 'speech_end': stopSpeech(false); break;
     case 'speech_cancel': case 'turn_cancel': stopSpeech(true); break;
     case 'session_end': reset(); break;
@@ -666,34 +885,102 @@ function status(text, error = false) {
   $('status').textContent = text;
   $('status').classList.toggle('error', error);
 }
+function compileVrma(vrmAnim, name) {
+  const clip = createVRMAnimationClip(vrmAnim, vrm);
+  const nodeToBone = new Map();
+  for (const [boneKey, { node }] of bones) nodeToBone.set(node.name, boneKey);
+  const hipsNodeName = bones.get('hips')?.node?.name ?? '';
+  const exprNameToPreset = new Map();
+  if (vrm.expressionManager) {
+    for (const p of ['happy', 'sad', 'relaxed', 'angry', 'surprised', 'blink']) {
+      const tr = vrm.expressionManager.getExpressionTrackName(p);
+      if (tr) exprNameToPreset.set(tr, p);
+    }
+  }
+  const rotTracks = new Map();
+  const exprTracks = new Map();
+  let hipsTrack = null;
+  for (const track of clip.tracks) {
+    if (track.name.endsWith('.quaternion')) {
+      const nodeName = track.name.slice(0, -'.quaternion'.length);
+      const boneKey = nodeToBone.get(nodeName);
+      if (boneKey) rotTracks.set(boneKey, track.createInterpolant());
+    } else if (hipsNodeName && track.name === `${hipsNodeName}.position`) {
+      hipsTrack = track.createInterpolant();
+    } else if (exprNameToPreset.has(track.name)) {
+      exprTracks.set(exprNameToPreset.get(track.name), track.createInterpolant());
+    }
+  }
+  return { name, vrmAnim, duration: Math.max(.1, clip.duration), rotTracks, hipsTrack, exprTracks };
+}
 function stopClip() {
-  if (!mixer) return;
-  restorePose();
-  mixer.stopAllAction();
-  mixer.uncacheRoot(vrm.scene);
-  mixer = null;
-  vrm.humanoid.resetNormalizedPose();
-  vrm.expressionManager?.resetValues();
-  if (vrm.lookAt) vrm.lookAt.autoUpdate = true;
-  rememberPose();
-  $('stop').hidden = true;
-  status(modelName);
+  let any = false;
+  for (const layer of clipLayers) {
+    if (!layer.stopping) any = true;
+    layer.stopping = true;
+  }
+  if (!any) return;
+  if (studio) {
+    $('stop').hidden = true;
+    highlight('emotes', '');
+    status(modelName);
+  }
+}
+function playVrmaEmote(name) {
+  const compiled = vrmaLibrary.get(name);
+  if (!compiled || !vrm) return;
+  for (const layer of clipLayers) layer.stopping = true;
+  clipLayers.push({ compiled, elapsed: 0, loop: false, stopping: false, weight: 0 });
+  if (clipLayers.length > 2) clipLayers.shift();
+  if (studio) {
+    highlight('emotes', name.replace(/_/g, ' '));
+    $('stop').hidden = false;
+  }
 }
 function play(animation, name) {
   if (!animation) throw new Error('No VRM animation in this file.');
-  stopClip();
-  restorePose();
-  vrm.expressionManager?.resetValues();
-  const clip = createVRMAnimationClip(animation, vrm);
-  mixer = new THREE.AnimationMixer(vrm.scene);
-  if (vrm.lookAt) vrm.lookAt.autoUpdate = false;
-  mixer.clipAction(clip).play();
-  $('stop').hidden = false;
-  status(`${modelName} · Playing ${name}`);
+  const compiled = compileVrma(animation, name);
+  for (const layer of clipLayers) layer.stopping = true;
+  clipLayers.push({ compiled, elapsed: 0, loop: true, stopping: false, weight: 0 });
+  if (clipLayers.length > 2) clipLayers.shift();
+  if (studio) {
+    $('stop').hidden = false;
+    status(`${modelName} · Playing ${name}`);
+  }
+}
+async function loadServerAnimations() {
+  try {
+    const res = await fetch('/avatar/animations', { cache: 'no-store' });
+    if (!res.ok) return;
+    const { animations = [] } = await res.json();
+    for (const name of animations) {
+      if (vrmaRaw.has(name)) continue;
+      const r = await fetch(`/avatar/animations/${encodeURIComponent(name)}`, { cache: 'no-store' });
+      if (!r.ok) continue;
+      const gltf = await parse(await r.arrayBuffer(), true);
+      const anim = gltf.userData.vrmAnimations?.[0];
+      if (anim) {
+        vrmaRaw.set(name, anim);
+        if (vrm) vrmaLibrary.set(name, compileVrma(anim, name));
+      }
+    }
+    if (studio && animations.length) {
+      const box = $('emotes');
+      box.textContent = '';
+      for (const name of animations) {
+        const button = document.createElement('button');
+        button.textContent = name.replace(/_/g, ' ');
+        button.onclick = () => playVrmaEmote(name);
+        box.append(button);
+      }
+      $('emotes-sec').hidden = false;
+    }
+  } catch (_) {}
 }
 function disposeModel() {
   if (!vrm) return;
-  stopClip();
+  clipLayers.length = 0;
+  vrmaLibrary.clear();
   scene.remove(vrm.scene);
   VRMUtils.deepDispose(vrm.scene);
   bones.clear();
@@ -743,6 +1030,8 @@ function install(model, name) {
   const hasVroidFcl = meshMorphs.has('Fcl_BRW_Angry') && meshMorphs.has('Fcl_MTH_A') && meshMorphs.has('Fcl_EYE_Close_L');
   rigTier = arkitBindings.size >= 24 ? 'arkit52' : hasVroidFcl ? 'vroid-fcl' : 'preset';
   const tierLabel = rigTier === 'arkit52' ? '52-blendshape rig' : rigTier === 'vroid-fcl' ? `VRoid ${meshMorphs.size}-morph rig` : 'VRM preset rig';
+  for (const [animName, rawAnim] of vrmaRaw) vrmaLibrary.set(animName, compileVrma(rawAnim, animName));
+  loadServerAnimations();
   frame(preset);
   gaze.position.copy(camera.position);
   $('empty').hidden = true;
@@ -808,7 +1097,16 @@ function buttons(id, items, run) {
 if (studio) {
   buttons('cameras', presets, frame);
   buttons('expressions', emotions, expression);
-  buttons('gestures', gestures, gesture);
+  buttons('gestures', Object.fromEntries(Object.entries(gestures).filter(([k]) => !['stretch', 'laugh_hard', 'victory', 'cheer', 'slump'].includes(k))), gesture);
+  buttons('tune-presets', tuningPresets, p => pushTuning(tuningPresets[p]));
+  for (const [id, key] of [
+    ['tune-spring', 'spring_stiffness'],
+    ['tune-talk', 'talk_amplitude'],
+    ['tune-gesture', 'gesture_amplitude'],
+    ['tune-sway', 'idle_sway'],
+  ]) {
+    $(id).oninput = e => pushTuning({ [key]: parseFloat(e.target.value) });
+  }
   frame(preset);
   expression(emotion);
   $('stop').onclick = stopClip;
@@ -848,16 +1146,20 @@ function animate(ms) {
   if (frameTime !== -Infinity && t - frameTime > stale) silence();
   if (studio) hud(t);
   if (!vrm) return;
-  basePose(dt);
+  basePose();
+  stepClips(dt);
+  resetFrameTargets();
   idle(t, dt);
   conversation(t, dt);
   overlay(t);
   animateFingers(t, dt);
+  applySpringRig(dt);
   updateFaceState(t, dt);
   vrm.update(dt);
   applyDirectMorphs();
   renderer.render(scene, camera);
 }
+fetch('/avatar/tuning', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(applyTuning).catch(() => {});
 load();
 request = requestAnimationFrame(animate);
 window.addEventListener('pagehide', event => {

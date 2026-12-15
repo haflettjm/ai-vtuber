@@ -1336,10 +1336,12 @@ impl Brain {
                     has_gesture = true;
                     continue;
                 }
+                script::Cue::Expression(..) if self.voice.is_some() => continue,
                 script::Cue::Gesture(name) | script::Cue::Vocal(name, _) => {
                     has_gesture = true;
                     AvatarCmd::Gesture { name: name.into() }
                 }
+                script::Cue::Expression(emo, _) => AvatarCmd::Expression { emotion: emo.into() },
                 script::Cue::LookAway(away) => AvatarCmd::Gaze { x: if away { 0.65 } else { 0.0 }, y: 0.0 },
             };
             let _ = self.avatar.apply(&cmd, trusted).await;
@@ -1357,6 +1359,11 @@ impl Brain {
                             "nod" => "think",
                             "scoff" => "shake",
                             "wave" => "nod",
+                            "victory" => "cheer",
+                            "cheer" => "point",
+                            "laugh_hard" => "laugh",
+                            "stretch" => "shrug",
+                            "slump" => "sigh",
                             _ => "point",
                         };
                     }
@@ -1418,10 +1425,14 @@ impl Brain {
                 _ = clock.tick() => {
                     if self.kill.is_tripped() { cancel.cancel(); }
                     let now = Instant::now();
-                    while let Some(name) = frames.next_gesture(now) {
+                    while let Some(cue) = frames.next_cue(now) {
                         if cancel.is_cancelled() { break; }
                         // Audio cues never need elevated privileges, even for the owner.
-                        let _ = self.avatar.apply(&AvatarCmd::Gesture { name: name.into() }, false).await;
+                        let cmd = match cue {
+                            crate::voice::TimedCue::Gesture(name) => AvatarCmd::Gesture { name: name.into() },
+                            crate::voice::TimedCue::Expression(emo) => AvatarCmd::Expression { emotion: emo.into() },
+                        };
+                        let _ = self.avatar.apply(&cmd, false).await;
                     }
                     self.avatar.speech_frame(cancel, frames.at(now)).await;
                 }
@@ -2651,6 +2662,31 @@ fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
     if ["hey", "hi", "yo", "hello", "welcome"].iter().any(|w| has_word(w)) {
         return Some("wave");
     }
+    if ["gg", "clutch", "undefeated", "easy win"].iter().any(|w| low.contains(w))
+        || (emotion == "excited" && low.contains("let's go"))
+    {
+        return Some("victory");
+    }
+    if matches!(emotion, "excited" | "happy")
+        && ((has_word("hell") && has_word("yeah"))
+            || has_word("hype")
+            || (has_word("fuck") && has_word("yeah")))
+    {
+        return Some("cheer");
+    }
+    if matches!(emotion, "happy" | "excited" | "teasing")
+        && (has_word("lmao") || has_word("lmfao") || has_word("dying"))
+    {
+        return Some("laugh_hard");
+    }
+    if has_word("stretch") || has_word("sleepy") || low.contains("long day") {
+        return Some("stretch");
+    }
+    if matches!(emotion, "sad" | "annoyed")
+        && (has_word("rigged") || has_word("pain") || has_word("cursed"))
+    {
+        return Some("slump");
+    }
     if ["nope", "nah", "never", "bullshit"].iter().any(|w| has_word(w)) || low.contains("no way") {
         return Some("shake");
     }
@@ -2714,7 +2750,7 @@ fn speaker_static_system(persona: &str) -> String {
          <your spoken reply only: 1 to 3 short sentences, no markdown or emoji>\n\
          - Anti-template rules: NEVER open by repeating or echoing their words back as a question. Do NOT end every reply with a question; land most turns on a statement, riff, or punchline. Vary your sentence openings every turn (avoid crutch words like Bro, Nah, Alright, Oh).\n\
          - Inline vocal tags (place right before the words they color): {audio_tags}. Use at most 1 when laughing, scoffing, or sarcastic. NEVER put spoken words or swear words inside brackets: write plain `fuck`, never `[fuck]`.\n\
-         - Body language cues: include 1 or 2 natural stage tags inline where she moves, such as {{gesture:shrug}}, {{gesture:point}}, {{gesture:nod}}, {{gesture:shake}}, {{gesture:laugh}}, {{gesture:think}}, {{gesture:wave}}, {{gesture:scoff}}, {{gesture:sigh}}, {{gesture:gasp}}, {{look:away}}, or {{look:camera}}.\n\
+         - Body language cues: include 1 or 2 natural stage tags inline where she moves, such as {{gesture:shrug}}, {{gesture:point}}, {{gesture:nod}}, {{gesture:shake}}, {{gesture:laugh}}, {{gesture:think}}, {{gesture:wave}}, {{gesture:scoff}}, {{gesture:sigh}}, {{gesture:gasp}}, {{look:away}}, or {{look:camera}}. For standout moments use big emotes: {{gesture:victory}}, {{gesture:cheer}}, {{gesture:laugh_hard}}, {{gesture:stretch}}, or {{gesture:slump}}.\n\
          - Pick an expressive <emotion> matching her actual attitude (teasing, happy, excited, annoyed, surprised, angry, sad, shy, calm); only use neutral for flat filler.\n\
          - Mood proportionality: normal chat uses 0.0 deltas; criticism, insults, or rough interruptions MUST drop valence_delta (-0.12 to -0.24, label like salty/annoyed/unimpressed/defensive); genuine laughs or hype raise it (+0.08 to +0.20).\n\
          - emotion must be one of: {}",

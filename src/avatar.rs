@@ -13,6 +13,36 @@ use serde_json::json;
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AvatarTuning {
+    pub spring_stiffness: f32,
+    pub talk_amplitude: f32,
+    pub gesture_amplitude: f32,
+    pub idle_sway: f32,
+}
+
+impl Default for AvatarTuning {
+    fn default() -> Self {
+        Self {
+            spring_stiffness: 1.0,
+            talk_amplitude: 1.0,
+            gesture_amplitude: 1.0,
+            idle_sway: 1.0,
+        }
+    }
+}
+
+impl AvatarTuning {
+    pub fn clamped(self) -> Self {
+        Self {
+            spring_stiffness: self.spring_stiffness.clamp(0.35, 2.5),
+            talk_amplitude: self.talk_amplitude.clamp(0.0, 2.2),
+            gesture_amplitude: self.gesture_amplitude.clamp(0.2, 2.0),
+            idle_sway: self.idle_sway.clamp(0.0, 2.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AvatarConfig {
@@ -20,8 +50,13 @@ pub struct AvatarConfig {
     pub backend: String,
     pub osc_addr: String,
     pub vrm_path: String,
+    pub animations_dir: String,
     pub face_policy: String,
     pub neurosync_dir: String,
+    pub spring_stiffness: f32,
+    pub talk_amplitude: f32,
+    pub gesture_amplitude: f32,
+    pub idle_sway: f32,
 }
 
 impl Default for AvatarConfig {
@@ -31,9 +66,26 @@ impl Default for AvatarConfig {
             backend: "dry-run".into(),
             osc_addr: "127.0.0.1:9000".into(),
             vrm_path: "assets/avatars/default.vrm".into(),
+            animations_dir: "assets/animations".into(),
             face_policy: "auto".into(),
             neurosync_dir: "models/neurosync".into(),
+            spring_stiffness: 1.0,
+            talk_amplitude: 1.0,
+            gesture_amplitude: 1.0,
+            idle_sway: 1.0,
         }
+    }
+}
+
+impl AvatarConfig {
+    pub fn tuning(&self) -> AvatarTuning {
+        AvatarTuning {
+            spring_stiffness: self.spring_stiffness,
+            talk_amplitude: self.talk_amplitude,
+            gesture_amplitude: self.gesture_amplitude,
+            idle_sway: self.idle_sway,
+        }
+        .clamped()
     }
 }
 
@@ -522,5 +574,29 @@ mod tests {
         assert!(cmds.contains(&AvatarCmd::Move { forward: 0.0, strafe: 0.0, turn: 0.0 }));
         assert!(cmds.contains(&AvatarCmd::Speaking { on: false }));
         assert_eq!(rx.recv().await.unwrap().kind, AVATAR_STATE);
+    }
+
+    #[test]
+    fn avatar_tuning_defaults_and_clamps() {
+        let cfg = AvatarConfig::default();
+        assert_eq!(cfg.animations_dir, "assets/animations");
+        assert_eq!(cfg.tuning(), AvatarTuning::default());
+
+        let clamped = AvatarTuning {
+            spring_stiffness: 9.0,
+            talk_amplitude: -1.0,
+            gesture_amplitude: 0.0,
+            idle_sway: 5.0,
+        }
+        .clamped();
+        assert_eq!(
+            clamped,
+            AvatarTuning {
+                spring_stiffness: 2.5,
+                talk_amplitude: 0.0,
+                gesture_amplitude: 0.2,
+                idle_sway: 2.0,
+            }
+        );
     }
 }

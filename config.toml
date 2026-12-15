@@ -88,11 +88,16 @@ allow_windows = []
 
 [avatar]
 vrm_path = "assets/avatars/default.vrm"
+animations_dir = "assets/animations"
 enabled = true
 backend = "dry-run"
 osc_addr = "127.0.0.1:9000"
 face_policy = "auto"
 neurosync_dir = "models/neurosync"
+spring_stiffness = 1.0
+talk_amplitude = 1.0
+gesture_amplitude = 1.0
+idle_sway = 1.0
 
 [voice]
 enabled = true

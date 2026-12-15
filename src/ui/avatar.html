@@ -22,7 +22,7 @@ canvas { width:100%; height:100%; display:block; position:absolute }
 header,aside { background:var(--panel) }
 header,.row,footer { display:flex; align-items:center; gap:12px }
 header { grid-column:1/-1; padding:15px 22px; border-bottom:1px solid var(--line) }
-h1 { font-size:16px; letter-spacing:-.03em; margin:0 auto 0 0 }
+h1 { font-size:18px; letter-spacing:-.03em; margin:0 auto 0 0 }
 svg { color:var(--accent) }
 small,.readout,footer { color:var(--muted); font:12px/1.5 ui-monospace,monospace }
 #connection::before { content:''; display:inline-block; width:7px; height:7px; border-radius:50%; background:#f7bc69; margin-right:8px }
@@ -52,6 +52,13 @@ button[aria-pressed=true] { background:#163243; border-color:#2679a0; color:#86d
 #meter { flex:1; height:10px; background:#303641; mask:repeating-linear-gradient(to right,black 0 6px,transparent 6px 8px) }
 #level { height:100%; background:var(--accent); transform:scaleX(0); transform-origin:left }
 #viseme { min-width:4ch; text-align:right; color:#e1ebf6 }
+.tune-presets { grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:10px }
+.tune-presets button { min-height:28px; font-size:12px; padding:4px }
+.sliders { display:grid; gap:9px }
+.slider-row { display:grid; grid-template-columns:1fr auto; gap:4px 8px; align-items:center }
+.slider-row span { font-size:12px; color:#d7e0ec }
+.slider-row output { font:12px/1 ui-monospace,monospace; color:var(--accent); min-width:4.5ch; text-align:right }
+.slider-row input[type=range] { grid-column:1/-1; width:100%; accent-color:var(--accent); margin:0; cursor:pointer }
 @media(max-width:720px) {
  .studio body { grid-template:auto minmax(0,1fr) min(42dvh,340px) / minmax(0,1fr) }
  aside { border:0; border-top:1px solid var(--line) }
@@ -81,8 +88,19 @@ button[aria-pressed=true] { background:#163243; border-color:#2679a0; color:#86d
   <section><h2>Camera</h2><div id="cameras" class="grid"></div></section>
   <section><h2>Voice</h2><div class="row readout">Viseme <div id="meter"><div id="level"></div></div><span id="viseme">Off</span></div></section>
   <section><h2>Expression</h2><div id="expressions" class="grid"></div></section>
+  <section id="emotes-sec" hidden><h2>Emotes (VRMA)</h2><div id="emotes" class="grid"></div></section>
   <section><h2>Gesture</h2><div id="gestures" class="grid"></div></section>
+  <section>
+    <h2>Motion Tuning</h2>
+    <div id="tune-presets" class="grid tune-presets"></div>
+    <div class="sliders">
+      <label class="slider-row"><span>Spring stiffness</span><output id="val-spring">1.00x</output><input id="tune-spring" type="range" min="0.4" max="2.2" step="0.05" value="1"></label>
+      <label class="slider-row"><span>Talk hands</span><output id="val-talk">1.00x</output><input id="tune-talk" type="range" min="0" max="2.0" step="0.05" value="1"></label>
+      <label class="slider-row"><span>Gestures</span><output id="val-gesture">1.00x</output><input id="tune-gesture" type="range" min="0.2" max="1.8" step="0.05" value="1"></label>
+      <label class="slider-row"><span>Idle sway</span><output id="val-sway">1.00x</output><input id="tune-sway" type="range" min="0" max="1.8" step="0.05" value="1"></label>
+    </div>
+  </section>
 </aside>
-<script type="module" src="/avatar.js?v=3"></script>
+<script type="module" src="/avatar.js?v=5"></script>
 </body>
 </html>

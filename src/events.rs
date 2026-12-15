@@ -43,6 +43,7 @@ pub const GOAL_UPDATE: &str = "goal_update";
 pub const OPINION_UPDATE: &str = "opinion_update";
 pub const COMPUTER_ACTION: &str = "computer_action";
 pub const AVATAR_STATE: &str = "avatar_state";
+pub const AVATAR_TUNING: &str = "avatar_tuning";
 pub const OPERATOR_DECISION: &str = "operator_decision";
 pub const SITUATION_CHANGE: &str = "situation_change";
 pub const CHAT_MESSAGE: &str = "chat_message";

@@ -162,12 +162,48 @@ fn map_legacy_tag(tag: &str) -> Option<&'static str> {
 pub(crate) enum Cue {
     Gesture(&'static str),
     Vocal(&'static str, usize),
+    Expression(&'static str, usize),
     LookAway(bool),
 }
 
-const GESTURES: [&str; 11] = [
+const GESTURES: [&str; 16] = [
     "wave", "nod", "shake", "shrug", "bow", "point", "laugh", "think", "sigh", "scoff", "gasp",
+    "stretch", "laugh_hard", "victory", "cheer", "slump",
 ];
+
+fn map_gesture_synonym(raw: &str) -> Option<&'static str> {
+    let g = raw.trim().to_ascii_lowercase();
+    if let Some(&exact) = GESTURES.iter().find(|&&x| x == g) {
+        return Some(exact);
+    }
+    match g.as_str() {
+        "peace" | "win" | "gg" | "v" | "pose" => Some("victory"),
+        "belly_laugh" | "cackle" | "rofl" | "lmao" | "dying" => Some("laugh_hard"),
+        "hype" | "pump" | "fistpump" | "fist_pump" | "celebrate" => Some("cheer"),
+        "yawn" | "reach" | "arms_up" => Some("stretch"),
+        "groan" | "defeat" | "tilt" | "slouch" | "droop" => Some("slump"),
+        _ => None,
+    }
+}
+
+fn map_emotion_synonym(raw: &str) -> Option<&'static str> {
+    let e = raw.trim().to_ascii_lowercase();
+    if let Some(&exact) = EMOTIONS.iter().find(|&&x| x == e) {
+        return Some(exact);
+    }
+    match e.as_str() {
+        "playful" | "cheeky" | "smug" | "sarcastic" | "sarcasm" | "sassy" | "mischievous" | "wry" => Some("teasing"),
+        "amused" | "warm" | "glad" | "joyful" | "proud" | "cheerful" => Some("happy"),
+        "hyped" | "pumped" | "thrilled" | "energetic" | "eager" => Some("excited"),
+        "wistful" | "melancholy" | "lonely" | "gloomy" | "somber" | "dramatic" | "hurt" | "down" | "depressed" => Some("sad"),
+        "salty" | "frustrated" | "irritated" | "unimpressed" | "skeptical" | "deadpan" | "dry" | "bored" | "exasperated" => Some("annoyed"),
+        "furious" | "mad" | "pissed" | "livid" | "defensive" => Some("angry"),
+        "curious" | "intrigued" | "confused" | "shocked" | "startled" | "alert" | "baffled" => Some("surprised"),
+        "flustered" | "embarrassed" | "awkward" | "nervous" | "sheepish" | "bashful" => Some("shy"),
+        "chill" | "relaxed" | "mellow" | "thoughtful" | "reflective" | "attentive" | "content" => Some("calm"),
+        _ => None,
+    }
+}
 
 /// Preserve vocal tags for the synthesizer, but never speak stage directions,
 /// including unsupported values. Only literal allowlisted cues can drive the rig.
@@ -176,11 +212,52 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
     let mut spoken_chars = 0;
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(pos) = rest.find(['{', '[', '<']) {
+    while let Some(pos) = rest.find(['{', '[', '<', '*']) {
         spoken_chars += rest[..pos].chars().filter(|c| !c.is_whitespace()).count();
         out.push_str(&rest[..pos]);
         rest = &rest[pos..];
         let open = rest.as_bytes()[0];
+        if open == b'*' {
+            if let Some(end) = rest[1..].find('*') {
+                let inner = rest[1..1 + end].trim();
+                let words: Vec<&str> = inner.split_whitespace().collect();
+                rest = &rest[1 + end + 1..];
+                if words.len() == 1 {
+                    spoken_chars += words[0].chars().count();
+                    out.push_str(words[0]);
+                } else if (2..=6).contains(&words.len()) {
+                    let low = inner.to_ascii_lowercase();
+                    if low.contains("sad") || low.contains("melancholy") {
+                        cues.push(Cue::Expression("sad", spoken_chars));
+                    } else if low.contains("happy") || low.contains("excited") {
+                        cues.push(Cue::Expression("happy", spoken_chars));
+                    } else if low.contains("angry") || low.contains("annoyed") {
+                        cues.push(Cue::Expression("annoyed", spoken_chars));
+                    }
+                    if low.contains("sigh") {
+                        cues.push(Cue::Vocal("sigh", spoken_chars));
+                    } else if low.contains("laugh") || low.contains("giggle") || low.contains("chuckle") {
+                        cues.push(Cue::Vocal("laugh", spoken_chars));
+                    } else if low.contains("stretch") {
+                        cues.push(Cue::Gesture("stretch"));
+                    } else if low.contains("cheer") || low.contains("fist") {
+                        cues.push(Cue::Gesture("cheer"));
+                    } else if low.contains("victory") || low.contains("peace") {
+                        cues.push(Cue::Gesture("victory"));
+                    } else if low.contains("slump") || low.contains("slouch") {
+                        cues.push(Cue::Gesture("slump"));
+                    } else if low.contains("shrug") {
+                        cues.push(Cue::Gesture("shrug"));
+                    } else if low.contains("wave") {
+                        cues.push(Cue::Gesture("wave"));
+                    }
+                }
+                continue;
+            }
+            out.push('*');
+            rest = &rest[1..];
+            continue;
+        }
         let close = match open { b'{' => '}', b'[' => ']', _ => '>' };
         let Some(end) = rest.find(close) else {
             out.push_str(&rest[..1]);
@@ -192,15 +269,32 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
         rest = &rest[end + 1..];
         if open == b'{' {
             match tag.split_once(':').map(|(k, v)| (k.trim(), v.trim())) {
-                Some(("gesture", name)) => {
-                    if let Some(name) = GESTURES.into_iter().find(|&g| g == name) {
+                Some(("gesture" | "emote", name)) => {
+                    if let Some(name) = map_gesture_synonym(name) {
                         cues.push(Cue::Gesture(name));
+                    }
+                }
+                Some(("face" | "emotion", emo)) => {
+                    if let Some(mapped) = map_emotion_synonym(emo) {
+                        cues.push(Cue::Expression(mapped, spoken_chars));
                     }
                 }
                 Some(("look", "away")) => cues.push(Cue::LookAway(true)),
                 Some(("look", "camera")) => cues.push(Cue::LookAway(false)),
                 Some(("look", _)) => (),
-                _ => out.push_str(raw),
+                None => {
+                    if tag == "pause" || tag == "beat" {
+                        out.push_str("[pause]");
+                    } else if matches!(tag.as_str(), "sarcasm" | "sarcastic" | "eyeroll" | "eye roll" | "deadpan") {
+                        cues.push(Cue::Vocal("scoff", spoken_chars));
+                        cues.push(Cue::Expression("teasing", spoken_chars));
+                    } else if let Some(name) = map_gesture_synonym(&tag) {
+                        cues.push(Cue::Gesture(name));
+                    } else if let Some(mapped) = map_emotion_synonym(&tag) {
+                        cues.push(Cue::Expression(mapped, spoken_chars));
+                    }
+                }
+                _ => (),
             }
             continue;
         }
@@ -289,7 +383,6 @@ pub fn parse_mood_header(header_line: &str) -> Option<(String, crate::persona::M
         return None;
     }
     let mut v = Validation::default();
-    let emotion = normalize_emotion(parts[0], &mut v);
     let valence_delta = parts[1].parse::<f32>().unwrap_or(0.0);
     let (energy_delta, label, reason) = if parts.len() == 3 {
         (0.0, parts[2].to_string(), String::new())
@@ -298,6 +391,13 @@ pub fn parse_mood_header(header_line: &str) -> Option<(String, crate::persona::M
         let lbl = parts[3].to_string();
         let rsn = parts.get(4).map(|s| s.to_string()).unwrap_or_default();
         (e, lbl, rsn)
+    };
+    let emotion = if let Some(mapped) = map_emotion_synonym(parts[0]) {
+        mapped.to_string()
+    } else if let Some(mapped_lbl) = map_emotion_synonym(&label) {
+        mapped_lbl.to_string()
+    } else {
+        normalize_emotion(parts[0], &mut v)
     };
     Some((
         emotion,
@@ -509,5 +609,24 @@ mod tests {
         let (_, after_nl) = streamed.split_once('\n').unwrap();
         let full_rem = format!("{} clause finishes.", &after_nl[early.body_rest_offset..]);
         assert_eq!(full_rem.trim(), "Second clause finishes.");
+    }
+
+    #[test]
+    fn parses_vrma_big_emotes_and_synonyms() {
+        let (text, cues) = performance(
+            "{gesture:victory} {emote:stretch} {cheer} {slump} {gesture:laugh_hard} {peace}",
+        );
+        assert_eq!(text, "");
+        assert_eq!(
+            cues,
+            vec![
+                Cue::Gesture("victory"),
+                Cue::Gesture("stretch"),
+                Cue::Gesture("cheer"),
+                Cue::Gesture("slump"),
+                Cue::Gesture("laugh_hard"),
+                Cue::Gesture("victory"),
+            ]
+        );
     }
 }

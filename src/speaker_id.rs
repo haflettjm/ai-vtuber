@@ -281,14 +281,29 @@ impl SpeakerRegistry {
         };
 
         let tag = match best {
-            Some((p, sim)) if sim >= eff_threshold => SpeakerTag {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                role: p.role.clone(),
-                channel: "mic".into(),
-                trusted: p.trusted,
-                similarity: Some((sim * 1000.0).round() / 1000.0),
-            },
+            Some((p, sim)) if sim >= eff_threshold => {
+                let t = SpeakerTag {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    role: p.role.clone(),
+                    channel: "mic".into(),
+                    trusted: p.trusted,
+                    similarity: Some((sim * 1000.0).round() / 1000.0),
+                };
+                *self.recent_tag.lock().unwrap() = Some((t.clone(), Instant::now()));
+                t
+            }
+            Some((p, sim)) if single_owner_only && recent_owner && samples_16k.len() < 19_200 => {
+                // Very short barge-in clips (< 1.2s) can have speaker bleed; preserve recent owner attribution.
+                SpeakerTag {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    role: p.role.clone(),
+                    channel: "mic".into(),
+                    trusted: p.trusted,
+                    similarity: Some((sim * 1000.0).round() / 1000.0),
+                }
+            }
             Some((_, sim)) => SpeakerTag {
                 id: "guest".into(),
                 name: "Other voice".into(),
@@ -299,7 +314,6 @@ impl SpeakerRegistry {
             },
             None => SpeakerTag::owner_mic(&self.cfg.owner_name, None),
         };
-        *self.recent_tag.lock().unwrap() = Some((tag.clone(), Instant::now()));
         (tag, None)
     }
 
