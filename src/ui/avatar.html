@@ -19,6 +19,10 @@ main { position:relative }
 canvas { width:100%; height:100%; display:block; position:absolute }
 [hidden],html:not(.studio) .hud { display:none !important }
 .studio body { background:#111317; grid-template:auto minmax(0,1fr) / minmax(0,1fr) 356px }
+/* Compact embeds keep the same renderer but devote the whole frame to it. */
+.studio.compact body { grid-template:minmax(0,1fr) / minmax(0,1fr) }
+.studio.compact .hud { display:none !important }
+.studio.compact #empty:not([hidden]) { display:block !important }
 header,aside { background:var(--panel) }
 header,.row,footer { display:flex; align-items:center; gap:12px }
 header { grid-column:1/-1; padding:15px 22px; border-bottom:1px solid var(--line) }

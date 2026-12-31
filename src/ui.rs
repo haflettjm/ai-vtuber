@@ -8,7 +8,7 @@ use crate::session::Meter;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::{Stream, StreamExt};
@@ -179,6 +179,19 @@ pub async fn serve_with_avatar_and_mumble(
         .route("/avatar/animations/{name}", get(get_avatar_animation))
         .route("/", get(|| async {
             ([(CACHE_CONTROL, "no-store")], Html(PAGE))
+        }))
+        .route("/console", get(|| async {
+            ([(CACHE_CONTROL, "no-store")], Html(PAGE))
+        }))
+        .route("/studio", get(|| async { Redirect::temporary("/studio/") }))
+        .route("/studio/", get(|| async {
+            ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/studio/index.html")))
+        }))
+        .route("/studio/studio.js", get(|| async {
+            ([(CONTENT_TYPE, "text/javascript; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/studio/studio.js"))
+        }))
+        .route("/studio/studio.css", get(|| async {
+            ([(CONTENT_TYPE, "text/css; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/studio/studio.css"))
         }))
         .route("/bones.js", get(|| async {
             ([(CONTENT_TYPE, "text/javascript; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/bones.js"))

@@ -1783,10 +1783,13 @@ function quatAngleDeg(q1, q2) {
 function recordTelemetryFrame(t, dt) {
   if (!vrm) return;
   if (tel.lastPost === 0) tel.lastPost = t;
-  tel.frames++;
-  tel.dtSum += dt;
-  if (dt > tel.dtMax) tel.dtMax = dt;
-  if (dt > .045) tel.hitches++;
+  // A reset frame has no interval to measure; count only elapsed intervals.
+  if (dt > 0) {
+    tel.frames++;
+    tel.dtSum += dt;
+    if (dt > tel.dtMax) tel.dtMax = dt;
+    if (dt > .045) tel.hitches++;
+  }
   const jaw = Math.max(morphState[ARKIT_IDX.jawOpen] * 1.85, weight * 1.15);
   if (jaw > tel.jawOpenMax) tel.jawOpenMax = jaw;
 
@@ -1926,13 +1929,37 @@ function applySpeciesIdle(t) {
     }
   }
 }
-let request, previous = 0, next = 0;
+let request, previous = 0, next = 0, stageActive = true, compactStage = false;
+let fullStagePreset = preset;
+function resetFrameClock() {
+  previous = 0;
+  next = 0;
+  resetTelWindow(now());
+  prevBoneQ.clear();
+}
+// The Studio parent keeps this frame mounted between views. Pause hidden work
+// and do not count time spent hidden as a rendering hitch on resume.
+window.addEventListener('message', event => {
+  if (event.origin !== location.origin || event.source !== window.parent || event.data?.type !== 'nova-stage-visibility' || typeof event.data.active !== 'boolean') return;
+  if (typeof event.data.compact === 'boolean' && compactStage !== event.data.compact) {
+    if (event.data.compact) fullStagePreset = preset;
+    compactStage = event.data.compact;
+    document.documentElement.classList.toggle('compact', compactStage);
+    if (controls) controls.enabled = !compactStage;
+    frame(compactStage ? 'bust' : fullStagePreset);
+  }
+  if (stageActive !== event.data.active) { stageActive = event.data.active; resetFrameClock(); }
+});
+document.addEventListener('visibilitychange', resetFrameClock);
 function animate(ms) {
   request = requestAnimationFrame(animate);
+  if (!stageActive || document.hidden) return;
   if (ms + .5 < next) return;
   const interval = 1000 / 60;
   next = (ms - next >= interval ? ms : next) + interval;
-  const t = ms / 1000, dt = Math.min(t - previous, .05);
+  const t = ms / 1000;
+  const frameDt = previous > 0 ? Math.max(0, t - previous) : 0;
+  const dt = Math.min(frameDt, .05);
   previous = t;
   if (frameTime !== -Infinity && t - frameTime > stale) silence();
   if (studio) hud(t);
@@ -1949,7 +1976,8 @@ function animate(ms) {
   vrm.update(dt);
   applySpeciesIdle(t);
   applyDirectMorphs();
-  recordTelemetryFrame(t, dt);
+  // Animation remains clamped for stability, but telemetry must record real stalls.
+  recordTelemetryFrame(t, frameDt);
   renderer.render(scene, camera);
 }
 fetch('/avatar/tuning', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(applyTuning).catch(() => {});
