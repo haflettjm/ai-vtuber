@@ -12,15 +12,24 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::{Stream, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_stream::wrappers::{BroadcastStream, IntervalStream};
 
 const PAGE: &str = include_str!("ui/index.html");
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct AvatarWardrobeState {
+    active_id: String,
+    options_by_avatar: BTreeMap<String, serde_json::Map<String, Value>>,
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -29,10 +38,15 @@ struct AppState {
     muted: Arc<AtomicBool>,
     status: Arc<Mutex<Value>>,
     brain: Option<Arc<Brain>>,
+    mumble: Option<Arc<crate::mumble_control::MumbleController>>,
     freshness_ttl_s: f64,
     label_retention_days: u32,
-    vrm_path: std::path::PathBuf,
-    animations_dir: std::path::PathBuf,
+    vrm_path: PathBuf,
+    active_vrm_path: Arc<Mutex<PathBuf>>,
+    avatars_root: PathBuf,
+    wardrobe_path: PathBuf,
+    wardrobe: Arc<Mutex<AvatarWardrobeState>>,
+    animations_dir: PathBuf,
     avatar_tuning: Arc<Mutex<crate::avatar::AvatarTuning>>,
     avatar_telemetry: Arc<Mutex<std::collections::VecDeque<Value>>>,
 }
@@ -102,9 +116,46 @@ pub async fn serve_with_avatar(
     label_retention_days: u32,
     avatar_cfg: crate::avatar::AvatarConfig,
 ) -> anyhow::Result<String> {
+    serve_with_avatar_and_mumble(bus, meter, muted, status, port, brain, freshness_ttl_s,
+        label_retention_days, avatar_cfg, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_avatar_and_mumble(
+    bus: Bus, meter: Arc<Mutex<Meter>>, muted: Arc<AtomicBool>, status: Arc<Mutex<Value>>,
+    port: u16, brain: Option<Arc<Brain>>, freshness_ttl_s: f64, label_retention_days: u32,
+    avatar_cfg: crate::avatar::AvatarConfig,
+    mumble: Option<Arc<crate::mumble_control::MumbleController>>,
+) -> anyhow::Result<String> {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-    let vrm_path = std::path::PathBuf::from(&avatar_cfg.vrm_path);
-    let animations_dir = std::path::PathBuf::from(&avatar_cfg.animations_dir);
+    let vrm_path = PathBuf::from(&avatar_cfg.vrm_path);
+    let avatars_root = vrm_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("assets/avatars"));
+    let wardrobe_path = if vrm_path == std::path::Path::new("assets/avatars/default.vrm") {
+        PathBuf::from("data/avatar_wardrobe.json")
+    } else {
+        avatars_root.join(".wardrobe_state.json")
+    };
+    let mut wardrobe_state: AvatarWardrobeState = std::fs::read_to_string(&wardrobe_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let catalog = scan_avatars(&avatars_root);
+    let mut initial_vrm = vrm_path.clone();
+    if !wardrobe_state.active_id.is_empty() {
+        if let Some(found) = catalog.iter().find(|a| a.id == wardrobe_state.active_id) {
+            initial_vrm = found.vrm_path.clone();
+        }
+    }
+    if wardrobe_state.active_id.is_empty() {
+        wardrobe_state.active_id = resolve_active_id(&vrm_path, &catalog);
+    }
+    let active_vrm_path = Arc::new(Mutex::new(initial_vrm));
+    let wardrobe = Arc::new(Mutex::new(wardrobe_state));
+    let animations_dir = PathBuf::from(&avatar_cfg.animations_dir);
     let avatar_tuning = Arc::new(Mutex::new(avatar_cfg.tuning()));
     let avatar_telemetry = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(180)));
     let app = Router::new()
@@ -118,6 +169,10 @@ pub async fn serve_with_avatar(
             ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/vendor/avatar.js"))
         }))
         .route("/avatar/model.vrm", get(avatar_model))
+        .route("/avatar/catalog", get(get_avatar_catalog))
+        .route("/avatar/select", post(select_avatar))
+        .route("/avatar/options", post(set_avatar_options))
+        .route("/avatar/assets/{avatar_id}/textures/{file}", get(get_avatar_texture))
         .route("/avatar/tuning", get(get_avatar_tuning).post(set_avatar_tuning))
         .route("/avatar/telemetry", get(get_avatar_telemetry).post(post_avatar_telemetry))
         .route("/avatar/animations", get(list_avatar_animations))
@@ -130,9 +185,14 @@ pub async fn serve_with_avatar(
         }))
         .route("/events", get(events))
         .route("/mute", post(set_mute))
+        .route("/mutes", get(get_mutes).post(set_route_mute))
         .route("/say", post(say))
         .route("/voices", get(get_voices))
         .route("/voice", post(set_voice))
+        .route("/integrations/mumble", get(mumble_status).post(mumble_connect))
+        .route("/integrations/mumble/disconnect", post(mumble_disconnect))
+        .route("/integrations/discord", get(discord_status).post(discord_connect))
+        .route("/integrations/discord/disconnect", post(discord_disconnect))
         .route("/situation", get(get_situation).post(set_situation))
         .route("/speakers", get(get_speakers))
         .route("/speakers/enroll", post(enroll_speaker))
@@ -154,9 +214,14 @@ pub async fn serve_with_avatar(
             muted,
             status,
             brain,
+            mumble,
             freshness_ttl_s,
             label_retention_days,
             vrm_path,
+            active_vrm_path,
+            avatars_root,
+            wardrobe_path,
+            wardrobe,
             animations_dir,
             avatar_tuning,
             avatar_telemetry,
@@ -167,6 +232,64 @@ pub async fn serve_with_avatar(
         let _ = axum::serve(listener, app).await;
     });
     Ok(url)
+}
+
+async fn mumble_status(State(s): State<AppState>) -> Response {
+    match s.mumble {
+        Some(controller) => Json(json!(controller.status())).into_response(),
+        None => err_resp(StatusCode::SERVICE_UNAVAILABLE, "Mumble integration unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+struct MumbleConnectBody {
+    settings: crate::mumble::MumbleSettings,
+    password: Option<String>,
+}
+
+async fn mumble_connect(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<MumbleConnectBody>) -> Response {
+    if let Err(r) = require_vtuber(&headers) { return r; }
+    let Some(controller) = s.mumble else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Mumble integration unavailable") };
+    match controller.connect(body.settings, body.password).await {
+        Ok(()) => Json(json!(controller.status())).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+async fn mumble_disconnect(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_vtuber(&headers) { return r; }
+    let Some(controller) = s.mumble else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Mumble integration unavailable") };
+    controller.disconnect().await;
+    Json(json!(controller.status())).into_response()
+}
+
+async fn discord_status(State(s): State<AppState>) -> Response {
+    match s.mumble {
+        Some(controller) => Json(json!(controller.discord_status())).into_response(),
+        None => err_resp(StatusCode::SERVICE_UNAVAILABLE, "Discord integration unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+struct DiscordConnectBody {
+    settings: crate::discord::DiscordSettings,
+    token: String,
+}
+
+async fn discord_connect(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<DiscordConnectBody>) -> Response {
+    if let Err(r) = require_vtuber(&headers) { return r; }
+    let Some(controller) = s.mumble else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Discord integration unavailable") };
+    match controller.discord_connect(body.settings, body.token).await {
+        Ok(()) => Json(json!(controller.discord_status())).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+async fn discord_disconnect(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_vtuber(&headers) { return r; }
+    let Some(controller) = s.mumble else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Discord integration unavailable") };
+    controller.discord_disconnect().await;
+    Json(json!(controller.discord_status())).into_response()
 }
 
 #[derive(Deserialize)]
@@ -416,8 +539,38 @@ async fn set_mute(
     if headers.get("x-vtuber").and_then(|v| v.to_str().ok()) != Some("1") {
         return StatusCode::FORBIDDEN;
     }
-    s.muted.store(body.muted, Ordering::Relaxed);
+    if let Some(controller) = &s.mumble {
+        if controller.set_mute(crate::mute::MuteRoute::LocalInput, body.muted).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    } else {
+        s.muted.store(body.muted, Ordering::Relaxed);
+    }
     StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+struct RouteMuteBody { route: crate::mute::MuteRoute, muted: bool }
+
+async fn get_mutes(State(s): State<AppState>) -> Response {
+    match s.mumble.as_ref().and_then(|c| c.mute_snapshot()) {
+        Some(mutes) => Json(json!(mutes)).into_response(),
+        None => err_resp(StatusCode::SERVICE_UNAVAILABLE, "Mute controls unavailable"),
+    }
+}
+
+async fn set_route_mute(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<RouteMuteBody>) -> Response {
+    if let Err(r) = require_vtuber(&headers) { return r; }
+    let Some(controller) = s.mumble else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Mute controls unavailable") };
+    match controller.set_mute(body.route, body.muted).await {
+        Ok(()) => {
+            if body.muted && controller.output_is_active(body.route) {
+                if let Some(brain) = &s.brain { brain.cancel_active_turn("output_muted"); }
+            }
+            Json(json!(controller.mute_snapshot())).into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save mute setting: {e}")),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -577,12 +730,252 @@ async fn post_chat(
 async fn avatar_model(State(s): State<AppState>) -> Response {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
     let headers = [(CONTENT_TYPE, "model/gltf-binary"), (CACHE_CONTROL, "no-store")];
-    match tokio::fs::read(&s.vrm_path).await {
+    let target = s.active_vrm_path.lock().unwrap().clone();
+    match tokio::fs::read(&target).await {
         Ok(bytes) => (headers, bytes).into_response(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            && s.vrm_path == std::path::Path::new(&crate::avatar::AvatarConfig::default().vrm_path) => {
+            && target == std::path::Path::new(&crate::avatar::AvatarConfig::default().vrm_path) => {
                 (headers, &include_bytes!("ui/vendor/polydancer.vrm")[..]).into_response()
             }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+struct CatalogEntry {
+    id: String,
+    name: String,
+    creator: String,
+    vrm_path: PathBuf,
+    manifest: Value,
+}
+
+fn scan_avatars(root: &std::path::Path) -> Vec<CatalogEntry> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            continue;
+        };
+        if !is_safe_anim_stem(&id) {
+            continue;
+        }
+        let manifest_path = dir.join("manifest.json");
+        let manifest: Value = std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        let vrm_from_manifest = manifest.get("vrm_file").and_then(|v| v.as_str()).map(|f| dir.join(f));
+        let vrm_path = match vrm_from_manifest {
+            Some(p) if p.is_file() => p,
+            _ => {
+                let mut found = None;
+                if let Ok(sub) = std::fs::read_dir(&dir) {
+                    let mut vrms: Vec<PathBuf> = sub
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("vrm")))
+                        .collect();
+                    vrms.sort();
+                    found = vrms.into_iter().next();
+                }
+                match found {
+                    Some(p) => p,
+                    None => continue,
+                }
+            }
+        };
+        let name = manifest.get("name").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
+        let creator = manifest.get("creator").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        out.push(CatalogEntry { id, name, creator, vrm_path, manifest });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+fn resolve_active_id(vrm_path: &std::path::Path, catalog: &[CatalogEntry]) -> String {
+    if let Ok(canon) = std::fs::canonicalize(vrm_path) {
+        for entry in catalog {
+            if std::fs::canonicalize(&entry.vrm_path).ok().as_ref() == Some(&canon) {
+                return entry.id.clone();
+            }
+        }
+    }
+    catalog.first().map(|c| c.id.clone()).unwrap_or_else(|| "default".into())
+}
+
+fn save_wardrobe(s: &AppState, state: &AvatarWardrobeState) {
+    if let Some(parent) = s.wardrobe_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(state) {
+        let _ = std::fs::write(&s.wardrobe_path, raw);
+    }
+}
+
+fn merged_values_for(manifest: &Value, saved: Option<&serde_json::Map<String, Value>>) -> Value {
+    let mut map = manifest
+        .get("defaults")
+        .and_then(|d| d.as_object())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(ov) = saved {
+        for (k, v) in ov {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(map)
+}
+
+async fn get_avatar_catalog(State(s): State<AppState>) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    let catalog = scan_avatars(&s.avatars_root);
+    let w = s.wardrobe.lock().unwrap().clone();
+    let active_id = if catalog.iter().any(|a| a.id == w.active_id) {
+        w.active_id.clone()
+    } else {
+        resolve_active_id(&s.active_vrm_path.lock().unwrap(), &catalog)
+    };
+    let active_entry = catalog.iter().find(|a| a.id == active_id);
+    let manifest = active_entry.map(|a| a.manifest.clone()).unwrap_or(Value::Null);
+    let values = merged_values_for(&manifest, w.options_by_avatar.get(&active_id));
+    let avatars: Vec<Value> = catalog
+        .iter()
+        .map(|a| json!({ "id": a.id, "name": a.name, "creator": a.creator }))
+        .collect();
+    ([(CACHE_CONTROL, "no-store")], Json(json!({
+        "active_id": active_id,
+        "avatars": avatars,
+        "manifest": manifest,
+        "values": values,
+    }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct SelectAvatarBody {
+    id: String,
+}
+
+async fn select_avatar(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SelectAvatarBody>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let catalog = scan_avatars(&s.avatars_root);
+    let Some(entry) = catalog.into_iter().find(|a| a.id == body.id) else {
+        return err_resp(StatusCode::NOT_FOUND, format!("unknown avatar: {}", body.id));
+    };
+    *s.active_vrm_path.lock().unwrap() = entry.vrm_path.clone();
+    #[cfg(unix)]
+    if s.vrm_path == std::path::Path::new("assets/avatars/default.vrm") {
+        if let Ok(rel) = entry.vrm_path.strip_prefix(&s.avatars_root) {
+            let _ = std::fs::remove_file(&s.vrm_path);
+            let _ = std::os::unix::fs::symlink(rel, &s.vrm_path);
+        }
+    }
+    let values = {
+        let mut w = s.wardrobe.lock().unwrap();
+        w.active_id = entry.id.clone();
+        save_wardrobe(&s, &w);
+        merged_values_for(&entry.manifest, w.options_by_avatar.get(&entry.id))
+    };
+    let payload = json!({
+        "active_id": entry.id,
+        "manifest": entry.manifest,
+        "values": values,
+    });
+    s.bus.publish(crate::events::Event::new(crate::events::AVATAR_CHANGED, payload.clone()));
+    Json(payload).into_response()
+}
+
+#[derive(Deserialize)]
+struct OscParamUpdate {
+    param: String,
+    kind: String,
+    value: Value,
+}
+
+#[derive(Deserialize)]
+struct AvatarOptionsBody {
+    #[serde(default)]
+    values: serde_json::Map<String, Value>,
+    #[serde(default)]
+    osc: Vec<OscParamUpdate>,
+}
+
+async fn set_avatar_options(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AvatarOptionsBody>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let catalog = scan_avatars(&s.avatars_root);
+    let (active_id, merged) = {
+        let mut w = s.wardrobe.lock().unwrap();
+        let aid = if catalog.iter().any(|a| a.id == w.active_id) {
+            w.active_id.clone()
+        } else {
+            resolve_active_id(&s.active_vrm_path.lock().unwrap(), &catalog)
+        };
+        let entry = w.options_by_avatar.entry(aid.clone()).or_default();
+        for (k, v) in body.values {
+            entry.insert(k, v);
+        }
+        let manifest = catalog.iter().find(|a| a.id == aid).map(|a| &a.manifest).unwrap_or(&Value::Null);
+        let merged = merged_values_for(manifest, Some(entry));
+        save_wardrobe(&s, &w);
+        (aid, merged)
+    };
+    if let Some(brain) = &s.brain {
+        let rig = brain.avatar_rig();
+        for item in body.osc {
+            let cmd = match item.kind.as_str() {
+                "bool" => item.value.as_bool().map(|v| crate::avatar::AvatarCmd::ParamBool { name: item.param, value: v }),
+                "int" => item.value.as_i64().map(|v| crate::avatar::AvatarCmd::ParamInt { name: item.param, value: v as i32 }),
+                "float" => item.value.as_f64().map(|v| crate::avatar::AvatarCmd::ParamFloat { name: item.param, value: v as f32 }),
+                _ => None,
+            };
+            if let Some(c) = cmd {
+                let _ = rig.apply(&c, true).await;
+            }
+        }
+    }
+    let payload = json!({ "active_id": active_id, "values": merged });
+    s.bus.publish(crate::events::Event::new(crate::events::AVATAR_OPTIONS, payload.clone()));
+    Json(payload).into_response()
+}
+
+fn is_safe_texture_file(name: &str) -> bool {
+    (1..=120).contains(&name.len())
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        && (name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg"))
+}
+
+async fn get_avatar_texture(
+    State(s): State<AppState>,
+    AxumPath((avatar_id, file)): AxumPath<(String, String)>,
+) -> Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    if !is_safe_anim_stem(&avatar_id) || !is_safe_texture_file(&file) {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid texture path");
+    }
+    let path = s.avatars_root.join(&avatar_id).join("textures").join(&file);
+    let ctype = if file.ends_with(".png") { "image/png" } else { "image/jpeg" };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => ([(CONTENT_TYPE, ctype), (CACHE_CONTROL, "no-store")], bytes).into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -805,6 +1198,52 @@ mod tests {
     use crate::memory::Memory;
     use crate::persona::MoodConfig;
     use crate::voice::{FakeTts, VoiceConfig};
+
+    #[tokio::test]
+    async fn mute_controls_are_guarded_independent_and_persistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mutes.json");
+        let store = crate::mute::MuteStore::open(&path).unwrap();
+        let local = Arc::new(AtomicBool::new(false));
+        let (restart, _) = crate::mumble_control::RestartCoordinator::new();
+        let controller = crate::mumble_control::MumbleController::new(None, restart, true, None, false);
+        controller.attach_mutes(store, local.clone());
+        let url = serve_with_avatar_and_mumble(Bus::new(), Default::default(), local.clone(), Default::default(),
+            0, None, 45.0, 30, Default::default(), Some(controller)).await.unwrap();
+        let client = reqwest::Client::new();
+        let endpoint = format!("{url}mutes");
+        let body = json!({"route":"local_input", "muted":true});
+        assert_eq!(client.post(&endpoint).json(&body).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert!(client.post(&endpoint).header("x-vtuber", "1").json(&body).send().await.unwrap().status().is_success());
+        assert!(local.load(Ordering::Relaxed));
+        let result: Value = client.get(&endpoint).send().await.unwrap().json().await.unwrap();
+        assert_eq!(result["local_input"], true);
+        assert_eq!(result["mumble_input"], false);
+        assert_eq!(result["discord_output"], false);
+        assert!(crate::mute::MuteStore::open(path).unwrap().get(crate::mute::MuteRoute::LocalInput));
+    }
+
+    #[tokio::test]
+    async fn discord_controls_require_header_and_do_not_expose_token() {
+        let (restart, _) = crate::mumble_control::RestartCoordinator::new();
+        let controller = crate::mumble_control::MumbleController::new(None, restart, true, None, false);
+        let url = serve_with_avatar_and_mumble(
+            Bus::new(), Default::default(), Default::default(), Default::default(),
+            0, None, 45.0, 30, Default::default(), Some(controller),
+        ).await.unwrap();
+        let client = reqwest::Client::new();
+        let body = json!({"settings":{"guild_id":"invalid","channel_id":"456"},"token":"test-secret"});
+        let connect = format!("{url}integrations/discord");
+        assert_eq!(client.post(&connect).json(&body).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        let response = client.post(&connect).header("x-vtuber", "1").json(&body).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!response.text().await.unwrap().contains("test-secret"));
+        let status = client.get(&connect).send().await.unwrap().text().await.unwrap();
+        assert!(status.contains("Connection failed"));
+        assert!(!status.contains("test-secret"));
+        let disconnect = format!("{url}integrations/discord/disconnect");
+        assert_eq!(client.post(disconnect).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
 
     #[tokio::test]
     async fn avatar_stage_serves_local_assets_and_only_configured_model() {
@@ -1125,5 +1564,25 @@ mod tests {
         assert_eq!(summary["count"], 1);
         assert_eq!(summary["total_snaps"], 2);
         assert_eq!(summary["speaking_samples"], 1);
+
+        // Catalog, options, and texture path traversal checks.
+        let cat: Value = client.get(format!("{base}/avatar/catalog")).send().await.unwrap().json().await.unwrap();
+        assert!(cat["avatars"].is_array());
+        assert_eq!(
+            client.post(format!("{base}/avatar/options")).json(&json!({"values": {"shorts": false}})).send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        let opt_r = client
+            .post(format!("{base}/avatar/options"))
+            .header("x-vtuber", "1")
+            .json(&json!({"values": {"shorts": false}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt_r.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            client.get(format!("{base}/avatar/assets/nillie/textures/bad.exe")).send().await.unwrap().status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
     }
 }

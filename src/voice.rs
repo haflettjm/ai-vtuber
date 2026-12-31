@@ -150,7 +150,7 @@ struct VocalTrack {
 impl VocalTrack {
     fn new(tagged: &str) -> Self {
         let cues = crate::script::performance(tagged).1.into_iter().filter_map(|cue| match cue {
-            crate::script::Cue::Vocal(name, pos) => Some((pos, TimedCue::Gesture(name))),
+            crate::script::Cue::Gesture(name, pos) => Some((pos, TimedCue::Gesture(name))),
             crate::script::Cue::Expression(emo, pos) => Some((pos, TimedCue::Expression(emo))),
             _ => None,
         }).collect();
@@ -291,6 +291,18 @@ pub fn from_config_with_face_policy(
 ) -> Result<Arc<dyn TtsEngine>> {
     match cfg.backend.as_str() {
         "elevenlabs" => Ok(Arc::new(ElevenLabsTts::from_config(cfg)?.with_face_policy(face_policy))),
+        "dry-run" => Ok(Arc::new(FakeTts::new(Duration::from_millis(30)))),
+        other => bail!("unknown [voice] backend \"{other}\" (use elevenlabs or dry-run)"),
+    }
+}
+
+pub fn from_config_with_routing(
+    cfg: &VoiceConfig,
+    face_policy: Arc<dyn FacePolicy>,
+    sink: Arc<Mutex<Option<String>>>,
+) -> Result<Arc<dyn TtsEngine>> {
+    match cfg.backend.as_str() {
+        "elevenlabs" => Ok(Arc::new(ElevenLabsTts::from_config(cfg)?.with_face_policy(face_policy).with_sink_override(sink))),
         "dry-run" => Ok(Arc::new(FakeTts::new(Duration::from_millis(30)))),
         other => bail!("unknown [voice] backend \"{other}\" (use elevenlabs or dry-run)"),
     }
@@ -465,6 +477,7 @@ pub struct ElevenLabsTts {
     http: reqwest::Client,
     ducked: Mutex<Arc<AtomicBool>>,
     face_policy: Arc<dyn FacePolicy>,
+    sink_override: Option<Arc<Mutex<Option<String>>>>,
 }
 
 const DUCK_SCALE: f32 = 0.33;
@@ -484,11 +497,17 @@ impl ElevenLabsTts {
             http,
             ducked: Mutex::new(Arc::new(AtomicBool::new(false))),
             face_policy: Arc::new(HeuristicFacePolicy),
+            sink_override: None,
         })
     }
 
     pub fn with_face_policy(mut self, policy: Arc<dyn FacePolicy>) -> Self {
         self.face_policy = policy;
+        self
+    }
+
+    pub fn with_sink_override(mut self, sink: Arc<Mutex<Option<String>>>) -> Self {
+        self.sink_override = Some(sink);
         self
     }
 
@@ -512,8 +531,10 @@ impl ElevenLabsTts {
             "--format",
             "s16",
         ]);
-        if !self.cfg.sink.is_empty() {
-            cmd.args(["--target", &self.cfg.sink]);
+        let sink = self.sink_override.as_ref().and_then(|s| s.lock().unwrap().clone())
+            .unwrap_or_else(|| self.cfg.sink.clone());
+        if !sink.is_empty() {
+            cmd.args(["--target", &sink]);
         }
         cmd.arg("-")
             .stdin(Stdio::piped())
@@ -526,6 +547,7 @@ impl ElevenLabsTts {
     async fn speak_line(
         &self,
         tagged_text: &str,
+        mut vocals: VocalTrack,
         emotion_hint: &str,
         overall_start: Instant,
         ttfa_ms: &mut Option<f64>,
@@ -563,7 +585,6 @@ impl ElevenLabsTts {
         let rate = self.cfg.sample_rate.max(1);
         let frame_bytes = (rate / 50).max(1) as usize * 2;
         let mut samples = 0usize;
-        let mut vocals = VocalTrack::new(tagged_text);
         let line_start_seq = frames.current_seq();
         let mut line_pcm: Vec<u8> = Vec::new();
         let mut last_inferred_bytes = 0usize;
@@ -683,6 +704,19 @@ fn sanitize_outbound(text: &str) -> String {
     }
 }
 
+// Parse positions before removing stage directions. Check the actual outbound
+// text as well, since removing a cue could join two fragments of a blocked term.
+fn prepare_voice_line(text: &str) -> (String, VocalTrack) {
+    let safe = sanitize_outbound(text);
+    let tagged = to_elevenlabs_text(&safe);
+    if tagged.is_empty() {
+        return (tagged, VocalTrack::default());
+    }
+    let outbound = sanitize_outbound(&tagged);
+    let track = if outbound == tagged { VocalTrack::new(&safe) } else { VocalTrack::default() };
+    (outbound, track)
+}
+
 impl TtsEngine for ElevenLabsTts {
     fn speak<'a>(&'a self, lines: &'a [Line], hint: &'a str, cancel: CancelToken) -> BoxFuture<'a, Result<SpeechOutcome>> {
         self.speak_with_frames(lines, hint, cancel, SpeechFrames::default())
@@ -705,12 +739,11 @@ impl TtsEngine for ElevenLabsTts {
                     interrupted = true;
                     break;
                 }
-                let safe = sanitize_outbound(&line.text);
-                let tagged = to_elevenlabs_text(&safe);
+                let (tagged, vocals) = prepare_voice_line(&line.text);
                 if plain_text_str(&tagged).is_empty() {
                     continue;
                 }
-                let (part, cut) = self.speak_line(&tagged, &line.emotion, overall, &mut ttfa_ms, &cancel, &frames).await?;
+                let (part, cut) = self.speak_line(&tagged, vocals, &line.emotion, overall, &mut ttfa_ms, &cancel, &frames).await?;
                 if !part.is_empty() {
                     spoken_parts.push(part);
                 }
@@ -775,11 +808,9 @@ impl TtsEngine for FakeTts {
             let mut spoken = Vec::new();
             let mut interrupted = false;
             for line in lines {
-                let safe = sanitize_outbound(&line.text);
-                let tagged = to_elevenlabs_text(&safe);
+                let (tagged, mut vocals) = prepare_voice_line(&line.text);
                 self.spoken_log.lock().unwrap().push(tagged.clone());
                 let plain = plain_text_str(&tagged);
-                let mut vocals = VocalTrack::new(&tagged);
                 let mut position = 0;
                 for word in plain.split_whitespace() {
                     if cancel.is_cancelled() {
@@ -843,6 +874,20 @@ mod tests {
         assert_eq!(frames.next_cue(start), None);
         assert_eq!(frames.next_cue(start + Duration::from_millis(1010)), Some(TimedCue::Gesture("laugh")));
         assert_eq!(frames.next_cue(start + Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn stage_cues_follow_spoken_positions_without_leaking_to_tts() {
+        let (text, track) = prepare_voice_line(
+            "{gesture:wave} Hey [chuckles] there. {face:surprised}Wait {gesture:shrug}what?",
+        );
+        assert_eq!(text, "Hey [chuckles] there. Wait what?");
+        assert_eq!(track.cues.into_iter().collect::<Vec<_>>(), [
+            (0, TimedCue::Gesture("wave")),
+            (3, TimedCue::Gesture("laugh")),
+            (9, TimedCue::Expression("surprised")),
+            (13, TimedCue::Gesture("shrug")),
+        ]);
     }
 
     #[test]

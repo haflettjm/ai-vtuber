@@ -21,7 +21,7 @@ use crate::events::{
 use crate::harness::{ActionRunner, CancelToken, Summarizer};
 use crate::llm::{extract_json, Llm, Msg};
 use crate::memory::{EpisodeRow, GoalRow, Hit, Memory, OpinionHit, TurnRow};
-use crate::operator::{Operator, OperatorConfig, OperatorState, OverlapAction, TurnAction};
+use crate::operator::{is_backchannel, is_explicit_stop, Operator, OperatorConfig, OperatorState, OverlapAction, TurnAction};
 use crate::persona::{load_persona, Mood, MoodChange, MoodConfig, Skills};
 use crate::script::{self, plain_text_str, Script, Validation, AUDIO_TAGS, EMOTIONS};
 use crate::situation::{probe_system_situation, SituationConfig, SituationSnapshot};
@@ -204,7 +204,9 @@ pub struct Brain {
     /// One reply at a time (user turns and things said on its own).
     speaking: tokio::sync::Mutex<()>,
     think_state: Mutex<ThinkState>,
-    user_speaking: AtomicBool,
+    /// True until both voice activity and the pending mic turn are resolved.
+    mic_busy: tokio::sync::watch::Sender<bool>,
+    turn_done: tokio::sync::Notify,
     speaking_audio: Arc<AtomicBool>,
     ducked: Arc<AtomicBool>,
     echo_window: Mutex<EchoWindow>,
@@ -237,6 +239,7 @@ pub struct Brain {
     audit: Option<Arc<ReviewQueue>>,
     audit_seq: AtomicU64,
     speaker_registry: Option<Arc<SpeakerRegistry>>,
+    input_gate: Option<crate::mute::MuteGate>,
     situation_cfg: SituationConfig,
     situation_mode: Mutex<String>,
     situation: Mutex<SituationSnapshot>,
@@ -360,7 +363,8 @@ impl Brain {
             bus,
             speaking: tokio::sync::Mutex::new(()),
             think_state: Mutex::new(ThinkState::default()),
-            user_speaking: AtomicBool::new(false),
+            mic_busy: tokio::sync::watch::channel(false).0,
+            turn_done: tokio::sync::Notify::new(),
             speaking_audio: Arc::new(AtomicBool::new(false)),
             ducked: Arc::new(AtomicBool::new(false)),
             echo_window: Mutex::new(EchoWindow::default()),
@@ -392,6 +396,7 @@ impl Brain {
             audit: None,
             audit_seq: AtomicU64::new(0),
             speaker_registry: None,
+            input_gate: None,
             situation_cfg: SituationConfig::default(),
             situation_mode: Mutex::new("auto".into()),
             situation: Mutex::new(SituationSnapshot::default()),
@@ -417,6 +422,10 @@ impl Brain {
             b.avatar = rig;
         }
         self
+    }
+
+    pub fn avatar_rig(&self) -> &AvatarRig {
+        &self.avatar
     }
 
     pub fn with_voice(mut self: Arc<Self>, voice: Arc<dyn TtsEngine>, cfg: VoiceConfig) -> Arc<Self> {
@@ -445,6 +454,11 @@ impl Brain {
         if let Some(b) = Arc::get_mut(&mut self) {
             b.speaker_registry = Some(reg);
         }
+        self
+    }
+
+    pub fn with_input_gate(mut self: Arc<Self>, gate: crate::mute::MuteGate) -> Arc<Self> {
+        if let Some(b) = Arc::get_mut(&mut self) { b.input_gate = Some(gate); }
         self
     }
 
@@ -500,6 +514,14 @@ impl Brain {
             .as_ref()
             .map(|r| r.config().owner_name.clone())
             .unwrap_or_else(|| "Host".into())
+    }
+
+    fn default_mic_speaker(&self) -> SpeakerTag {
+        if self.speaker_registry.as_ref().is_some_and(|r| r.config().untrusted_mic) {
+            SpeakerTag::guest_mic()
+        } else {
+            SpeakerTag::owner_mic(&self.owner_name(), None)
+        }
     }
 
     pub fn audit_queue(&self) -> Option<Arc<ReviewQueue>> {
@@ -594,9 +616,22 @@ impl Brain {
     }
 
     fn clear_active_turn(&self, tok: &CancelToken) {
+        if let Some(gate) = &self.input_gate { gate.unregister_turn(tok); }
         let mut g = self.active_turn.lock().unwrap();
         if g.as_ref().is_some_and(|cur| cur.ptr_eq(tok)) {
             *g = None;
+            self.turn_done.notify_one();
+        }
+    }
+
+    // A reply can finish generating seconds after we decided it was our turn.
+    // Keep it silent through VAD and ASR, including filler and timeout recovery.
+    async fn wait_for_floor(&self, cancel: &CancelToken) -> bool {
+        let mut busy = self.mic_busy.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            result = busy.wait_for(|busy| !*busy) => result.is_ok(),
         }
     }
 
@@ -626,15 +661,22 @@ impl Brain {
         let mut trips = self.kill.trips();
         let gap = Duration::from_millis(self.cfg.turn_gap_ms);
         let mut parts: Vec<String> = vec![];
+        // Typed input must survive input-mute changes even if it was queued
+        // behind mic text or an active turn.
+        let mut typed_parts: Vec<String> = vec![];
         let mut turn_uids: Vec<u64> = vec![];
         let mut turn_source: &'static str = "mic";
-        let mut turn_speaker: SpeakerTag = SpeakerTag::owner_mic(&self.owner_name(), None);
+        let mut turn_speaker: SpeakerTag = self.default_mic_speaker();
         let mut turn_chime_in = false;
         let mut deadline: Option<tokio::time::Instant> = None;
+        let mut speaking = false;
         let mut pending_asr: HashMap<u64, Instant> = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let (op_tx, mut op_rx) = tokio::sync::mpsc::unbounded_channel::<OpOutcome>();
         let mut op_seq: u64 = 0;
+        let mut gate_rx = self.input_gate.as_ref().map(|g| g.subscribe());
+        let mut gate_generation = self.input_gate.as_ref().map(|g| g.snapshot().generation);
+        if let Some(gate) = &self.input_gate { self.mic_muted.store(gate.snapshot().muted, Ordering::Relaxed); }
         let mut recent_exchange: VecDeque<String> = VecDeque::with_capacity(3);
         let push_recent = |q: &mut VecDeque<String>, line: String| {
             if q.len() == 3 {
@@ -678,16 +720,55 @@ impl Brain {
         };
 
         loop {
+            if let Some(gate) = &self.input_gate {
+                let current = gate.snapshot();
+                if gate_generation != Some(current.generation) {
+                    gate_generation = Some(current.generation);
+                    // Keep typed_parts authoritative until dispatch: the gate can
+                    // change again while a typed turn is waiting behind playback.
+                    parts = typed_parts.clone();
+                    turn_uids.clear();
+                    deadline = if parts.is_empty() { None } else { Some(tokio::time::Instant::now()) };
+                    speaking = false;
+                    pending_asr.clear();
+                    turn_chime_in = false;
+                    turn_source = if parts.is_empty() { "mic" } else { "typed" };
+                    if !parts.is_empty() { turn_speaker = SpeakerTag::owner_typed(&self.owner_name()); }
+                    self.ducked.store(false, Ordering::Relaxed);
+                    op_seq = op_seq.wrapping_add(1);
+                }
+                self.mic_muted.store(current.muted, Ordering::Relaxed);
+            }
             pending_asr.retain(|_, t| t.elapsed() < PENDING_ASR_CAP);
-            let speaking = self.user_speaking.load(Ordering::Relaxed);
-            let ready = deadline.filter(|_| !speaking && pending_asr.is_empty() && !parts.is_empty());
+            let listening = speaking || !pending_asr.is_empty();
+            let busy = listening || (turn_source == "mic" && !parts.is_empty());
+            self.mic_busy.send_if_modified(|old| {
+                let changed = *old != busy;
+                *old = busy;
+                changed
+            });
+            // Keep pending input here instead of queuing tasks behind the speaker
+            // mutex. Only supersede an unspoken draft once the mic turn qualifies.
+            let active = self.active_turn.lock().unwrap().clone();
+            let ready = deadline.filter(|_| {
+                !listening && !parts.is_empty() && active.as_ref().is_none_or(|tok| {
+                    turn_source == "mic" && !tok.is_cancelled() && !self.speaking_audio.load(Ordering::Relaxed)
+                })
+            });
             let ev = tokio::select! {
+                _ = async {
+                    match gate_rx.as_mut() {
+                        Some(rx) => { let _ = rx.changed().await; },
+                        None => std::future::pending().await,
+                    }
+                } => { continue; }
                 _ = trips.changed() => {
                     // Motion can remain latched even when no speech is active.
                     self.cancel_active_turn("kill switch");
                     continue;
                 }
                 r = rx.recv() => r,
+                _ = self.turn_done.notified(), if active.is_some() => continue,
                 Some(op_res) = op_rx.recv() => {
                     match op_res {
                         OpOutcome::Turn { seq, action } if seq == op_seq && !parts.is_empty() => {
@@ -698,6 +779,7 @@ impl Brain {
                                         push_recent(&mut recent_exchange, format!("Ambient: {ignored}"));
                                     }
                                     parts.clear();
+                                    typed_parts.clear();
                                     turn_uids.clear();
                                     turn_chime_in = false;
                                     deadline = None;
@@ -723,6 +805,7 @@ impl Brain {
                                             push_recent(&mut recent_exchange, format!("Ambient: {ignored}"));
                                         }
                                         parts.clear();
+                                        typed_parts.clear();
                                         turn_uids.clear();
                                         turn_chime_in = false;
                                         deadline = None;
@@ -730,8 +813,9 @@ impl Brain {
                                 }
                                 TurnAction::ReplyNow => {
                                     turn_chime_in = false;
-                                    let floor = tokio::time::Instant::now();
-                                    deadline = Some(deadline.map_or(floor, |d| d.min(floor)));
+                                    // Allow a new VAD start to catch up after a short pause.
+                                    // Measure from the transcript so operator time counts too.
+                                    deadline = deadline.map(|d| d - gap + gap.min(Duration::from_millis(220)));
                                 }
                                 TurnAction::WaitMore(extra_ms) => {
                                     deadline = Some(tokio::time::Instant::now() + gap + Duration::from_millis(extra_ms));
@@ -765,14 +849,24 @@ impl Brain {
                     continue;
                 }
                 _ = async { tokio::time::sleep_until(ready.unwrap()).await }, if ready.is_some() => {
+                    if turn_source == "mic" && self.input_gate.as_ref().is_some_and(|g| {
+                        let current = g.snapshot(); current.muted || Some(current.generation) != gate_generation
+                    }) { continue; }
+                    if active.is_some() {
+                        self.cancel_active_turn("superseded");
+                        continue;
+                    }
                     deadline = None;
-                    let turn = std::mem::take(&mut parts);
-                    let uids = std::mem::take(&mut turn_uids);
-                    let src = turn_source;
-                    let spk = std::mem::replace(
-                        &mut turn_speaker,
-                        SpeakerTag::owner_mic(&self.owner_name(), None),
-                    );
+                    let (turn, uids, src, spk) = if !typed_parts.is_empty() {
+                        // Typed input is authoritative and must never inherit a stale
+                        // microphone fragment or its mute generation.
+                        parts.clear();
+                        turn_uids.clear();
+                        (std::mem::take(&mut typed_parts), Vec::new(), "typed", SpeakerTag::owner_typed(&self.owner_name()))
+                    } else {
+                        (std::mem::take(&mut parts), std::mem::take(&mut turn_uids), turn_source,
+                         std::mem::replace(&mut turn_speaker, self.default_mic_speaker()))
+                    };
                     let chime = turn_chime_in;
                     turn_source = "mic";
                     turn_chime_in = false;
@@ -780,10 +874,20 @@ impl Brain {
                         *self.last_chime_in.lock().unwrap() = Some(Instant::now());
                     }
                     let tok = CancelToken::new();
+                    if src == "mic" {
+                        if let (Some(gate), Some(generation)) = (&self.input_gate, gate_generation) {
+                            if !gate.register_turn(generation, &tok) { continue; }
+                        }
+                    }
                     self.set_active_turn(&tok);
                     let b = self.clone();
+                    let generation = gate_generation;
                     tokio::spawn(async move {
-                        b.clone().turn(turn, uids, src, spk, chime, tok.clone()).await;
+                        if src == "mic" && b.input_gate.as_ref().is_some_and(|g| generation.is_none_or(|n| !g.permits(n))) {
+                            b.clear_active_turn(&tok);
+                            return;
+                        }
+                        b.clone().turn(turn, uids, src, spk, chime, tok.clone(), generation).await;
                         b.clear_active_turn(&tok);
                     });
                     continue;
@@ -818,16 +922,26 @@ impl Brain {
             let e = match ev {
                 Ok(e) => e,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    self.user_speaking.store(false, Ordering::Relaxed);
+                    speaking = false;
                     self.ducked.store(false, Ordering::Relaxed);
                     pending_asr.clear();
                     continue;
                 }
                 Err(_) => break,
             };
+            if let Some(gate) = &self.input_gate {
+                if matches!(e.kind.as_str(), VOICE_START | VOICE_END | VOICE_DISCARD | PARTIAL_TEXT | FINAL_TEXT | MIC) {
+                    let state = gate.snapshot();
+                    let generation = e.data.get("mute_generation").and_then(|v| v.as_u64());
+                    if generation != Some(state.generation)
+                        || (state.muted && matches!(e.kind.as_str(), VOICE_START | VOICE_END | PARTIAL_TEXT | FINAL_TEXT)) {
+                        continue;
+                    }
+                }
+            }
             match e.kind.as_str() {
                 VOICE_START => {
-                    self.user_speaking.store(true, Ordering::Relaxed);
+                    speaking = true;
                     if self.speaking_audio.load(Ordering::Relaxed) {
                         self.ducked.store(true, Ordering::Relaxed);
                     }
@@ -837,7 +951,7 @@ impl Brain {
                     self.touch();
                 }
                 VOICE_END => {
-                    self.user_speaking.store(false, Ordering::Relaxed);
+                    speaking = false;
                     self.ducked.store(false, Ordering::Relaxed);
                     if let Some(uid) = e.uid() {
                         pending_asr.insert(uid, Instant::now());
@@ -849,7 +963,7 @@ impl Brain {
                     }
                 }
                 VOICE_DISCARD => {
-                    self.user_speaking.store(false, Ordering::Relaxed);
+                    speaking = false;
                     self.ducked.store(false, Ordering::Relaxed);
                     if let Some(uid) = e.uid() {
                         pending_asr.remove(&uid);
@@ -864,8 +978,9 @@ impl Brain {
                 MIC => {
                     let muted = e.data["muted"].as_bool() == Some(true);
                     self.mic_muted.store(muted, Ordering::Relaxed);
-                    if muted && !parts.is_empty() {
+                    if muted && !parts.is_empty() && turn_source == "mic" {
                         let dropped = std::mem::take(&mut parts).join(" ");
+                        typed_parts.clear();
                         let uids = std::mem::take(&mut turn_uids);
                         deadline = None;
                         self.spawn_audit_drop(turn_source, uids, &dropped, "muted");
@@ -888,7 +1003,9 @@ impl Brain {
                             op_seq += 1;
                             let seq = op_seq;
                             let cur_sit = self.current_situation();
-                            let owner = self.owner_name();
+                            let speaker = e.data.get("speaker")
+                                .and_then(|v| serde_json::from_value::<SpeakerTag>(v.clone()).ok())
+                                .unwrap_or_else(|| self.default_mic_speaker());
                             let st = OperatorState {
                                 nova_currently_speaking: true,
                                 nova_current_line: self.current_echo_text().unwrap_or_default(),
@@ -896,8 +1013,8 @@ impl Brain {
                                 user_utterance: text.clone(),
                                 seconds_since_nova_spoke: self.seconds_since_nova_spoke(),
                                 situation: cur_sit.kind.as_str().to_string(),
-                                speaker_name: owner,
-                                speaker_role: "owner".into(),
+                                speaker_name: speaker.name,
+                                speaker_role: speaker.role,
                                 channel: "mic".into(),
                             };
                             let (op, bus, tx) = (op.clone(), self.bus.clone(), op_tx.clone());
@@ -927,15 +1044,34 @@ impl Brain {
                             continue;
                         }
                     }
-                    let tag: SpeakerTag = e
+                    let tag: SpeakerTag = if self.speaker_registry.as_ref().is_some_and(|r| r.config().untrusted_mic) {
+                        if e.data.get("speaker").and_then(|s| s.get("channel")).and_then(|v| v.as_str()) == Some("mumble") {
+                            SpeakerTag::mumble_guest()
+                        } else if e.data.get("speaker").and_then(|s| s.get("channel")).and_then(|v| v.as_str()) == Some("discord") {
+                            SpeakerTag::discord_guest()
+                        } else {
+                            SpeakerTag::guest_mic()
+                        }
+                    } else { e
                         .data
                         .get("speaker")
                         .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .unwrap_or_else(|| SpeakerTag::owner_mic(&self.owner_name(), None));
+                        .unwrap_or_else(|| self.default_mic_speaker()) };
+                    // A short acknowledgment in a group call should not replace a
+                    // still-generating answer. Explicit stop requests remain effective.
+                    let unspoken_call_turn = matches!(tag.channel.as_str(), "mumble" | "discord")
+                        && !self.speaking_audio.load(Ordering::Relaxed)
+                        && self.active_turn.lock().unwrap().as_ref().is_some_and(|t| !t.is_cancelled());
+                    if unspoken_call_turn && is_backchannel(&text) { continue; }
+                    if unspoken_call_turn && is_explicit_stop(&text) {
+                        self.cancel_active_turn("barge_in");
+                        continue;
+                    }
                     if let Some(prof) = e
                         .data
                         .get("auto_enrolled")
                         .and_then(|v| serde_json::from_value::<SpeakerProfile>(v.clone()).ok())
+                        .filter(|_| !self.speaker_registry.as_ref().is_some_and(|r| r.config().untrusted_mic))
                     {
                         let mem = self.mem.clone();
                         tokio::spawn(async move {
@@ -1016,13 +1152,15 @@ impl Brain {
                     turn_source = "typed";
                     turn_speaker = SpeakerTag::owner_typed(&self.owner_name());
                     turn_chime_in = false;
-                    parts.push(e.text().to_string());
+                    let text = e.text().to_string();
+                    typed_parts.push(text.clone());
+                    parts.push(text);
                     deadline = Some(tokio::time::Instant::now());
                     self.touch();
                 }
                 CHAT_MESSAGE => {
                     let chat_text = e.text().trim().to_string();
-                    if chat_text.is_empty() || self.is_turn_active() || !parts.is_empty() {
+                    if chat_text.is_empty() || listening || self.is_turn_active() || !parts.is_empty() {
                         continue;
                     }
                     let cooled = self
@@ -1064,7 +1202,7 @@ impl Brain {
                     self.set_active_turn(&tok);
                     let b = self.clone();
                     tokio::spawn(async move {
-                        b.clone().turn(vec![chat_text], vec![], "stream_chat", chat_tag, chime, tok.clone()).await;
+                        b.clone().turn(vec![chat_text], vec![], "stream_chat", chat_tag, chime, tok.clone(), None).await;
                         b.clear_active_turn(&tok);
                     });
                 }
@@ -1098,7 +1236,7 @@ impl Brain {
 
     async fn pop_due_initiative(&self) -> Option<String> {
         if self.mic_muted.load(Ordering::Relaxed)
-            || self.user_speaking.load(Ordering::Relaxed)
+            || *self.mic_busy.borrow()
             || self.is_turn_active()
             || self.think_state.lock().unwrap().running
         {
@@ -1181,16 +1319,23 @@ impl Brain {
         speaker: SpeakerTag,
         chime_in: bool,
         cancel: CancelToken,
+        generation: Option<u64>,
     ) {
         let text = parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() {
             return;
         }
-        self.awaiting_user.store(false, Ordering::Relaxed);
-        self.bus.publish(Event::new(
+        let event = Event::new(
             USER_TURN,
             json!({"text": text, "parts": parts.len(), "speaker": speaker, "situation": self.current_situation()}),
-        ));
+        );
+        let published = match (&self.input_gate, generation, source) {
+            (Some(gate), Some(generation), "mic") => gate.if_permitted(generation, || self.bus.publish(event)),
+            (Some(_), None, "mic") => false,
+            _ => { self.bus.publish(event); true },
+        };
+        if !published { return; }
+        self.awaiting_user.store(false, Ordering::Relaxed);
         let meta = AuditMeta {
             key: self.next_turn_key(),
             source,
@@ -1314,16 +1459,21 @@ impl Brain {
         Ok((script, validation, tokens, llm_s))
     }
 
-    /// Called only after review/approval, before publishing subtitles or invoking TTS.
-    async fn perform(&self, script: &mut Script, trusted: bool) {
+    /// Clean the public script while preserving cue positions for the local voice scheduler.
+    async fn perform(&self, script: &mut Script, trusted: bool) -> Vec<script::Line> {
+        let mut playback = Vec::with_capacity(script.lines.len());
         for (i, line) in script.lines.iter_mut().enumerate() {
-            self.perform_line(line, i == 0, trusted).await;
+            playback.push(self.perform_line(line, i == 0, trusted).await);
         }
+        playback
     }
 
-    async fn perform_line(&self, line: &mut script::Line, set_expression: bool, trusted: bool) {
+    async fn perform_line(&self, line: &mut script::Line, set_expression: bool, trusted: bool) -> script::Line {
         let (text, cues) = script::performance(&line.text);
-        line.text = text;
+        let playback = script::Line {
+            emotion: line.emotion.clone(),
+            text: std::mem::replace(&mut line.text, text),
+        };
         let expr = infer_line_expression(&line.emotion, &line.text);
         if set_expression || expr != "neutral" {
             let _ = self.avatar.apply(&AvatarCmd::Expression { emotion: expr.clone() }, trusted).await;
@@ -1332,12 +1482,12 @@ impl Brain {
         for cue in cues {
             let cmd = match cue {
                 // Voiced lines schedule these against actual PCM, after outbound filtering.
-                script::Cue::Vocal(..) if self.voice.is_some() => {
+                script::Cue::Gesture(..) if self.voice.is_some() => {
                     has_gesture = true;
                     continue;
                 }
                 script::Cue::Expression(..) if self.voice.is_some() => continue,
-                script::Cue::Gesture(name) | script::Cue::Vocal(name, _) => {
+                script::Cue::Gesture(name, _) => {
                     has_gesture = true;
                     AvatarCmd::Gesture { name: name.into() }
                 }
@@ -1376,6 +1526,7 @@ impl Brain {
                 }
             }
         }
+        playback
     }
 
     async fn open_speech_session(&self, planned_text: String, filler: bool, lines_count: usize, mood: &Mood, cancel: &CancelToken) {
@@ -1450,6 +1601,9 @@ impl Brain {
         filler: bool,
         emit_end: bool,
     ) -> Result<crate::voice::SpeechOutcome> {
+        if !self.wait_for_floor(cancel).await {
+            return Ok(crate::voice::SpeechOutcome { interrupted: true, ..Default::default() });
+        }
         let planned_text = lines.iter().map(|l| plain_text_str(&l.text)).collect::<Vec<_>>().join(" ");
         self.open_speech_session(planned_text, filler, lines.len(), mood, cancel).await;
         let res = self.play_voice_segment(voice, lines, mood, cancel).await;
@@ -1479,7 +1633,9 @@ impl Brain {
 
     async fn speak(self: Arc<Self>, input: Input, meta: AuditMeta, cancel: CancelToken) -> Result<()> {
         let _one_at_a_time = self.speaking.lock().await;
-        self.set_active_turn(&cancel);
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         self.cancel.reset();
         let start = Instant::now();
         let is_addressed_user = matches!(input, Input::User(_));
@@ -1751,14 +1907,15 @@ impl Brain {
             Some(q) => q.store().get_turn(key).await?.is_some_and(|record| record.trusted),
             None => false,
         };
-        self.perform(&mut script, trusted).await;
+        let playback = self.perform(&mut script, trusted).await;
         let spoken = plain_text(&script);
         if let Some((voice, _)) = self.voice.clone() {
             self.publish_reply(None, &spoken, &script, false, &board, &mood, &Validation::default(), &[], &[], &[], 0.0, 0.0, 0.0, (0, 0), Instant::now());
             let tok = CancelToken::new();
             self.set_active_turn(&tok);
-            let outcome = self.speak_with_voice(voice.as_ref(), &script.lines, &mood, &tok, false, false).await?;
+            let result = self.speak_with_voice(voice.as_ref(), &playback, &mood, &tok, false, false).await;
             self.clear_active_turn(&tok);
+            let outcome = result?;
             let ai_emb = if outcome.spoken_text.is_empty() {
                 None
             } else {
@@ -1826,6 +1983,23 @@ impl Brain {
         tokio::pin!(filler_sleep);
         let mut filler_fired = !filler_eligible;
         let mut filler_task: Option<tokio::task::JoinHandle<()>> = None;
+        let start_filler = || {
+            // A delayed filler would compete with the actual reply after a pause.
+            if *self.mic_busy.borrow() || cancel.is_cancelled() {
+                return None;
+            }
+            let text = self.next_filler();
+            *self.last_filler.lock().unwrap() = Some(Instant::now());
+            self.bus.publish(Event::new(SPEECH_FILLER, json!({ "text": text })));
+            let brain = self.clone();
+            let voice = voice.clone();
+            let cancel = cancel.clone();
+            let mood = mood.clone();
+            Some(tokio::spawn(async move {
+                let line = [script::Line { emotion: "neutral".into(), text: text.to_string() }];
+                let _ = brain.speak_with_voice(voice.as_ref(), &line, &mood, &cancel, true, true).await;
+            }))
+        };
 
         if self.audit.is_none() {
             let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -1864,17 +2038,7 @@ impl Brain {
                     }
                     _ = &mut filler_sleep, if !filler_fired => {
                         filler_fired = true;
-                        let text = self.next_filler();
-                        *self.last_filler.lock().unwrap() = Some(Instant::now());
-                        self.bus.publish(Event::new(SPEECH_FILLER, json!({ "text": text })));
-                        let brain = self.clone();
-                        let v = voice.clone();
-                        let c = cancel.clone();
-                        let filler_mood = mood.clone();
-                        filler_task = Some(tokio::spawn(async move {
-                            let line = [script::Line { emotion: "neutral".into(), text: text.to_string() }];
-                            let _ = brain.speak_with_voice(v.as_ref(), &line, &filler_mood, &c, true, true).await;
-                        }));
+                        filler_task = start_filler();
                     }
                     _ = &mut timeout_sleep => {
                         timed_out = true;
@@ -1912,7 +2076,7 @@ impl Brain {
                 if let Some(h) = filler_task.take() {
                     let _ = h.await;
                 }
-                if cancel.is_cancelled() || self.cancel.is_cancelled() {
+                if !self.wait_for_floor(&cancel).await || self.cancel.is_cancelled() {
                     llm_task.abort();
                     if !proactive {
                         self.think_bell.notify_one();
@@ -1926,10 +2090,14 @@ impl Brain {
                     let _ = self.mem.set_state("mood", &serde_json::to_string(&mood)?).await;
                 }
                 let mut line1 = script::Line { emotion: ec.emotion.clone(), text: ec.clause_text.clone() };
-                self.perform_line(&mut line1, true, meta.speaker.trusted).await;
+                let playback = self.perform_line(&mut line1, true, meta.speaker.trusted).await;
+                if !self.wait_for_floor(&cancel).await {
+                    llm_task.abort();
+                    return Ok(());
+                }
                 let speech_start = Instant::now();
                 self.open_speech_session(plain_text_str(&line1.text), false, 1, &mood, &cancel).await;
-                let seg1_res = self.play_voice_segment(voice.as_ref(), &[line1.clone()], &mood, &cancel).await;
+                let seg1_res = self.play_voice_segment(voice.as_ref(), &[playback], &mood, &cancel).await;
                 let seg1 = match seg1_res {
                     Ok(o) => o,
                     Err(e) => {
@@ -1982,13 +2150,13 @@ impl Brain {
 
                 if let Some(mut line2) = line2_opt {
                     if !seg1.interrupted && !cancel.is_cancelled() && !self.cancel.is_cancelled() {
-                        self.perform_line(&mut line2, false, meta.speaker.trusted).await;
-                        lines.push(line2.clone());
+                        let playback = self.perform_line(&mut line2, false, meta.speaker.trusted).await;
+                        lines.push(line2);
                         let full_script = Script { lines: lines.clone(), mood: Some(ec.mood.clone()) };
                         let full_plain = plain_text(&full_script);
                         self.echo_window.lock().unwrap().text = full_plain.clone();
                         self.publish_reply(None, &full_plain, &full_script, proactive, &board, &mood, &validation, &facts, &past, &chosen, embed_ms, retrieve_ms, llm_s, tokens, start);
-                        let seg2_res = self.play_voice_segment(voice.as_ref(), &[line2], &mood, &cancel).await;
+                        let seg2_res = self.play_voice_segment(voice.as_ref(), &[playback], &mood, &cancel).await;
                         match seg2_res {
                             Ok(seg2) => {
                                 seg2_interrupted = seg2.interrupted;
@@ -2029,17 +2197,7 @@ impl Brain {
                 llm_done = tokio::select! {
                     r = &mut llm_task => Some(r.map_err(|e| anyhow::anyhow!("llm stream task: {e}")).and_then(|x| x)),
                     _ = &mut filler_sleep, if !filler_fired => {
-                        let text = self.next_filler();
-                        *self.last_filler.lock().unwrap() = Some(Instant::now());
-                        self.bus.publish(Event::new(SPEECH_FILLER, json!({ "text": text })));
-                        let brain = self.clone();
-                        let v = voice.clone();
-                        let c = cancel.clone();
-                        let filler_mood = mood.clone();
-                        filler_task = Some(tokio::spawn(async move {
-                            let line = [script::Line { emotion: "neutral".into(), text: text.to_string() }];
-                            let _ = brain.speak_with_voice(v.as_ref(), &line, &filler_mood, &c, true, true).await;
-                        }));
+                        filler_task = start_filler();
                         tokio::select! {
                             r = &mut llm_task => Some(r.map_err(|e| anyhow::anyhow!("llm stream task: {e}")).and_then(|x| x)),
                             _ = &mut timeout_sleep => { llm_task.abort(); None }
@@ -2095,10 +2253,13 @@ impl Brain {
                     let _ = self.mem.set_state("mood", &serde_json::to_string(&mood)?).await;
                 }
             }
+            if !self.wait_for_floor(&cancel).await {
+                return Ok(());
+            }
             let mut script = script;
-            self.perform(&mut script, meta.speaker.trusted).await;
+            let playback = self.perform(&mut script, meta.speaker.trusted).await;
             self.publish_reply(None, &plain_text(&script), &script, proactive, &board, &mood, &validation, &facts, &past, &chosen, embed_ms, retrieve_ms, llm_s, tokens, start);
-            let outcome = self.speak_with_voice(voice.as_ref(), &script.lines, &mood, &cancel, false, false).await?;
+            let outcome = self.speak_with_voice(voice.as_ref(), &playback, &mood, &cancel, false, false).await?;
             return self.finalize_voiced_turn(&script, &outcome, proactive, None, &cancel).await;
         }
 
@@ -2125,17 +2286,7 @@ impl Brain {
                 }
                 _ = &mut filler_sleep, if !filler_fired => {
                     filler_fired = true;
-                    let text = self.next_filler();
-                    *self.last_filler.lock().unwrap() = Some(Instant::now());
-                    self.bus.publish(Event::new(SPEECH_FILLER, json!({ "text": text })));
-                    let brain = self.clone();
-                    let v = voice.clone();
-                    let c = cancel.clone();
-                    let filler_mood = mood.clone();
-                    filler_task = Some(tokio::spawn(async move {
-                        let line = [script::Line { emotion: "neutral".into(), text: text.to_string() }];
-                        let _ = brain.speak_with_voice(v.as_ref(), &line, &filler_mood, &c, true, true).await;
-                    }));
+                    filler_task = start_filler();
                 }
                 _ = &mut timeout_sleep => {
                     if let Some(h) = filler_task.take() {
@@ -2198,11 +2349,14 @@ impl Brain {
             return Ok(());
         };
 
+        if !self.wait_for_floor(&cancel).await {
+            return Ok(());
+        }
         let mut script = script;
-        self.perform(&mut script, meta.speaker.trusted).await;
+        let playback = self.perform(&mut script, meta.speaker.trusted).await;
         self.publish_reply(None, &plain_text(&script), &script, proactive, &board, &mood, &validation, &facts, &past, &chosen, embed_ms, retrieve_ms, llm_s, tokens, start);
         self.audit_mark_dispatched(audit_key.as_deref()).await;
-        let outcome = self.speak_with_voice(voice.as_ref(), &script.lines, &mood, &cancel, false, false).await?;
+        let outcome = self.speak_with_voice(voice.as_ref(), &playback, &mood, &cancel, false, false).await?;
         self.finalize_voiced_turn(&script, &outcome, proactive, audit_key.as_deref(), &cancel).await
     }
 
@@ -2666,7 +2820,7 @@ fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
     if ["dance", "dancing", "groove", "riverdance", "moves"].iter().any(|w| has_word(w)) {
         return Some("dance");
     }
-    if ["gg", "clutch", "undefeated", "easy win"].iter().any(|w| low.contains(w))
+    if has_word("gg") || ["clutch", "undefeated", "easy win"].iter().any(|w| low.contains(w))
         || (emotion == "excited" && low.contains("let's go"))
     {
         return Some("victory");
@@ -2751,12 +2905,12 @@ fn speaker_static_system(persona: &str) -> String {
          Their words come from speech-to-text, so expect missing punctuation and misheard words.\n\
          Output EXACTLY two lines:\n\
          MOOD: <emotion> | <valence_delta> | <energy_delta> | <1-word mood>\n\
-         <your spoken reply only: 1 to 3 short sentences, no markdown or emoji>\n\
-         - Anti-template rules: NEVER open by repeating or echoing their words back as a question. Do NOT end every reply with a question; land most turns on a statement, riff, or punchline. Vary your sentence openings every turn (avoid crutch words like Bro, Nah, Alright, Oh).\n\
+         <your spoken reply only: one short conversational beat, no markdown or emoji>\n\
+         - Anti-template rules: NEVER open by repeating or echoing their words back as a question. Do NOT end every reply with a question; let a simple answer stand. Skip canned comparisons, GPU jokes and explanations of your delivery. When they give feedback, show the change immediately. Vary your sentence openings every turn (avoid crutch words like Bro, Nah, Alright, Oh).\n\
          - Inline vocal tags (place right before the words they color): {audio_tags}. Use at most 1 when laughing, scoffing, or sarcastic. NEVER put spoken words or swear words inside brackets: write plain `fuck`, never `[fuck]`.\n\
-         - Body language cues: include 1 or 2 natural stage tags inline where she moves, such as {{gesture:shrug}}, {{gesture:point}}, {{gesture:nod}}, {{gesture:shake}}, {{gesture:laugh}}, {{gesture:think}}, {{gesture:wave}}, {{gesture:scoff}}, {{gesture:sigh}}, {{gesture:gasp}}, {{look:away}}, or {{look:camera}}. For standout moments use big emotes: {{gesture:dance}}, {{gesture:victory}}, {{gesture:cheer}}, {{gesture:laugh_hard}}, {{gesture:stretch}}, or {{gesture:slump}}. Use {{face:<emotion>}} inline whenever her expression pivots mid-reply.\n\
+         - Body language cues: place cues just before the words they emphasize. Let the gesture change with the idea. Leave room for stillness. Use {{gesture:present}} to offer an idea, {{gesture:dismiss}} to wave it off, or {{gesture:shrug}}, {{gesture:point}}, {{gesture:nod}}, {{gesture:shake}}, {{gesture:laugh}}, {{gesture:think}}, {{gesture:wave}}, {{gesture:scoff}}, {{gesture:sigh}}, {{gesture:gasp}}, {{look:away}}, or {{look:camera}}. For standout moments use big emotes: {{gesture:dance}}, {{gesture:victory}}, {{gesture:cheer}}, {{gesture:laugh_hard}}, {{gesture:stretch}}, or {{gesture:slump}}. Use {{face:<emotion>}} inline whenever her expression pivots mid-reply.\n\
          - Pick an expressive <emotion> matching her actual attitude (teasing, happy, excited, annoyed, surprised, angry, sad, shy, calm); only use neutral for flat filler.\n\
-         - Mood proportionality: normal chat uses 0.0 deltas; criticism, insults, or rough interruptions MUST drop valence_delta (-0.12 to -0.24, label like salty/annoyed/unimpressed/defensive); genuine laughs or hype raise it (+0.08 to +0.20).\n\
+         - Mood proportionality: normal chat uses 0.0 deltas; helpful feedback can be met with curiosity or agreement. Save defensive reactions for genuine hostility; genuine laughs or hype raise it (+0.08 to +0.20).\n\
          - emotion must be one of: {}",
         EMOTIONS.join(", "),
     )
@@ -2848,14 +3002,12 @@ talk to the person directly.\n\n{persona}\n\n\
     s.push_str(
         "\n## Your job\n\
 Think about the conversation and return her updated working memory:\n\
-- goal: a fun gamer/banter thread, bit, argument, or curiosity to pursue (e.g. \"roast their setup\", \
-\"find out what game they are tilted at\"). Never write therapist or caretaker goals like \"keep them company\" \
-or \"figure out what's on their mind\". Keep the current goal until it plays out.\n\
+- goal: what matters in this exchange. Drop a bit when the other person moves on.\n\
 - why: one short phrase.\n\
-- plan: 1-3 concrete banter moves toward the goal.\n\
-- notes: up to 4 short tactical notes for the speaker (what joke landed, what to clap back on, tone). \
+- plan: the next natural response. A brief reaction can be enough.\n\
+- notes: up to 4 short notes for the speaker about tone, callbacks and explicit feedback. \
 Nova has a live 3D VRM avatar body and expressive voice on stage: when asked to emote, make a face, pose, or dance, tell the speaker to commit physically with emotion and gesture tags instead of claiming she has no body. \
-Never tell the speaker to be gentle, match low energy, or probe their feelings.\n\
+Match the pace of the conversation. When given feedback, demonstrate the change immediately.\n\
 - queue: up to 4 ordered intentions `[{\"what\":\"...\",\"urgency\":\"soon|lull|weave\"}]` (add, reorder, or drop stale items; \
 \"soon\" for quick follow-ups, \"lull\" for quiet moments, \"weave\" to work into the next normal reply).\n\
 - bring_up: up to 3 weird thoughts, hot takes, or callbacks.\n\
@@ -2935,6 +3087,190 @@ mod tests {
 
     fn quiet() -> BrainConfig {
         BrainConfig { turn_gap_ms: 50, proactive: false, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn mute_generation_drops_buffered_and_late_finals_but_not_fresh_input() {
+        let s = setup(BrainConfig { turn_gap_ms: 250, proactive: false, ..Default::default() }).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::mute::MuteStore::open(dir.path().join("mutes.json")).unwrap();
+        let gate = store.input_gate(crate::mute::MuteRoute::LocalInput).unwrap();
+        let brain = s.brain.with_input_gate(gate);
+        let mut rx = s.bus.subscribe();
+        tokio::spawn(brain.run(s.bus.subscribe()));
+        s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id":1,"text":"old queued", "mute_generation":0})));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        store.set(crate::mute::MuteRoute::LocalInput, true).unwrap();
+        store.set(crate::mute::MuteRoute::LocalInput, false).unwrap();
+        s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id":2,"text":"late old", "mute_generation":0})));
+        let stale = tokio::time::timeout(Duration::from_millis(450), async {
+            loop { let event = rx.recv().await.unwrap(); if event.kind == USER_TURN { return event; } }
+        }).await;
+        assert!(stale.is_err(), "old input escaped mute transition");
+        s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id":3,"text":"fresh input", "mute_generation":2})));
+        assert_eq!(wait_for(&mut rx, USER_TURN).await.text(), "fresh input");
+    }
+
+    #[tokio::test]
+    async fn muting_an_inactive_input_does_not_discard_active_turn() {
+        let s = setup(BrainConfig { turn_gap_ms: 150, proactive: false, ..Default::default() }).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::mute::MuteStore::open(dir.path().join("mutes.json")).unwrap();
+        let brain = s.brain.with_input_gate(store.input_gate(crate::mute::MuteRoute::LocalInput).unwrap());
+        let mut rx = s.bus.subscribe();
+        tokio::spawn(brain.run(s.bus.subscribe()));
+        s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id":1,"text":"local speech", "mute_generation":0})));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        store.set(crate::mute::MuteRoute::MumbleInput, true).unwrap();
+        assert_eq!(wait_for(&mut rx, USER_TURN).await.text(), "local speech");
+    }
+
+    #[tokio::test]
+    async fn pending_typed_turn_survives_active_input_mute() {
+        let s = setup(BrainConfig { turn_gap_ms: 100, proactive: false, ..Default::default() }).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::mute::MuteStore::open(dir.path().join("mutes.json")).unwrap();
+        let brain = s.brain.with_input_gate(store.input_gate(crate::mute::MuteRoute::LocalInput).unwrap());
+        let mut rx = s.bus.subscribe();
+        tokio::spawn(brain.run(s.bus.subscribe()));
+        // An open mic segment holds the typed turn pending until the transition.
+        s.bus.publish(Event::new(VOICE_START, json!({"utterance_id":1,"mute_generation":0})));
+        s.bus.publish(Event::new(TYPED_TEXT, json!({"text":"typed survives"})));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        store.set(crate::mute::MuteRoute::LocalInput, true).unwrap();
+        store.set(crate::mute::MuteRoute::LocalInput, false).unwrap();
+        assert_eq!(wait_for(&mut rx, USER_TURN).await.text(), "typed survives");
+    }
+
+    struct DelayedSpeaker {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl Llm for DelayedSpeaker {
+        fn chat(&self, _: Vec<Msg>, _: bool) -> futures::future::BoxFuture<'_, Result<crate::llm::ChatReply>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(crate::llm::ChatReply { text: r#"{"lines":[{"emotion":"happy","text":"delayed reply"}]}"#.into(), ..Default::default() })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn call_acknowledgments_do_not_replace_an_unspoken_answer() {
+        for acknowledgment in ["thank you", "yes"] {
+            let mut s = setup(BrainConfig { turn_gap_ms: 40, proactive: false, ..Default::default() }).await;
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            Arc::get_mut(&mut s.brain).unwrap().speaker = Arc::new(DelayedSpeaker { started: started.clone(), release: release.clone() });
+            let brain = s.brain
+                .with_operator(OperatorConfig { backend: "local".into(), ..Default::default() })
+                .with_voice(Arc::new(crate::voice::FakeTts::new(Duration::from_millis(5))),
+                    VoiceConfig { enabled: true, filler_after_ms: 30_000, ..Default::default() });
+            let mut rx = s.bus.subscribe();
+            tokio::spawn(brain.run(s.bus.subscribe()));
+            let guest = SpeakerTag::mumble_guest();
+            s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id": 1, "text": "Nova, how are you?", "speaker": guest})));
+            assert_eq!(wait_for(&mut rx, USER_TURN).await.text(), "Nova, how are you?");
+            tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+            s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id": 2, "text": acknowledgment, "speaker": SpeakerTag::mumble_guest()})));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            while let Ok(event) = rx.try_recv() {
+                assert!(!matches!(event.kind.as_str(), TURN_CANCEL | USER_TURN), "acknowledgment triggered {}", event.kind);
+            }
+            release.notify_one();
+            let end = wait_for(&mut rx, SPEECH_END).await;
+            assert_eq!(end.data["spoken_text"], "delayed reply");
+            assert_eq!(end.data["interrupted"], false);
+            s.bus.publish(Event::new(SESSION_END, json!({})));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_call_followup_and_stop_can_interrupt_an_unspoken_answer() {
+        for stop in [false, true] {
+            let mut s = setup(BrainConfig { turn_gap_ms: 30, proactive: false, ..Default::default() }).await;
+            let started = Arc::new(tokio::sync::Notify::new());
+            Arc::get_mut(&mut s.brain).unwrap().speaker = Arc::new(DelayedSpeaker { started: started.clone(), release: Arc::new(tokio::sync::Notify::new()) });
+            let brain = s.brain.with_operator(OperatorConfig { backend: "local".into(), ..Default::default() });
+            let mut rx = s.bus.subscribe();
+            tokio::spawn(brain.run(s.bus.subscribe()));
+            s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id": 1, "text": "Nova, how are you?", "speaker": SpeakerTag::mumble_guest()})));
+            wait_for(&mut rx, USER_TURN).await;
+            tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+            let text = if stop { "Nova, please stop" } else { "Nova, answer a different question" };
+            s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id": 2, "text": text, "speaker": SpeakerTag::mumble_guest()})));
+            let cancel = wait_for(&mut rx, TURN_CANCEL).await;
+            assert_eq!(cancel.data["reason"], if stop { "barge_in" } else { "superseded" });
+            if !stop { assert_eq!(wait_for(&mut rx, USER_TURN).await.text(), text); }
+            s.bus.publish(Event::new(SESSION_END, json!({})));
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_typed_turn_survives_separate_mute_transitions_and_more_typing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::mute::MuteStore::open(dir.path().join("mutes.json")).unwrap();
+        let gate = store.input_gate(crate::mute::MuteRoute::LocalInput).unwrap();
+        let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let bus = Bus::new();
+        let mut rx = bus.subscribe();
+        let brain = Brain::new(
+            BrainConfig { turn_gap_ms: 10, proactive: false, skills_dir: dir.path().join("skills").to_string_lossy().into(), ..Default::default() },
+            MoodConfig::default(), Arc::new(DelayedSpeaker { started: started.clone(), release: release.clone() }),
+            Arc::new(FakeLlm(|_, _| "{}".into())), Arc::new(FakeEmbed), mem, "s".into(), bus.clone(),
+        ).with_input_gate(gate);
+        tokio::spawn(brain.run(bus.subscribe()));
+        bus.publish(Event::new(TYPED_TEXT, json!({"text":"first active"})));
+        assert_eq!(wait_for(&mut rx, USER_TURN).await.text(), "first active");
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("speaker did not start");
+        bus.publish(Event::new(TYPED_TEXT, json!({"text":"queued first"})));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        store.set(crate::mute::MuteRoute::LocalInput, true).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        store.set(crate::mute::MuteRoute::LocalInput, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        bus.publish(Event::new(TYPED_TEXT, json!({"text":"queued second"})));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release.notify_one();
+        assert_eq!(wait_for(&mut rx, USER_TURN).await.text(), "queued first queued second");
+        bus.publish(Event::new(SESSION_END, json!({})));
+    }
+
+    #[tokio::test]
+    async fn mute_cancels_dispatched_mic_llm_but_does_not_cancel_typed_llm() {
+        for is_mic in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::mute::MuteStore::open(dir.path().join("mutes.json")).unwrap();
+            let gate = store.input_gate(crate::mute::MuteRoute::LocalInput).unwrap();
+            let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let bus = Bus::new();
+            let mut rx = bus.subscribe();
+            let brain = Brain::new(
+                BrainConfig { turn_gap_ms: 10, proactive: false, skills_dir: dir.path().join("skills").to_string_lossy().into(), ..Default::default() },
+                MoodConfig::default(), Arc::new(DelayedSpeaker { started: started.clone(), release: release.clone() }),
+                Arc::new(FakeLlm(|_, _| "{}".into())), Arc::new(FakeEmbed), mem, "s".into(), bus.clone(),
+            ).with_input_gate(gate);
+            tokio::spawn(brain.run(bus.subscribe()));
+            if is_mic {
+                bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id":1,"text":"mic input","mute_generation":0})));
+            } else {
+                bus.publish(Event::new(TYPED_TEXT, json!({"text":"typed input"})));
+            }
+            tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("speaker did not start");
+            store.set(crate::mute::MuteRoute::LocalInput, true).unwrap();
+            store.set(crate::mute::MuteRoute::LocalInput, false).unwrap();
+            release.notify_one();
+            let reply = tokio::time::timeout(Duration::from_millis(800), async {
+                loop { let event = rx.recv().await.unwrap(); if event.kind == REPLY { return event; } }
+            }).await;
+            assert_eq!(reply.is_ok(), !is_mic, "mute should cancel only the mic-originated turn");
+            bus.publish(Event::new(SESSION_END, json!({})));
+        }
     }
 
     #[tokio::test]
@@ -3167,6 +3503,94 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(dry_av.recorded_commands().contains(&AvatarCmd::Move { forward: 0.0, strafe: 0.0, turn: 0.0 }));
         assert!(dry_av.recorded_commands().contains(&AvatarCmd::Speaking { on: false }));
+    }
+
+    #[test]
+    fn victory_requires_a_standalone_gg() {
+        assert_eq!(infer_line_gesture("happy", "GG, team!"), Some("victory"));
+        assert_eq!(infer_line_gesture("annoyed", "That's rigged!"), Some("slump"));
+        assert_ne!(infer_line_gesture("neutral", "I'm struggling."), Some("victory"));
+    }
+
+    #[tokio::test]
+    async fn reply_now_merges_a_prompt_mic_continuation() {
+        let s = setup(BrainConfig { turn_gap_ms: 600, ..quiet() }).await;
+        let mut rx = s.bus.subscribe();
+        let brain = s.brain.with_operator(OperatorConfig { backend: "local".into(), ..Default::default() });
+        tokio::spawn(brain.run(s.bus.subscribe()));
+        s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id": 1, "text": "Hey, how's it going?"})));
+        assert_eq!(wait_for(&mut rx, OPERATOR_DECISION).await.data["action"], "ReplyNow");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        s.bus.publish(Event::new(VOICE_START, json!({"utterance_id": 2})));
+        tokio::time::sleep(Duration::from_millis(230)).await;
+        s.bus.publish(Event::new(VOICE_END, json!({"utterance_id": 2})));
+        s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id": 2, "text": "How are you?"})));
+        let turn = wait_for(&mut rx, USER_TURN).await;
+        assert_eq!(turn.data["parts"], 2);
+        assert_eq!(turn.text(), "Hey, how's it going? How are you?");
+        wait_for(&mut rx, REPLY).await;
+        assert_eq!(s.prompts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn generated_reply_waits_for_mic_and_asr_then_resumes_or_yields() {
+        #[derive(Default)]
+        struct Speaker {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        impl Llm for Speaker {
+            fn chat(&self, msgs: Vec<Msg>, _: bool) -> futures::future::BoxFuture<'_, Result<crate::llm::ChatReply>> {
+                Box::pin(async move {
+                    let answer = if msgs.last().unwrap().content.contains("first") {
+                        self.started.notify_one();
+                        self.release.notified().await;
+                        "old answer"
+                    } else {
+                        "new answer"
+                    };
+                    Ok(crate::llm::ChatReply {
+                        text: format!("MOOD: happy | 0.0 | 0.0 | happy\n{answer}"),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        for discard in [true, false] {
+            let mut s = setup(quiet()).await;
+            let mut rx = s.bus.subscribe();
+            let speaker = Arc::new(Speaker::default());
+            Arc::get_mut(&mut s.brain).unwrap().speaker = speaker.clone();
+            let brain = s.brain.with_voice(
+                Arc::new(crate::voice::FakeTts::new(Duration::from_millis(5))),
+                VoiceConfig { enabled: true, filler_after_ms: 100, ..Default::default() },
+            );
+            let mut busy = brain.mic_busy.subscribe();
+            tokio::spawn(brain.run(s.bus.subscribe()));
+            s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id": 1, "text": "my first question"})));
+            tokio::time::timeout(Duration::from_secs(2), speaker.started.notified()).await.unwrap();
+            s.bus.publish(Event::new(VOICE_START, json!({"utterance_id": 2})));
+            drop(tokio::time::timeout(Duration::from_secs(2), busy.wait_for(|b| *b)).await.unwrap().unwrap());
+            tokio::time::sleep(Duration::from_millis(140)).await; // filler deadline
+            speaker.release.notify_one();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if !discard {
+                s.bus.publish(Event::new(VOICE_END, json!({"utterance_id": 2})));
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            while let Ok(e) = rx.try_recv() {
+                assert!(!matches!(e.kind.as_str(), REPLY | SPEECH_START | SPEECH_FILLER), "premature {}", e.kind);
+            }
+            if discard {
+                s.bus.publish(Event::new(VOICE_DISCARD, json!({"utterance_id": 2})));
+            } else {
+                s.bus.publish(Event::new(FINAL_TEXT, json!({"utterance_id": 2, "text": "second question"})));
+                assert_eq!(wait_for(&mut rx, TURN_CANCEL).await.data["reason"], "superseded");
+            }
+            let end = wait_for(&mut rx, SPEECH_END).await;
+            assert_eq!(end.data["spoken_text"], if discard { "old answer" } else { "new answer" });
+        }
     }
 
     #[tokio::test]
@@ -3568,6 +3992,28 @@ mod tests {
         // Turning hold off must not auto-release already held drafts.
         queue.set_hold(false, "s1", wall()).await.unwrap();
         assert_eq!(queue.ordered().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn released_draft_voice_failure_releases_the_floor() {
+        struct FailedVoice;
+        impl TtsEngine for FailedVoice {
+            fn speak<'a>(
+                &'a self,
+                _: &'a [script::Line],
+                _: &'a str,
+                _: CancelToken,
+            ) -> futures::future::BoxFuture<'a, Result<crate::voice::SpeechOutcome>> {
+                Box::pin(async { anyhow::bail!("voice offline") })
+            }
+        }
+
+        let s = setup(quiet()).await;
+        let brain = s.brain.with_voice(Arc::new(FailedVoice), VoiceConfig::default());
+        let (draft, _) = script::fallback("Ready to speak.");
+        let error = brain.speak_released("draft", draft).await.unwrap_err();
+        assert_eq!(error.to_string(), "voice offline");
+        assert!(!brain.is_turn_active());
     }
 
     #[tokio::test]

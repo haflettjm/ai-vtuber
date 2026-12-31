@@ -168,8 +168,8 @@ nav{display:none}
   <span id="brain">Checking…</span>
   <div class="controls">
     <span id="conn">connecting</span>
-    <button id="mute" type="button" aria-pressed="false" title="Toggle microphone (M)">
-      <svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5a3 3 0 0 1 6 0v5M5 11a7 7 0 0 0 12 5m2-5v1m-7 6v4m-4 0h8"/></svg><span>Mute mic</span>
+    <button id="mute" type="button" aria-pressed="false" title="Toggle local microphone (M)">
+      <svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5a3 3 0 0 1 6 0v5M5 11a7 7 0 0 0 12 5m2-5v1m-7 6v4m-4 0h8"/></svg><span>Mute local mic</span>
     </button>
     <button id="stop" type="button" title="Interrupt current turn"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5h14v14H5z"/></svg>Interrupt</button>
   </div>
@@ -195,7 +195,40 @@ nav{display:none}
       <label>Nova’s voice<select id="voice-select" title="Switch ElevenLabs voice"></select></label>
     </div>
     <div class="card">
-      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg>Microphone</h2></div>
+      <details>
+        <summary>Mumble integration</summary>
+        <p class="sub">A call replaces local input and output. One call at a time.</p>
+        <p id="mumble-status" role="status">Disconnected</p>
+        <label style="display:flex;align-items:center"><input type="checkbox" data-mute-route="mumble_input"> Mute Mumble listening</label>
+        <label style="display:flex;align-items:center"><input type="checkbox" data-mute-route="mumble_output"> Mute Mumble speech</label>
+        <label>Server<input id="mumble-host" autocomplete="off"></label>
+        <label>Port<input id="mumble-port" type="number" min="1" max="65535" value="64738"></label>
+        <label>Nova’s username<input id="mumble-user" value="Nova" autocomplete="off"></label>
+        <label>Channel path (optional)<input id="mumble-channel" autocomplete="off"></label>
+        <label>Server password (optional)<input id="mumble-password" type="password" autocomplete="new-password"></label>
+        <label>Server CA certificate path (optional)<input id="mumble-ca" autocomplete="off"></label>
+        <label style="display:flex;align-items:center"><input id="mumble-insecure" type="checkbox"> Skip server certificate check</label>
+        <p class="sub">Nova’s certificate: data/mumble/nova-cert.pem</p>
+        <button id="mumble-connect" type="button">Connect</button>
+        <button id="mumble-disconnect" type="button">Disconnect</button>
+      </details>
+    </div>
+    <div class="card">
+      <details>
+        <summary>Discord voice (experimental)</summary>
+        <p class="sub">A call replaces local input and output. One call at a time. Voice receive is experimental.</p>
+        <p id="discord-status" role="status">Disconnected</p>
+        <label style="display:flex;align-items:center"><input type="checkbox" data-mute-route="discord_input"> Mute Discord listening</label>
+        <label style="display:flex;align-items:center"><input type="checkbox" data-mute-route="discord_output"> Mute Discord speech</label>
+        <label>Server ID<input id="discord-guild" inputmode="numeric" autocomplete="off"></label>
+        <label>Voice channel ID<input id="discord-channel" inputmode="numeric" autocomplete="off"></label>
+        <label>Bot token<input id="discord-token" type="password" autocomplete="new-password"></label>
+        <button id="discord-connect" type="button">Connect</button>
+        <button id="discord-disconnect" type="button">Disconnect</button>
+      </details>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg>Active audio input</h2></div>
       <div class="meters">
         <span>Level</span><div class="bar"><i id="lvl"></i></div><span class="val" id="lvl-v">--</span>
         <span>Speech</span><div class="bar p"><i id="prob"></i></div><span class="val" id="prob-v">0%</span>
@@ -441,6 +474,55 @@ async function loadVoices(){
   }catch(_){}
 }
 loadVoices();
+let mumbleLoaded=false,discordLoaded=false,mumbleState='starting',discordState='starting';
+function refreshCallButtons(){
+  $('mumble-connect').disabled=mumbleState!=='disconnected'||discordState!=='disconnected';
+  $('mumble-disconnect').disabled=mumbleState!=='connected';
+  $('discord-connect').disabled=discordState!=='disconnected'||mumbleState!=='disconnected';
+  $('discord-disconnect').disabled=discordState!=='connected';
+}
+async function refreshMumble(){
+  try{
+    const r=await fetch('/integrations/mumble');if(!r.ok)return;
+    const d=await r.json();
+    if(!mumbleLoaded){const s=d.settings;$('mumble-host').value=s.host;$('mumble-port').value=s.port;$('mumble-user').value=s.username;$('mumble-channel').value=s.channel;$('mumble-ca').value=s.ca_file;$('mumble-insecure').checked=s.insecure;mumbleLoaded=true;}
+    $('mumble-status').textContent=d.message||d.state;
+    mumbleState=d.state;refreshCallButtons();
+  }catch(_){}
+}
+refreshMumble();setInterval(refreshMumble,1000);
+async function refreshDiscord(){
+  try{
+    const r=await fetch('/integrations/discord');if(!r.ok)return;
+    const d=await r.json();
+    if(!discordLoaded){$('discord-guild').value=d.settings.guild_id;$('discord-channel').value=d.settings.channel_id;discordLoaded=true;}
+    $('discord-status').textContent=d.message||d.state;
+    discordState=d.state;refreshCallButtons();
+  }catch(_){}
+}
+refreshDiscord();setInterval(refreshDiscord,1000);
+$('discord-connect').addEventListener('click',async()=>{
+  const settings={guild_id:$('discord-guild').value.trim(),channel_id:$('discord-channel').value.trim()};
+  const token=$('discord-token').value;$('discord-token').value='';
+  $('discord-status').textContent='Connecting…';$('discord-connect').disabled=true;
+  try{const r=await fetch('/integrations/discord',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({settings,token})});
+    if(!r.ok){const d=await r.json();$('discord-status').textContent=d.error||'Connection failed';}else await refreshDiscord();
+  }catch(_){$('discord-status').textContent='Could not reach Nova';}
+});
+$('discord-disconnect').addEventListener('click',async()=>{
+  try{await fetch('/integrations/discord/disconnect',{method:'POST',headers:{'x-vtuber':'1'}});await refreshDiscord();}catch(_){$('discord-status').textContent='Could not reach Nova';}
+});
+$('mumble-connect').addEventListener('click',async()=>{
+  const settings={host:$('mumble-host').value,port:Number($('mumble-port').value),username:$('mumble-user').value,channel:$('mumble-channel').value,ca_file:$('mumble-ca').value,insecure:$('mumble-insecure').checked};
+  const password=$('mumble-password').value;$('mumble-password').value='';
+  $('mumble-status').textContent='Connecting…';$('mumble-connect').disabled=true;
+  try{const r=await fetch('/integrations/mumble',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({settings,password:password||null})});
+    if(!r.ok){const d=await r.json();$('mumble-status').textContent=d.error||'Connection failed';}else await refreshMumble();
+  }catch(_){$('mumble-status').textContent='Could not reach Nova';}
+});
+$('mumble-disconnect').addEventListener('click',async()=>{
+  try{await fetch('/integrations/mumble/disconnect',{method:'POST',headers:{'x-vtuber':'1'}});await refreshMumble();}catch(_){$('mumble-status').textContent='Could not reach Nova';}
+});
 fetch('/situation').then(r=>r.ok?r.json():null).then(s=>{if(s&&s.mode)$('situation-select').value=s.mode;}).catch(()=>{});
 $('situation-select').addEventListener('change',async ev=>{
   try{await fetch('/situation',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({mode:ev.target.value})});}catch(err){console.error(err);}
@@ -469,10 +551,17 @@ es.onerror=()=>{rig.reset('Disconnected');$('state-label').textContent='Disconne
 es.onmessage=m=>{try{onEvent(JSON.parse(m.data));}catch(err){console.error(err);}};
 function showMute(m){
   muted=m;const b=$('mute');b.setAttribute('aria-pressed',String(m));
-  b.querySelector('span').textContent=m?'Unmute':'Mute mic';
-  if(m){$('state-label').textContent='Mic muted';$('dot').className='dot muted';}
-  else if($('dot').classList.contains('muted')){$('state-label').textContent='Idle';$('dot').className='dot live';}
+  b.querySelector('span').textContent=m?'Unmute local mic':'Mute local mic';
 }
+async function refreshMutes(){
+  try{const r=await fetch('/mutes');if(!r.ok)return;const d=await r.json();showMute(d.local_input);
+    document.querySelectorAll('[data-mute-route]').forEach(el=>{el.checked=!!d[el.dataset.muteRoute];});
+  }catch(_){}
+}
+document.querySelectorAll('[data-mute-route]').forEach(el=>el.addEventListener('change',async()=>{
+  try{const r=await fetch('/mutes',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({route:el.dataset.muteRoute,muted:el.checked})});if(!r.ok)await refreshMutes();}catch(_){await refreshMutes();}
+}));
+refreshMutes();setInterval(refreshMutes,1000);
 async function toggleMute(){
   const want=!muted;
   try{const r=await fetch('/mute',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({muted:want})});
@@ -483,7 +572,9 @@ document.addEventListener('keydown',e=>{
   if((e.key==='m'||e.key==='M')&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)){e.preventDefault();toggleMute();}
 });
 es.addEventListener('meter',m=>{
-  const d=JSON.parse(m.data);if(d.muted!==muted)showMute(d.muted);
+  const d=JSON.parse(m.data);
+  if(d.muted){$('state-label').textContent='Input muted';$('dot').className='dot muted';}
+  else if($('dot').classList.contains('muted')){$('state-label').textContent='Idle';$('dot').className='dot live';}
   const db=20*Math.log10(Math.max(d.level||0.000001,0.000001));
   $('lvl').style.transform=`scaleX(${Math.max(0,Math.min(1,1+db/60))})`;
   $('lvl-v').textContent=Math.round(db)+' dB';

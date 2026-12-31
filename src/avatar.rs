@@ -210,6 +210,7 @@ pub enum AvatarCmd {
     Gesture { name: String },
     Gaze { x: f32, y: f32 },
     ParamFloat { name: String, value: f32 },
+    ParamInt { name: String, value: i32 },
     ParamBool { name: String, value: bool },
     Chatbox { text: String },
     Move { forward: f32, strafe: f32, turn: f32 },
@@ -243,6 +244,7 @@ impl AvatarCmd {
             Self::Gesture { .. } => "gesture",
             Self::Gaze { .. } => "gaze",
             Self::ParamFloat { .. } => "param_float",
+            Self::ParamInt { .. } => "param_int",
             Self::ParamBool { .. } => "param_bool",
             Self::Chatbox { .. } => "chatbox",
             Self::Move { .. } => "move",
@@ -257,6 +259,7 @@ impl AvatarCmd {
             Self::Move { .. }
                 | Self::Chatbox { .. }
                 | Self::ParamFloat { .. }
+                | Self::ParamInt { .. }
                 | Self::ParamBool { .. }
                 | Self::TrackerPose { .. }
         )
@@ -278,6 +281,7 @@ impl AvatarCmd {
                 ("/avatar/parameters/GazeY".into(), vec![OscArg::Float(*y)]),
             ],
             Self::ParamFloat { name, value } => vec![(param_addr(name), vec![OscArg::Float(*value)])],
+            Self::ParamInt { name, value } => vec![(param_addr(name), vec![OscArg::Int(*value)])],
             Self::ParamBool { name, value } => vec![(param_addr(name), vec![OscArg::Bool(*value)])],
             Self::Chatbox { text } => vec![("/chatbox/input".into(), vec![OscArg::Str(text.clone()), OscArg::Bool(true)])],
             Self::Move { forward, strafe, turn } => vec![

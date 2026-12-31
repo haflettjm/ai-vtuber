@@ -8,7 +8,7 @@ const USER_SURFACE: Color32 = Color32::from_rgb(21, 25, 33);
 
 pub(super) fn show(ui: &mut egui::Ui, m: &Model) {
     let mut empty = true;
-    for e in &m.history {
+    for e in &m.session {
         let (name, tag, accent, bg): (&str, String, Color32, Color32) = match e.kind.as_str() {
             events::TYPED_TEXT => ("Host", "typed".to_string(), BLUE, USER_SURFACE),
             events::FINAL_TEXT => {

@@ -18,7 +18,7 @@ body,main { display:grid; grid-template: minmax(0,1fr) / minmax(0,1fr) }
 main { position:relative }
 canvas { width:100%; height:100%; display:block; position:absolute }
 [hidden],html:not(.studio) .hud { display:none !important }
-.studio body { background:#111317; grid-template:auto minmax(0,1fr) / minmax(0,1fr) 314px }
+.studio body { background:#111317; grid-template:auto minmax(0,1fr) / minmax(0,1fr) 356px }
 header,aside { background:var(--panel) }
 header,.row,footer { display:flex; align-items:center; gap:12px }
 header { grid-column:1/-1; padding:15px 22px; border-bottom:1px solid var(--line) }
@@ -59,6 +59,17 @@ button[aria-pressed=true] { background:#163243; border-color:#2679a0; color:#86d
 .slider-row span { font-size:12px; color:#d7e0ec }
 .slider-row output { font:12px/1 ui-monospace,monospace; color:var(--accent); min-width:4.5ch; text-align:right }
 .slider-row input[type=range] { grid-column:1/-1; width:100%; accent-color:var(--accent); margin:0; cursor:pointer }
+.avatar-grid { grid-template-columns:repeat(3,minmax(0,1fr)) }
+.wardrobe-tabs { grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:10px }
+.wardrobe-tabs button { min-height:28px; font-size:12px; padding:4px }
+.wardrobe-group { margin-bottom:10px }
+.wardrobe-group > span { display:block; font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.08em; margin-bottom:5px }
+.wardrobe-pills { display:flex; flex-wrap:wrap; gap:5px }
+.wardrobe-pills button { min-height:28px; font-size:12px; padding:4px 8px; flex:0 1 auto }
+.toggle-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px; margin-top:8px }
+.toggle-grid button { min-height:29px; font-size:12px; padding:4px 6px }
+#outfit-presets { grid-template-columns:repeat(3,minmax(0,1fr)); margin-bottom:10px }
+#outfit-presets button { min-height:28px; font-size:12px; padding:4px }
 @media(max-width:720px) {
  .studio body { grid-template:auto minmax(0,1fr) min(42dvh,340px) / minmax(0,1fr) }
  aside { border:0; border-top:1px solid var(--line) }
@@ -85,6 +96,13 @@ button[aria-pressed=true] { background:#163243; border-color:#2679a0; color:#86d
     <div class="row"><button id="open">Open .vrm or .vrma</button><button id="stop" hidden>Stop clip</button></div>
     <input id="file" type="file" accept=".vrm,.vrma" hidden>
   </section>
+  <section id="avatar-sec" hidden><h2>Avatar</h2><div id="avatar-list" class="grid avatar-grid"></div></section>
+  <section id="wardrobe-sec" hidden>
+    <h2>Wardrobe &amp; VRChat</h2>
+    <div id="outfit-presets" class="grid"></div>
+    <div id="wardrobe-tabs" class="grid wardrobe-tabs"></div>
+    <div id="wardrobe-controls"></div>
+  </section>
   <section><h2>Camera</h2><div id="cameras" class="grid"></div></section>
   <section><h2>Voice</h2><div class="row readout">Viseme <div id="meter"><div id="level"></div></div><span id="viseme">Off</span></div></section>
   <section><h2>Expression</h2><div id="expressions" class="grid"></div></section>
@@ -102,6 +120,6 @@ button[aria-pressed=true] { background:#163243; border-color:#2679a0; color:#86d
     <small id="telemetry-line" class="readout" style="display:block;margin-top:8px">Telemetry waiting…</small>
   </section>
 </aside>
-<script type="module" src="/avatar.js?v=6"></script>
+<script type="module" src="/avatar.js?v=7"></script>
 </body>
 </html>

@@ -1,3 +1,5 @@
+**Beads workflow** — Follow analysis → discovery → root-cause-proposal → untested → test-analysis → ready-for-review → done. Read `.agents/skills/beads/SKILL.md` before ticket work. Its phase rules supersede generic ticket examples below. Run `bd-phase new "Title"` or `bd-phase start ID` for an existing outcome. Claim the returned child with `bd update CHILD --claim -s CURRENT` using its phase. Run `bd-phase CHILD FROM TO "evidence"` and dispatch the returned successor (discovery-xyz → plan-xyz) until review or a blocker. Give a small agent one scoped action and one check. Require results and review approval before done (closed + done label).
+
 # Project Instructions for AI Agents
 
 This file provides instructions and context for AI coding agents working on this project.
@@ -12,8 +14,8 @@ This project uses **bd (beads)** for issue tracking. Run `bd prime` to see full 
 ```bash
 bd ready              # Find available work
 bd show <id>          # View issue details
-bd update <id> --claim  # Claim work
-bd close <id>         # Complete work
+bd update <id> --claim -s CURRENT  # Claim work
+bd-phase <id> ready-for-review done "approval and evidence"
 ```
 
 ### Rules
@@ -38,7 +40,7 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 1. **File issues for remaining work** - Create beads for anything that needs follow-up
 2. **Run quality gates** (if code changed) - Tests, linters, builds
-3. **Update issue status** - Close finished work, update in-progress items
+3. **Update issue status** - Finish reviewed work, update in-progress items
 4. **Handle git/sync by active profile**:
    ```bash
    # Conservative/minimal/default: report status and proposed commands; wait for approval.

@@ -136,33 +136,45 @@ def add_planted_knees(
         rot[f"{side}Foot"] = (-0.85 * knee, pelvis_yaw * 0.3, -leg_z + pelvis_roll * 0.85)
 
 
+def shift_weight(rot: dict[str, tuple[float, float, float]], shift: float, drop: float) -> tuple[float, float, float]:
+    """Solve the knee bend for a lateral shift with a level pelvis and flat feet."""
+    # Approximate the normalized rig in VRMA units (rest hip height 0.85).
+    thigh, shin = 0.345, 0.395
+    vertical = thigh + shin - drop
+    reach = math.hypot(vertical, shift)
+    roll = -math.atan2(shift, vertical)
+    cos_knee = (reach ** 2 - thigh ** 2 - shin ** 2) / (2 * thigh * shin)
+    knee = math.acos(min(1.0, max(-1.0, cos_knee)))
+    pitch = -math.atan2(shin * math.sin(knee), thigh + shin * math.cos(knee))
+    for side in ("left", "right"):
+        rot[f"{side}UpperLeg"] = (pitch, 0.0, roll)
+        rot[f"{side}LowerLeg"] = (knee, 0.0, 0.0)
+        rot[f"{side}Foot"] = (-pitch - knee, 0.0, -roll)
+    return shift, REST_HIPS_Y - drop, 0.0
+
+
 def sample_stretch(t: float, dur: float) -> tuple[dict[str, tuple[float, float, float]], tuple[float, float, float], dict[str, float]]:
     u = t / dur
-    a = envelope(u, 0.22, 0.28)
-    side_sway = math.sin(u * math.pi * 2.0) * 0.055 * a
-    rot, hips, expr = rest_pose_frame()
-    rot["hips"] = (-0.03 * a, 0.0, 0.02 * a)
-    rot["spine"] = (-0.09 * a, 0.0, side_sway)
-    rot["chest"] = (-0.11 * a, 0.0, side_sway * 0.8)
-    rot["upperChest"] = (-0.10 * a, 0.0, side_sway * 0.6)
-    rot["neck"] = (-0.08 * a, 0.0, 0.04 * a)
-    rot["head"] = (-0.16 * a, 0.06 * a, 0.09 * a)
-    rot["leftShoulder"] = (0.0, 0.0, -0.22 * a)
-    rot["rightShoulder"] = (0.0, 0.0, 0.22 * a)
-    # Wide overhead V-stretch clear of face and head
-    rot["leftUpperArm"] = lerp3(rot["leftUpperArm"], (-0.22, -0.18, 0.38), a)
-    rot["rightUpperArm"] = lerp3(rot["rightUpperArm"], (-0.22, 0.18, -0.38), a)
-    rot["leftLowerArm"] = lerp3(rot["leftLowerArm"], (0.0, -0.18, -0.28), a)
-    rot["rightLowerArm"] = lerp3(rot["rightLowerArm"], (0.0, 0.18, 0.28), a)
-    rot["leftHand"] = lerp3(rot["leftHand"], (0.0, 0.0, -0.18), a)
-    rot["rightHand"] = lerp3(rot["rightHand"], (0.0, 0.0, 0.18), a)
-    for side in ("left", "right"):
-        splay_t = lerp3((0.16, 0.22, 0.12), (-0.10, 0.04, 0.02), a)
-        splay_c = tuple((1.0 - a) * c0 + a * c1 for c0, c1 in zip((0.18, 0.25, 0.32, 0.39), (0.02, 0.04, 0.06, 0.08)))
-        set_finger_profile(rot, side, splay_t, splay_c)  # type: ignore[arg-type]
-    hips = (0.0, REST_HIPS_Y + 0.015 * a, 0.0)
-    add_planted_knees(rot, 0.0, 0.0)
-    expr["relaxed"] = 0.80 * a
+    reach = envelope(u, 0.34, 0.32)
+    bend = smoothstep(0.18, 0.5, u) * smoothstep(0.90, 0.58, u)
+    rot, _, expr = rest_pose_frame()
+    # Lead with the left hand, then lengthen that flank over the opposite leg.
+    hips = shift_weight(rot, 0.055 * bend, 0.008 * reach)
+    rot["spine"] = (-0.04 * reach, -0.06 * bend, 0.14 * bend)
+    rot["chest"] = (-0.05 * reach, -0.08 * bend, 0.13 * bend)
+    rot["upperChest"] = (-0.04 * reach, 0.0, 0.09 * bend)
+    rot["neck"] = (-0.02 * reach, 0.0, -0.05 * bend)
+    rot["head"] = (-0.05 * reach, 0.12 * bend, -0.12 * bend)
+    rot["leftShoulder"] = (0.0, 0.0, 0.11 * reach)
+    rot["leftUpperArm"] = lerp3(rot["leftUpperArm"], (-0.08, -0.30, 0.0), reach)
+    rot["leftLowerArm"] = lerp3(rot["leftLowerArm"], (0.0, -0.18, 0.30), reach)
+    rot["leftHand"] = lerp3(rot["leftHand"], (-0.10, 0.02, -0.07), reach)
+    rot["rightUpperArm"] = lerp3(rot["rightUpperArm"], (0.0, 0.04, 1.11), reach)
+    rot["rightLowerArm"] = lerp3(rot["rightLowerArm"], (0.0, 0.71, 1.04), reach)
+    thumb = lerp3((0.16, 0.22, 0.12), (-0.10, 0.04, 0.02), reach)
+    curls = tuple(c * (1.0 - 0.8 * reach) for c in (0.18, 0.25, 0.32, 0.39))
+    set_finger_profile(rot, "left", thumb, curls)
+    expr["relaxed"] = 0.72 * reach
     return rot, hips, expr
 
 
@@ -197,34 +209,35 @@ def sample_laugh_hard(t: float, dur: float) -> tuple[dict[str, tuple[float, floa
 
 def sample_victory(t: float, dur: float) -> tuple[dict[str, tuple[float, float, float]], tuple[float, float, float], dict[str, float]]:
     u = t / dur
-    a = envelope(u, 0.22, 0.26)
-    stance = 0.65 * a
+    # Wind up low, spring across to the opposite side and settle in two beats.
+    dip = smoothstep(0.0, 0.18, u) * smoothstep(0.37, 0.18, u)
+    a = smoothstep(0.10, 0.41, u) * smoothstep(1.0, 0.70, u)
+    settle = smoothstep(0.37, 0.56, u) * smoothstep(0.85, 0.60, u)
     rot, _, expr = rest_pose_frame()
-    rot["hips"] = (0.02 * a, 0.10 * a, -0.07 * a)
-    rot["spine"] = (-0.02 * a, -0.06 * a, 0.05 * a)
-    rot["chest"] = (-0.03 * a, -0.05 * a, 0.04 * a)
-    rot["upperChest"] = (-0.03 * a, -0.04 * a, 0.03 * a)
-    rot["neck"] = (-0.02 * a, 0.04 * a, -0.04 * a)
-    rot["head"] = (-0.04 * a, 0.08 * a, -0.10 * a)
-    # Right arm raises outward to the right of her head in a peace sign
-    rot["rightShoulder"] = (0.0, 0.08 * a, 0.14 * a)
-    rot["rightUpperArm"] = lerp3(rot["rightUpperArm"], (-0.08, 0.16, 0.14), a)
-    rot["rightLowerArm"] = lerp3(rot["rightLowerArm"], (0.0, 0.14, -1.28), a)
-    rot["rightHand"] = lerp3(rot["rightHand"], (0.0, -0.18, 0.14), a)
-    # Left hand rests casually near hip
-    rot["leftShoulder"] = (0.0, 0.0, -0.08 * a)
-    rot["leftUpperArm"] = lerp3(rot["leftUpperArm"], (0.08, -0.15, -0.82), a)
-    rot["leftLowerArm"] = lerp3(rot["leftLowerArm"], (0.0, -0.32, 1.06), a)
-    rot["leftHand"] = lerp3(rot["leftHand"], (0.0, 0.12, -0.14), a)
+    hips = shift_weight(rot, -0.033 * dip + 0.066 * a - 0.018 * settle,
+                        0.045 * dip + 0.007 * a + 0.016 * settle)
+    twist = a - 0.65 * dip - 0.35 * settle
+    rot["spine"] = (0.08 * dip, -0.10 * twist, 0.10 * twist)
+    rot["chest"] = (0.07 * dip - 0.05 * a, -0.12 * twist, 0.07 * twist)
+    rot["upperChest"] = (-0.03 * a, -0.06 * twist, 0.04 * twist)
+    rot["neck"] = (-0.03 * dip, 0.07 * twist, -0.06 * twist)
+    rot["head"] = (-0.04 * a + 0.12 * settle, 0.15 * twist, -0.25 * a + 0.09 * settle)
+    rot["rightShoulder"] = (0.0, 0.05 * a, -0.07 * a)
+    rot["rightUpperArm"] = lerp3(rot["rightUpperArm"], (0.0, 0.31, 0.11 + 0.24 * settle), a)
+    rot["rightLowerArm"] = lerp3(rot["rightLowerArm"], (0.0, 0.20, -1.63), a)
+    rot["rightHand"] = lerp3(rot["rightHand"], (-1.22, -0.10, -0.12), a)
+    rot["leftUpperArm"] = lerp3(rot["leftUpperArm"], (0.0, -0.04, -1.03), a)
+    rot["leftLowerArm"] = lerp3(rot["leftLowerArm"], (0.0, -0.67, -1.18), a)
     # Right V peace-sign fingers
-    v_t = lerp3((0.16, 0.22, 0.12), (0.48, 0.62, 0.45), a)
+    v_t = lerp3((0.16, 0.22, 0.12), (-0.26, -0.40, -0.32), a)
     v_c = tuple((1.0 - a) * c0 + a * c1 for c0, c1 in zip((0.18, 0.25, 0.32, 0.39), (0.02, 0.03, 1.20, 1.26)))
     set_finger_profile(rot, "right", v_t, v_c)  # type: ignore[arg-type]
     hip_t = lerp3((0.16, 0.22, 0.12), (0.25, 0.35, 0.20), a)
     hip_c = tuple((1.0 - a) * c0 + a * c1 for c0, c1 in zip((0.18, 0.25, 0.32, 0.39), (0.55, 0.62, 0.68, 0.75)))
     set_finger_profile(rot, "left", hip_t, hip_c)  # type: ignore[arg-type]
-    hips = (0.045 * a, REST_HIPS_Y - 0.008 * a, 0.0)
-    add_planted_knees(rot, 0.008 * a, stance)
+    # Spread the extended fingers across the palm for a readable V.
+    rot["rightIndexProximal"] = (0.0, 0.18 * a, v_c[0])
+    rot["rightMiddleProximal"] = (0.0, -0.12 * a, v_c[1])
     expr["happy"] = 0.85 * a
     return rot, hips, expr
 
@@ -320,9 +333,9 @@ def sample_dance(t: float, dur: float) -> tuple[dict[str, tuple[float, float, fl
 
 
 CLIPS = {
-    "stretch": (2.8, sample_stretch),
+    "stretch": (3.4, sample_stretch),
     "laugh_hard": (2.4, sample_laugh_hard),
-    "victory": (2.3, sample_victory),
+    "victory": (3.0, sample_victory),
     "cheer": (2.2, sample_cheer),
     "slump": (2.5, sample_slump),
     "dance": (3.2, sample_dance),

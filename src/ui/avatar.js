@@ -171,7 +171,10 @@ function applySpringRig(dt) {
       st = { x: tgt.x, y: tgt.y, z: tgt.z, vx: 0, vy: 0, vz: 0 };
       springPose.set(name, st);
     } else {
-      const w = boneOmega(name) * tuning.spring_stiffness;
+      // Preserve short speech beats even at soft spring settings.
+      const base = boneOmega(name);
+      const w = base * ((base >= 7 || name === 'chest' || name === 'upperChest') && (speaking || active.size)
+        ? .85 + .65 * tuning.spring_stiffness : tuning.spring_stiffness);
       [st.x, st.vx] = stepSpring1D(st.x, st.vx, tgt.x, w, dt);
       [st.y, st.vy] = stepSpring1D(st.y, st.vy, tgt.y, w, dt);
       [st.z, st.vz] = stepSpring1D(st.z, st.vz, tgt.z, w, dt);
@@ -221,6 +224,8 @@ function restorePose() {
     node.quaternion.copy(q);
     node.position.copy(p);
   }
+  for (const b of earBones) if (!b.isSpring) b.node.quaternion.copy(b.q);
+  for (const b of tailBones) if (!b.isSpring) b.node.quaternion.copy(b.q);
 }
 function basePose() {
   restorePose();
@@ -268,6 +273,7 @@ const affect = { happy: 0, sad: 0, relaxed: 0, angry: 0, surprised: 0 };
 const mouth = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
 let emotion = 'neutral', viseme = '', weight = 0, rms = 0, frameTime = -Infinity;
 let speaking = false, listening = false, thinking = false, energy = .55, valence = 0;
+let awaitingSpeechStart = false;
 let listen = 0, ponder = 0, pauseAt = -Infinity;
 let lookX = 0, lookY = 0, squint = 0, smile = 0, surprise = 0;
 let blinkAt = 2, glanceAt = 0, glanceX = 0, glanceY = 0, gazeX = 0, gazeY = 0;
@@ -296,7 +302,7 @@ let eyeClose = 0;
 function updateFaceState(t, dt) {
   const manager = vrm.expressionManager;
   if (t > blinkAt + .155) blinkAt = t + 2 + Math.random() * 4;
-  const blink = t < blinkAt ? 0 : sin((t - blinkAt) * PI / .155);
+  const blink = autoBlinksOn ? (t < blinkAt ? 0 : sin((t - blinkAt) * PI / .155)) : 0;
   let clipBlink = 0;
   const clipExpr = { happy: 0, sad: 0, relaxed: 0, angry: 0, surprised: 0 };
   for (const layer of clipLayers) {
@@ -372,7 +378,7 @@ function applyDirectMorphs() {
 
     setRawMorph('Fcl_EYE_Close_L', isTeasing ? Math.max(eyeClose, .18) : isAnnoyed ? Math.max(eyeClose, .16) : eyeClose);
     setRawMorph('Fcl_EYE_Close_R', isAnnoyed ? Math.max(eyeClose, .16) : eyeClose);
-    setRawMorph('Fcl_EYE_Fun', (isTeasing ? .75 : Math.max(affect.happy * .65, affect.relaxed * .45)) * blinkDuck);
+    setRawMorph('Fcl_EYE_Fun', (isTeasing ? .38 : Math.max(affect.happy * .42, affect.relaxed * .45)) * blinkDuck);
     setRawMorph('Fcl_EYE_Joy_L', Math.max(isLaughing ? affect.happy * .75 : affect.happy * .32, affect.relaxed * .45, m('cheekSquintLeft') * .8) * blinkDuck);
     setRawMorph('Fcl_EYE_Joy_R', Math.max(isLaughing ? affect.happy * .75 : affect.happy * .32, affect.relaxed * .45, m('cheekSquintRight') * .8) * blinkDuck);
     setRawMorph('Fcl_EYE_Angry', Math.max(affect.angry * .92, isAnnoyed ? .65 : 0));
@@ -380,7 +386,7 @@ function applyDirectMorphs() {
     setRawMorph('Fcl_EYE_Surprised', Math.max(affect.surprised * .95, m('eyeWideLeft') * 1.2, m('eyeWideRight') * 1.2) * blinkDuck);
     setRawMorph('Fcl_EYE_Spread', affect.surprised * .68 * blinkDuck);
 
-    setRawMorph('Fcl_BRW_Surprised', Math.max(affect.surprised * .95, m('browInnerUp') * 1.1, (m('browOuterUpLeft') + m('browOuterUpRight')) * .65));
+    setRawMorph('Fcl_BRW_Surprised', Math.max(pulse * .65, affect.surprised * .95, m('browInnerUp') * 1.1, (m('browOuterUpLeft') + m('browOuterUpRight')) * .65));
     setRawMorph('Fcl_BRW_Angry', Math.max(affect.angry * .95, (m('browDownLeft') + m('browDownRight')) * .7, isAnnoyed ? .6 : 0));
     setRawMorph('Fcl_BRW_Sorrow', Math.max(affect.sad * .95, neuroEm[2] * .7, m('browInnerUp') * .5 * (1 - affect.surprised)));
     setRawMorph('Fcl_BRW_Fun', Math.max(affect.happy * .75, affect.relaxed * .42, isTeasing ? .72 : 0));
@@ -407,12 +413,92 @@ function applyDirectMorphs() {
     setRawMorph('Fcl_MTH_Sorrow', affect.sad * .75 * openDuck);
     setRawMorph('Fcl_MTH_Surprised', affect.surprised * .55 * openDuck);
   } else if (rigTier === 'arkit52') {
+    const m = name => morphState[ARKIT_IDX[name]];
+    const rawJaw = Math.max(m('jawOpen') * 1.35, weight * .9) * (1 - m('mouthClose') * .65);
+    const openDuck = clamp(1 - .55 * clamp(rawJaw, 0, 1), 0, 1);
+    const blinkDuck = clamp(1 - eyeClose, 0, 1);
+    const isTeasing = emotion === 'teasing';
+    const isAnnoyed = emotion === 'annoyed' || emotion === 'angry';
+    const isShy = emotion === 'shy';
+    const isLaughing = active.has('laugh') || active.has('laugh_hard');
+    const faceOv = vrchatFaceOverride;
+
+    const add = new Float32Array(52);
+    const bump = (n, v) => {
+      const idx = ARKIT_IDX[n];
+      if (idx !== undefined) add[idx] = Math.max(add[idx], clamp(v, 0, 1));
+    };
+
+    // Heuristic vowel fallback when NeuroSync morphs are inactive
+    bump('jawOpen', Math.max(mouth.aa * .75, mouth.oh * .55, mouth.ee * .4, mouth.ih * .32, mouth.ou * .28));
+    bump('mouthFunnel', mouth.oh * .8);
+    bump('mouthPucker', mouth.ou * .85);
+    bump('mouthStretchLeft', Math.max(mouth.ih * .65, mouth.ee * .45));
+    bump('mouthStretchRight', Math.max(mouth.ih * .65, mouth.ee * .45));
+
+    // Conversational emotion expressions
+    if (affect.happy > .05 || isLaughing) {
+      const h = Math.max(affect.happy, isLaughing ? .85 : 0);
+      bump('mouthSmileLeft', h * .78 * openDuck);
+      bump('mouthSmileRight', h * .78 * openDuck);
+      bump('cheekSquintLeft', h * .65 * blinkDuck);
+      bump('cheekSquintRight', h * .65 * blinkDuck);
+      bump('browInnerUp', h * .28);
+    }
+    if (isTeasing) {
+      bump('mouthSmileLeft', .68 * openDuck);
+      bump('mouthSmileRight', .32 * openDuck);
+      bump('eyeSquintLeft', .55 * blinkDuck);
+      bump('browOuterUpRight', .45);
+    }
+    if (affect.sad > .05) {
+      bump('browInnerUp', affect.sad * .82);
+      bump('mouthFrownLeft', affect.sad * .65 * openDuck);
+      bump('mouthFrownRight', affect.sad * .65 * openDuck);
+    }
+    if (affect.angry > .05 || isAnnoyed) {
+      const a = Math.max(affect.angry, isAnnoyed ? .65 : 0);
+      bump('browDownLeft', a * .8);
+      bump('browDownRight', a * .8);
+      bump('eyeSquintLeft', a * .45 * blinkDuck);
+      bump('eyeSquintRight', a * .45 * blinkDuck);
+      bump('mouthFrownLeft', a * .4 * openDuck);
+      bump('mouthFrownRight', a * .4 * openDuck);
+    }
+    if (affect.surprised > .05) {
+      bump('eyeWideLeft', affect.surprised * .85 * blinkDuck);
+      bump('eyeWideRight', affect.surprised * .85 * blinkDuck);
+      bump('browInnerUp', affect.surprised * .75);
+      bump('browOuterUpLeft', affect.surprised * .75);
+      bump('browOuterUpRight', affect.surprised * .75);
+      bump('jawOpen', affect.surprised * .32);
+    }
+    if (isShy) {
+      bump('mouthSmileLeft', .38 * openDuck);
+      bump('mouthSmileRight', .38 * openDuck);
+      bump('browInnerUp', .42);
+    }
+
+    // VRChat hand-gesture face override (from VRChat tab)
+    if (faceOv === 'fist') { bump('mouthSmileLeft', .72 * openDuck); bump('eyeSquintLeft', .5); }
+    else if (faceOv === 'open') { bump('mouthSmileLeft', .9 * openDuck); bump('mouthSmileRight', .9 * openDuck); bump('cheekSquintLeft', .6); bump('cheekSquintRight', .6); }
+    else if (faceOv === 'point') { bump('eyeWideLeft', .9); bump('eyeWideRight', .9); bump('browInnerUp', .8); bump('jawOpen', .35); }
+    else if (faceOv === 'peace') { bump('eyeBlinkLeft', .95); bump('mouthSmileLeft', .65 * openDuck); bump('mouthSmileRight', .65 * openDuck); }
+    else if (faceOv === 'rock') { bump('browDownLeft', .9); bump('browDownRight', .9); bump('mouthFrownLeft', .65 * openDuck); bump('mouthFrownRight', .65 * openDuck); }
+    else if (faceOv === 'gun') { bump('browInnerUp', .85); bump('mouthFrownLeft', .72 * openDuck); bump('mouthFrownRight', .72 * openDuck); }
+
     for (let i = 0; i < 52; i++) {
       const n = ARKIT_52[i];
-      const val = (n === 'eyeBlinkLeft' || n === 'eyeBlinkRight') ? eyeClose : morphState[i];
+      const val = (n === 'eyeBlinkLeft' || n === 'eyeBlinkRight')
+        ? Math.max(eyeClose, add[i])
+        : Math.max(morphState[i], add[i]);
       const setter = arkitBindings.get(n);
-      if (setter) setter(val);
+      if (setter) setter(clamp(val, 0, 1));
     }
+    // Drive optional blush emote shape keys on Body when shy/happy
+    const blush = isShy ? .85 : clamp(affect.happy * .35, 0, .5);
+    setMeshShapeKey('Body', 'Emote - Blush Transparent', blush);
+    setMeshShapeKey('Body', 'Emote - Blush', blush * .7);
   }
 }
 let stance = 0, stanceTarget = .55, nextStanceAt = 2.5, hipBounce = 0;
@@ -439,11 +525,9 @@ function animateFingers(t, dt) {
     if (hf.override) {
       profName = hf.override;
     } else if (h.lift > .2) {
-      if (h.arch === 1 && sign !== lead) profName = 'hip_rest';
-      else if (h.arch === 2 && sign === lead) profName = 'index_lead';
-      else if (h.arch === 3 || h.arch === 5) profName = 'splay_open';
-      else if (h.arch === 4) profName = 'pinch_talk';
-      else profName = h.turn > .5 ? 'cupped' : 'pinch_talk';
+      const phrase = phrases[phraseArch];
+      profName = (sign === lead ? phrase.leadPose : phrase.otherPose)
+        ?? (h.turn > .5 ? 'cupped' : 'pinch_talk');
     } else if (ponder > .3 && side === 'right') {
       profName = 'pinch_talk';
     }
@@ -469,36 +553,41 @@ function animateFingers(t, dt) {
 }
 
 function hipsAndLegs(t, dt, breath, sway) {
-  if (t >= nextStanceAt) {
+  if (!speaking && t >= nextStanceAt) {
     nextStanceAt = t + 2.4 + Math.random() * 2.4;
     stanceTarget = (stanceTarget >= 0 ? -1 : 1) * (.55 + Math.random() * .4);
   }
   const swayAmp = tuning.idle_sway;
   const attBias = (emotion === 'teasing' || emotion === 'annoyed') ? 1.15 : 1;
-  stance = damp(stance, clamp(stanceTarget * attBias * swayAmp, -1, 1), speaking ? 3.8 : 2.3, dt);
-  const bounceTgt = (-.018 * pulse + .008 * envelope * sin(t * 6.2) + .006 * affect.happy * sin(t * 5.2)) * Math.max(.35, swayAmp);
+  const target = clamp(stanceTarget * attBias * swayAmp, -1, 1);
+  stance = damp(stance, target, speaking ? 3.8 : 2.3, dt);
+  // Soften both knees as the weight crosses the midline, then settle on the
+  // supporting leg. Use the distance to the target so a still pose stays still.
+  const transfer = Math.min(1, Math.abs(target - stance));
+  const bounceTgt = -.017 * pulse - .015 * transfer + .005 * affect.happy * sin(t * 5.2) * swayAmp;
   hipBounce = damp(hipBounce, bounceTgt, 12, dt);
 
   addHipsOffset(
-    facing * height * (.052 * stance + .016 * sway * swayAmp),
-    height * (-.012 * Math.abs(stance) + .005 * breath * swayAmp + hipBounce),
+    facing * height * (.052 * stance + .016 * sway),
+    height * (-.012 * Math.abs(stance) + .005 * breath + hipBounce),
     facing * height * (.014 * listen - .01 * affect.surprised),
   );
-  const pelvisRoll = -.115 * stance - .03 * sway * swayAmp;
+  const pelvisRoll = -.115 * stance - .03 * sway;
   const pelvisYaw = .135 * stance + .045 * sin(t * .85) * swayAmp;
   const pelvisPitch = .035 * listen - .025 * Math.abs(stance);
   rotate('hips', pelvisPitch, pelvisYaw, pelvisRoll);
 
-  const legZ = -.115 * stance - .03 * sway * swayAmp;
+  // Counter the root displacement to keep the supporting foot under its
+  // original position. The legs span roughly half of a humanoid's height.
+  const legZ = -2 * (.052 * stance + .016 * sway);
   for (const side of ['left', 'right']) {
     const sign = side === 'left' ? -1 : 1;
-    const free = clamp(-sign * stance, 0, 1);
+    const free = clamp(sign * stance, 0, 1);
     const knee = .055 + .22 * free + Math.max(0, -hipBounce * 6);
-    rotate(side + 'UpperLeg', -knee, -pelvisYaw * .45, legZ - pelvisRoll * .85);
+    rotate(side + 'UpperLeg', -knee, -pelvisYaw * .55, legZ - pelvisRoll);
     rotate(side + 'LowerLeg', 1.85 * knee, 0, 0);
-    rotate(side + 'Foot', -.85 * knee, pelvisYaw * .3, -legZ + pelvisRoll * .85);
+    rotate(side + 'Foot', -.85 * knee, -pelvisYaw * .45, -legZ);
   }
-  return { pelvisRoll, pelvisYaw };
 }
 
 function idle(t, dt) {
@@ -519,7 +608,7 @@ function idle(t, dt) {
   const breath = (sin(t * 1.9) + .25 * sin(t * 3.5)) * swayAmp;
   const sway = sin(t * .92) * swayAmp;
   hipsAndLegs(t, dt, breath, sway);
-  rotate('spine', -.034 * breath + .075 * listen, (.055 * sin(t * .67) - .032 * sway) * swayAmp, .058 * stance + .032 * sway);
+  rotate('spine', -.034 * breath + .075 * listen, .055 * sin(t * .67) * swayAmp - .032 * sway, .058 * stance + .032 * sway);
   rotate('chest', -.042 * breath, .035 * sin(t * .53) * swayAmp, .048 * stance - .016 * sway);
   rotate('upperChest', -.032 * breath, -.024 * stance, .038 * stance);
   rotate('neck', -.10 * lookY + .04 * sin(t * 1.1) * swayAmp, .14 * lookX, .022 * sin(t * .77) * swayAmp);
@@ -536,21 +625,34 @@ function idle(t, dt) {
 }
 // Smooth conversational hand poses kept below mid-chest and clear of the face.
 const hands = ['left', 'right'].map((side, i) => ({
-  side, sign: i ? 1 : -1, lift: 0, bend: 0, wrist: 0, turn: 0, arch: 0,
+  side, sign: i ? 1 : -1, lift: 0, bend: 0, wrist: 0, turn: 0,
 }));
-let lead = 1, paired = false, open = false, phraseArch = 0, nextPhrase = 0;
+// A change of phrase moves the weight first. Hands follow with a short
+// emphasis and a release, including quiet phrases led by the torso alone.
+const phrases = [
+  // Upper arm spread, elbow flexion and forearm lift vary independently.
+  { lead: .96, other: .12, open: true, spread: .82, bend: .48, rise: .52 },
+  { lead: .92, other: .45, open: false, spread: .25, bend: 1.02, rise: .42, otherPose: 'hip_rest' },
+  { lead: .98, other: .16, open: false, spread: .58, bend: .45, rise: .7, leadPose: 'index_lead' },
+  { lead: .82, other: .77, open: true, spread: .48, bend: .84, rise: .84, leadPose: 'splay_open', otherPose: 'splay_open' },
+  { lead: .18, other: 0, open: false, spread: .25, bend: .6, rise: .2 },
+  { lead: .84, other: .24, open: true, spread: .34, bend: .7, rise: .95, leadPose: 'splay_open' },
+];
+let lead = 1, phraseArch = 0, phraseStart = -1, nextPhrase = 0;
 let lastSound = -Infinity, lastAccent = -Infinity, envelope = 0, accent = 0, pulse = 0;
 function speechMotion(t, dt) {
   const volume = speaking ? clamp(Math.max(rms * 9.5, weight * 1.1), 0, 1) : 0;
-  const onset = volume > .02 && t - lastSound > .55;
+  const onset = volume > .02 && t - lastSound > .32;
   if (volume > .02) lastSound = t;
-  if (volume > .02 && (onset || t >= nextPhrase)) {
-    lead = -lead;
-    phraseArch = (phraseArch + 1) % 4;
-    paired = phraseArch === 2 || phraseArch === 3;
-    open = phraseArch === 0 || phraseArch === 2;
-    if (Math.random() < .75) stanceTarget = lead * (.55 + Math.random() * .4);
-    nextPhrase = t + 1.5 + Math.random() * 1.1 - .35 * energy;
+  const stressed = volume > envelope + .12;
+  if (volume > .02 && (onset || (t >= nextPhrase && (stressed || t > nextPhrase + .45)))) {
+    // Choose another shape without locking each one to the same hand.
+    phraseArch = (phraseArch + 1 + Math.floor(Math.random() * (phrases.length - 1))) % phrases.length;
+    if (Math.random() < .58) lead = -lead;
+    phraseStart = t;
+    nextPhrase = t + 1.15 + Math.random() * .95 - .28 * energy;
+    if (onset || Math.random() < .5) stanceTarget = lead * (.28 + .35 * energy);
+    nextStanceAt = nextPhrase + 1;
   }
   if (volume > envelope + .09 && t - lastAccent > .38 - .12 * energy) {
     accent = volume;
@@ -559,50 +661,63 @@ function speechMotion(t, dt) {
   envelope = damp(envelope, volume, volume > envelope ? 12 : 5, dt);
   pulse = damp(pulse, accent, 12, dt);
   accent = damp(accent, 0, 5, dt);
-  const voice = speaking ? 1 - smoothstep(t - lastSound, .35, .95) : 0;
+  const voice = speaking ? 1 - smoothstep(t - lastSound, .18, .58) : 0;
+  const phase = (t - phraseStart) / (nextPhrase - phraseStart);
+  const stroke = speaking
+    ? smoothstep(phase, 0, .15) * (1 - smoothstep(phase, .59, .95)) : 0;
+  const phrase = phrases[phraseArch];
   const emphasis = (.55 + energy * .55) * (envelope * .65 + pulse);
   const talkAmp = tuning.talk_amplitude;
+  // Compress high gain before smoothing so accents still vary at 2×.
+  const amplitude = (.82 + energy * .16 + emphasis * .17)
+    * (talkAmp > 1 ? 1 + .25 * (talkAmp - 1) : talkAmp);
   let vrmaCover = 0;
   for (const layer of clipLayers) vrmaCover = Math.max(vrmaCover, layer.weight);
   const yieldScale = clamp(1 - .85 * vrmaCover, .1, 1);
-  const occupied = active.has('shrug') || active.has('bow');
+  const occupied = active.has('shrug') || active.has('bow') || active.has('stretch')
+    || active.has('cheer') || active.has('dance');
   for (const hand of hands) {
     const { side, sign } = hand;
-    hand.arch = phraseArch;
-    const busy = occupied || (sign === 1 && (active.has('wave') || active.has('point') || active.has('think')));
-    const strength = phraseArch === 1 ? (sign === lead ? 1.05 : .65) : (sign === lead ? 1.05 : paired ? .82 : .24);
-    const target = busy ? 0 : voice * strength * (.88 + energy * .18 + emphasis * .18) * talkAmp * yieldScale;
-    const speed = sign === lead ? 5.8 + energy * 2 : 4.6;
+    const busy = occupied || (sign === 1 && (active.has('present') || active.has('dismiss') || active.has('wave') || active.has('point')
+      || active.has('think') || active.has('victory')));
+    const strength = sign === lead ? phrase.lead : phrase.other;
+    const target = busy ? 0 : voice * strength * stroke * Math.min(amplitude * (.91 + .33 * pulse), 1.12) * yieldScale;
+    const speed = sign === lead ? 10 + energy * 3 : 7;
     hand.lift = damp(hand.lift, target, busy ? 10 : speed, dt);
     hand.bend = damp(hand.bend, hand.lift, busy ? 12 : 9, dt);
     hand.wrist = damp(hand.wrist, hand.bend, busy ? 14 : 8, dt);
-    hand.turn = damp(hand.turn, open ? 1 : 0, 4, dt);
+    hand.turn = damp(hand.turn, phrase.open ? 1 : 0, 4, dt);
     if (hand.wrist + hand.lift < .002) continue;
-    const lift = clamp(hand.lift, 0, 1.4);
-    const bend = clamp(hand.bend, 0, 1.3);
-    const wrist = clamp(hand.wrist, 0, 1.3);
-    const turn = hand.turn;
-    const isOffHip = phraseArch === 1 && sign !== lead;
+    const { lift, bend, wrist, turn } = hand;
+    const isOffHip = phrase.otherPose === 'hip_rest' && sign !== lead;
     if (isOffHip) {
       rotate(side + 'Shoulder', 0, 0, -sign * .07 * lift);
       rotate(side + 'UpperArm', -.05 * lift, -sign * .14 * lift, -sign * .28 * lift);
       rotate(side + 'LowerArm', 0, sign * clamp(.74 * bend, 0, .88), -sign * .16 * bend);
       rotate(side + 'Hand', .18 * wrist, -sign * .2 * wrist, -sign * .22 * wrist);
     } else {
-      // Expressive outward forearms at waist/rib height, abducted clear of the mouth.
-      const wide = phraseArch === 2 ? 1.3 : 1.05;
+      const sweep = phrase.open ? .2 * smoothstep(phase, .18, .64) : 0;
       rotate(side + 'Shoulder', 0, sign * .1 * lift, -sign * .12 * lift);
-      rotate(side + 'UpperArm', (.22 - .12 * turn) * lift, sign * (.3 * wide) * lift, -sign * (.34 + .16 * turn) * wide * lift);
-      rotate(side + 'LowerArm', 0, sign * clamp((.58 + .24 * emphasis) * bend, 0, .88), -sign * (.18 * wide) * bend);
-      rotate(side + 'Hand', -(.42 + .48 * turn) * wrist, sign * .26 * wrist, sign * (.24 - .36 * emphasis) * wrist);
+      rotate(side + 'UpperArm', (.22 - .12 * turn) * lift, sign * .26 * lift, -sign * (phrase.spread + sweep) * lift);
+      rotate(side + 'LowerArm', -.32 * turn * wrist, sign * phrase.bend * bend, -sign * (phrase.rise + .15 * pulse) * bend);
+      // Turn the palm mainly through the forearm. Keep the wrist near its
+      // resting alignment even with the Talk hands slider at maximum.
+      rotate(side + 'Hand', -(.11 + .14 * turn) * wrist, sign * .15 * wrist, sign * (.12 - .12 * emphasis) * wrist);
     }
   }
-  const lean = (hands[1].lift - hands[0].lift) * Math.min(1.25, Math.max(.55, talkAmp));
+  // Rotate toward the speaking side independently of whether the hands
+  // are occupied or resting. Counter the shift with the upper body.
+  const lean = voice * yieldScale * (stance * .75 + lead * stroke * .45);
+  // Follow a raised finger with a lean in, open up for two palms, then
+  // settle back. Keep the head oriented toward the camera through the turn.
+  const pitch = phrase.leadPose === 'index_lead' ? .16 : phrase.otherPose === 'splay_open' ? -.13 : .045;
   const talkHead = Math.min(1.4, talkAmp) * yieldScale;
-  rotate('spine', (.065 * envelope - .04 * pulse) * talkHead, .11 * lean, -.06 * lean);
-  rotate('chest', -.075 * emphasis * talkHead, .085 * lean, -.04 * lean);
+  rotate('spine', (.065 * envelope + .09 * pulse) * talkHead, .11 * lean, -.06 * lean);
+  const reach = stroke * voice * talkHead;
+  rotate('chest', pitch * reach - .075 * emphasis * talkHead, .14 * lean, -.06 * lean);
   rotate('upperChest', -.055 * emphasis * talkHead, .065 * lean, -.025 * lean);
-  rotate('head', (.14 * emphasis - .06 * envelope * valence) * talkHead, -.11 * lean, .095 * lean);
+  rotate('head', (.09 * emphasis + .18 * pulse - .06 * envelope * valence) * talkHead, -.18 * lean, .095 * lean + .14 * lead * reach);
+  rotate('neck', -.55 * pitch * reach, 0, 0);
 }
 function conversation(t, dt) {
   listen = damp(listen, +listening, 6, dt);
@@ -622,6 +737,21 @@ function conversation(t, dt) {
 
 // Each gesture engages torso, shoulders, arms, and fingers while keeping hands clear of the face.
 const gestures = {
+  present: [1.35, (a, u) => {
+    handFingers.right.override = 'splay_open';
+    const sweep = smoothstep(u, .18, .61);
+    rotate('upperChest', .06 * a, -.13 * sweep * a, 0);
+    rotate('rightUpperArm', .12 * a, .24 * a, -(.34 + .55 * sweep) * a);
+    rotate('rightLowerArm', -.45 * a, (.95 - .45 * sweep) * a, -.62 * a);
+  }],
+  dismiss: [1.05, (a, u) => {
+    handFingers.right.override = 'splay_open';
+    const flick = smoothstep(u, .23, .48);
+    rotate('head', -.08 * a, .22 * a, -.1 * a);
+    rotate('rightUpperArm', 0, .14 * a, -(.54 + .36 * flick) * a);
+    rotate('rightLowerArm', 0, .3 * a, -(1.4 - .6 * flick) * a);
+    rotate('rightHand', 0, 0, (.26 - .65 * flick) * a);
+  }],
   wave: [1.9, (a, u) => {
     handFingers.right.override = 'splay_open';
     rotate('upperChest', -.04 * a, .08 * a, -.06 * a);
@@ -682,7 +812,7 @@ const gestures = {
     rotate('upperChest', .04 * a, -.08 * a, -.04 * a);
     rotate('head', -.10 * a, .22 * a, -.18 * a);
     rotate('rightUpperArm', .10 * a, .28 * a, -.35 * a);
-    rotate('rightLowerArm', 0, 1.05 * a, -.22 * a);
+    rotate('rightLowerArm', 0, .88 * a, -.18 * a);
   }],
   sigh: [1.6, (a, u) => {
     rotate('leftShoulder', 0, 0, -.2 * a);
@@ -712,8 +842,10 @@ const gestures = {
     rotate('spine', -.09 * a, 0, 0);
     rotate('chest', -.1 * a, 0, 0);
     rotate('head', -.15 * a, 0, .08 * a);
-    rotate('leftUpperArm', -.18 * a, -.16 * a, 1.55 * a);
-    rotate('rightUpperArm', -.18 * a, .16 * a, -1.55 * a);
+    rotate('leftUpperArm', -.18 * a, -.16 * a, 1.66 * a);
+    rotate('rightUpperArm', -.18 * a, .16 * a, -1.53 * a);
+    rotate('leftLowerArm', 0, -.12 * a, .65 * a);
+    rotate('rightLowerArm', 0, .12 * a, -.72 * a);
   }],
   laugh_hard: [2.0, (a, u) => {
     smile = .9 * a;
@@ -733,8 +865,8 @@ const gestures = {
   cheer: [1.8, (a, u) => {
     smile = .85 * a;
     const pump = .5 - .5 * Math.cos(u * PI * 4);
-    rotate('leftUpperArm', -.08 * a, -.16 * a, (-1.05 - .35 * pump) * a);
-    rotate('rightUpperArm', -.08 * a, .16 * a, (1.05 + .35 * pump) * a);
+    rotate('leftUpperArm', -.08 * a, -.16 * a, (1.05 + .35 * pump) * a);
+    rotate('rightUpperArm', -.08 * a, .16 * a, (-1.05 - .35 * pump) * a);
     rotate('leftLowerArm', 0, -.25 * a, 1.2 * a);
     rotate('rightLowerArm', 0, .25 * a, -1.2 * a);
   }],
@@ -751,8 +883,8 @@ const gestures = {
     rotate('spine', .04 * a * beat, -.06 * a * sw, .06 * a * sw);
     rotate('chest', -.04 * a * beat, 0, .05 * a * sw);
     rotate('head', .06 * a * beat, 0, .09 * a * sw);
-    rotate('leftUpperArm', .1 * a, -.2 * a, -.45 * a - .25 * a * sw);
-    rotate('rightUpperArm', .1 * a, .2 * a, .45 * a - .25 * a * sw);
+    rotate('leftUpperArm', .1 * a, -.2 * a, (.45 + .25 * sw) * a);
+    rotate('rightUpperArm', .1 * a, .2 * a, (-.45 + .25 * sw) * a);
     rotate('leftLowerArm', 0, -.6 * a, .25 * a);
     rotate('rightLowerArm', 0, .6 * a, -.25 * a);
   }],
@@ -763,8 +895,11 @@ function gesture(name) {
     playVrmaEmote(name);
     return;
   }
-  if (clipLayers.some(l => l.weight > .3)) return;
-  if (Object.hasOwn(gestures, name)) active.set(name, now());
+  if (!Object.hasOwn(gestures, name)) return;
+  // Crossfade out of one-shots on a new cue. Studio loops stay user-controlled.
+  if (clipLayers.some(l => l.loop && !l.stopping)) return;
+  for (const layer of clipLayers) layer.stopping = true;
+  active.set(name, now());
 }
 function overlay(t) {
   smile = squint = surprise = 0;
@@ -773,8 +908,10 @@ function overlay(t) {
     const u = (t - start) / duration;
     if (u >= 1) active.delete(name);
     else {
-      const amp = smoothstep(u, 0, .24) * smoothstep(1 - u, 0, .3) * tuning.gesture_amplitude;
-      apply(clamp(amp, 0, 1.6), u);
+      // Avoid driving bent elbows beyond their range at high gesture gain.
+      const gain = tuning.gesture_amplitude;
+      const amp = smoothstep(u, 0, .24) * smoothstep(1 - u, 0, .3);
+      apply(amp * (gain > 1 ? 1 + .2 * (gain - 1) : gain), u);
     }
   }
 }
@@ -785,18 +922,27 @@ function stopSpeech(interrupted = false) {
   active.clear();
   silence();
   if (interrupted) {
+    afterglowUntil = -Infinity;
     bargeFlashUntil = now() + .45;
-  } else {
+  } else if (!awaitingSpeechStart) {
     afterglowUntil = now() + .9;
   }
 }
 function softInterrupt() {
   stopSpeech(true);
   stopClip();
-  listening = thinking = false;
+  thinking = false;
+  // The host may already be speaking. Preserve the listening pose and
+  // reject trailing audio packets until the next real speech start.
+  awaitingSpeechStart = true;
+  accent = pulse = 0;
+  lastAccent = -Infinity;
+  nextStanceAt = now() + 1.5;
+  stanceTarget = stance * .4;
 }
 function reset() {
   stopSpeech(false);
+  awaitingSpeechStart = false;
   afterglowUntil = -Infinity;
   bargeFlashUntil = -Infinity;
   neuroEm.fill(0);
@@ -864,6 +1010,7 @@ function receive({ type, data, wall }) {
       break;
     case 'speech_start':
       silence();
+      awaitingSpeechStart = false;
       afterglowUntil = -Infinity;
       bargeFlashUntil = -Infinity;
       speaking = true;
@@ -874,7 +1021,7 @@ function receive({ type, data, wall }) {
       break;
     case 'speech_viseme': {
       const age = Math.max(0, Date.now() / 1000 - wall);
-      if (wall < lastWall || age > stale) {
+      if (awaitingSpeechStart || wall < lastWall || age > stale) {
         tel.visemesDroppedStale++;
         break;
       }
@@ -906,6 +1053,32 @@ function receive({ type, data, wall }) {
     }
     case 'avatar_state': command(data); break;
     case 'avatar_tuning': applyTuning(data); break;
+    case 'avatar_changed':
+      if (data?.manifest) {
+        const nextId = data.active_id || currentAvatarId;
+        currentAvatarId = nextId;
+        currentManifest = data.manifest;
+        currentValues = { ...(data.manifest.defaults || {}), ...(data.values || {}) };
+        if (studio) {
+          renderAvatarList();
+          renderWardrobeUI();
+        }
+        if (nextId && nextId === loadedAvatarId && vrm) {
+          applyWardrobe(currentManifest, currentValues);
+          const tierLabel = rigTier === 'arkit52' ? '52-blendshape rig' : rigTier === 'vroid-fcl' ? `VRoid ${meshMorphs.size}-morph rig` : 'VRM preset rig';
+          status(`${currentManifest.name || modelName} · ${tierLabel}`);
+        } else {
+          load();
+        }
+      }
+      break;
+    case 'avatar_options':
+      if (data?.values && (!data.active_id || data.active_id === currentAvatarId)) {
+        currentValues = { ...currentValues, ...data.values };
+        applyWardrobe(currentManifest, currentValues);
+        if (studio) renderWardrobeUI();
+      }
+      break;
     case 'speech_end': stopSpeech(false); break;
     case 'speech_cancel': case 'turn_cancel': softInterrupt(); break;
     case 'session_end': reset(); break;
@@ -1011,10 +1184,368 @@ async function loadServerAnimations() {
     }
   } catch (_) {}
 }
+const normMesh = s => String(s || '').trim().replace(/[\s_]+/g, '_').replace(/_+$/, '').toLowerCase();
+function getMeshMaterialSlots(root) {
+  const slots = [];
+  root.traverse(obj => {
+    if (!obj.isMesh) return;
+    if (Array.isArray(obj.material)) {
+      for (const mat of obj.material) slots.push({ obj, mat });
+    } else {
+      slots.push({ obj, mat: obj.material });
+    }
+  });
+  return slots;
+}
+const sceneMeshes = new Map();
+const meshShapeKeys = new Map();
+const baselineMaterials = new Map();
+const swatchTexCache = new Map();
+const earBones = [];
+const tailBones = [];
+let catalogAvatars = [], currentAvatarId = '', currentManifest = null, currentValues = {};
+let activeWardrobeTab = 'closet';
+let earIdleOn = true, tailIdleOn = true, autoBlinksOn = true, vrchatFaceOverride = 'auto';
+
+function setMeshShapeKey(meshName, skName, value) {
+  const list = meshShapeKeys.get(normMesh(meshName))?.get(skName);
+  if (!list) return;
+  const v = clamp(value, 0, 1);
+  for (const { influences, index } of list) influences[index] = v;
+}
+function setAllShapeKey(skName, value) {
+  const v = clamp(value, 0, 1);
+  for (const skMap of meshShapeKeys.values()) {
+    const list = skMap.get(skName);
+    if (!list) continue;
+    for (const { influences, index } of list) influences[index] = v;
+  }
+}
+async function loadSwatchTexture(url, origTex) {
+  if (!url || !origTex) return null;
+  const key = `${url}|${origTex.flipY}|${origTex.colorSpace || ''}`;
+  if (swatchTexCache.has(key)) return swatchTexCache.get(key);
+  const p = fetch(url).then(r => {
+    if (!r.ok) throw new Error('Texture fetch failed');
+    return r.blob();
+  }).then(b => createImageBitmap(b)).then(bmp => {
+    const tex = new origTex.constructor(bmp);
+    tex.flipY = origTex.flipY;
+    tex.colorSpace = origTex.colorSpace;
+    tex.wrapS = origTex.wrapS;
+    tex.wrapT = origTex.wrapT;
+    tex.magFilter = origTex.magFilter;
+    tex.minFilter = origTex.minFilter;
+    tex.anisotropy = origTex.anisotropy;
+    tex.offset.copy(origTex.offset);
+    tex.repeat.copy(origTex.repeat);
+    tex.center.copy(origTex.center);
+    tex.rotation = origTex.rotation;
+    tex.needsUpdate = true;
+    return tex;
+  }).catch(() => null);
+  swatchTexCache.set(key, p);
+  return p;
+}
+function applyMaterialTexture(meshName, slotIdx, url) {
+  const objs = sceneMeshes.get(normMesh(meshName));
+  if (!objs) return;
+  for (const root of objs) {
+    const slots = getMeshMaterialSlots(root);
+    const entry = slots[slotIdx];
+    const mat = entry?.mat;
+    if (!mat) continue;
+    const base = baselineMaterials.get(mat.uuid);
+    const origTex = base?.map || mat.map;
+    if (!origTex) continue;
+    loadSwatchTexture(url, origTex).then(tex => {
+      if (!tex) return;
+      mat.map = tex;
+      if ('shadeMultiplyTexture' in mat && mat.shadeMultiplyTexture) mat.shadeMultiplyTexture = tex;
+      if (mat.uniforms?.map) mat.uniforms.map.value = tex;
+      mat.needsUpdate = true;
+    });
+  }
+}
+function applyHueShift(meshNames, slotFilter, hueNorm) {
+  for (const mName of meshNames) {
+    const objs = sceneMeshes.get(normMesh(mName));
+    if (!objs) continue;
+    for (const root of objs) {
+      const slots = getMeshMaterialSlots(root);
+      slots.forEach(({ mat }, idx) => {
+        if (!mat || (slotFilter && !slotFilter.includes(idx))) return;
+        const base = baselineMaterials.get(mat.uuid);
+        if (!base || !mat.color) return;
+        mat.color.copy(base.color);
+        if (hueNorm > .005) {
+          mat.color.setHSL(hueNorm % 1, .65, .75);
+        }
+      });
+    }
+  }
+}
+function applyWardrobe(manifest, values) {
+  if (!vrm || !manifest) return;
+  const visSet = new Set((manifest.always_visible || []).map(normMesh));
+  const allControls = Object.values(manifest.categories || {}).flat();
+
+  for (const ctrl of allControls) {
+    const val = values[ctrl.key];
+    if (ctrl.type === 'select') {
+      const opt = (ctrl.options || []).find(o => o.id === val) || (ctrl.options || [])[0];
+      if (opt?.meshes) for (const m of opt.meshes) visSet.add(normMesh(m));
+    } else if (ctrl.type === 'toggle' && val === true && ctrl.meshes) {
+      for (const m of ctrl.meshes) visSet.add(normMesh(m));
+    }
+  }
+  for (const mName of (manifest.all_meshes || [])) {
+    const key = normMesh(mName);
+    const objs = sceneMeshes.get(key);
+    if (!objs) continue;
+    const visible = visSet.has(key);
+    for (const obj of objs) obj.visible = visible;
+  }
+
+  // Reset managed blendshapes before applying rules & sliders
+  const managedSk = new Set();
+  for (const rule of (manifest.fit_rules || [])) {
+    for (const sk of Object.keys(rule.blendshapes || {})) managedSk.add(sk);
+  }
+  for (const ctrl of allControls) {
+    if (ctrl.blendshape) managedSk.add(ctrl.blendshape);
+    if (ctrl.blendshapes) for (const sk of Object.keys(ctrl.blendshapes)) managedSk.add(sk);
+    if (ctrl.bipolar) for (const sk of ctrl.bipolar) managedSk.add(sk);
+  }
+  for (const sk of managedSk) setAllShapeKey(sk, 0);
+
+  for (const rule of (manifest.fit_rules || [])) {
+    if (values[rule.when_key] === rule.equals) {
+      for (const [sk, w] of Object.entries(rule.blendshapes || {})) setAllShapeKey(sk, w);
+    }
+  }
+  for (const ctrl of allControls) {
+    const val = values[ctrl.key];
+    if (ctrl.type === 'toggle' && val === true && ctrl.blendshapes) {
+      for (const [sk, w] of Object.entries(ctrl.blendshapes)) setAllShapeKey(sk, w);
+    } else if (ctrl.type === 'slider') {
+      const num = Number(val ?? 0);
+      if (ctrl.blendshape) setAllShapeKey(ctrl.blendshape, num);
+      if (ctrl.bipolar && ctrl.bipolar.length === 2) {
+        const [negSk, posSk] = ctrl.bipolar;
+        setAllShapeKey(negSk, clamp((.5 - num) * 2, 0, 1));
+        setAllShapeKey(posSk, clamp((num - .5) * 2, 0, 1));
+      }
+      if (ctrl.hue_meshes) applyHueShift(ctrl.hue_meshes, ctrl.hue_slots || null, num);
+    } else if (ctrl.type === 'select') {
+      const opt = (ctrl.options || []).find(o => o.id === val);
+      if (opt?.textures) {
+        for (const t of opt.textures) {
+          if (!t?.file) continue;
+          applyMaterialTexture(t.mesh, t.slot, `/avatar/assets/${encodeURIComponent(manifest.id)}/textures/${encodeURIComponent(t.file)}`);
+        }
+      }
+    }
+  }
+
+  earIdleOn = values.ear_idle !== false;
+  tailIdleOn = values.tail_idle !== false;
+  autoBlinksOn = values.auto_blinks !== false;
+  vrchatFaceOverride = typeof values.vrchat_face === 'string' ? values.vrchat_face : 'auto';
+}
+let wardrobePostTimer = null;
+function pushWardrobeUpdate(patch, oscList = []) {
+  currentValues = { ...currentValues, ...patch };
+  applyWardrobe(currentManifest, currentValues);
+  if (studio) renderWardrobeUI();
+  clearTimeout(wardrobePostTimer);
+  wardrobePostTimer = setTimeout(() => {
+    fetch('/avatar/options', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-vtuber': '1' },
+      body: JSON.stringify({ values: patch, osc: oscList }),
+    }).catch(() => {});
+  }, 60);
+}
+function renderAvatarList() {
+  if (!studio) return;
+  const sec = $('avatar-sec');
+  const box = $('avatar-list');
+  if (!catalogAvatars.length) {
+    sec.hidden = true;
+    return;
+  }
+  box.textContent = '';
+  for (const av of catalogAvatars) {
+    const btn = document.createElement('button');
+    btn.textContent = av.id === 'sakura-street' ? 'Nova' : av.id;
+    btn.setAttribute('aria-pressed', av.id === currentAvatarId);
+    btn.onclick = () => selectAvatarById(av.id);
+    box.append(btn);
+  }
+  sec.hidden = false;
+}
+function renderWardrobeUI() {
+  if (!studio) return;
+  const sec = $('wardrobe-sec');
+  if (!currentManifest || !Object.values(currentManifest.categories || {}).some(a => a.length)) {
+    sec.hidden = true;
+    return;
+  }
+  sec.hidden = false;
+  const presetsBox = $('outfit-presets');
+  presetsBox.textContent = '';
+  for (const pr of (currentManifest.presets || [])) {
+    const b = document.createElement('button');
+    b.textContent = pr.label;
+    b.onclick = () => {
+      const oscList = [];
+      const allCtrls = Object.values(currentManifest.categories || {}).flat();
+      for (const [k, v] of Object.entries(pr.values || {})) {
+        const c = allCtrls.find(x => x.key === k);
+        if (c?.osc_param) {
+          if (c.osc_type === 'bool') oscList.push({ param: c.osc_param, kind: 'bool', value: Boolean(v) });
+          else if (c.osc_type === 'int') {
+            const opt = (c.options || []).find(o => o.id === v);
+            if (opt) oscList.push({ param: c.osc_param, kind: 'int', value: opt.osc_value });
+          }
+        }
+      }
+      pushWardrobeUpdate(pr.values || {}, oscList);
+    };
+    presetsBox.append(b);
+  }
+
+  const tabsBox = $('wardrobe-tabs');
+  tabsBox.textContent = '';
+  for (const [tabId, label] of [['closet', 'Closet'], ['body', 'Body'], ['colors', 'Colors'], ['vrchat', 'VRChat']]) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.setAttribute('aria-pressed', tabId === activeWardrobeTab);
+    b.onclick = () => { activeWardrobeTab = tabId; renderWardrobeUI(); };
+    tabsBox.append(b);
+  }
+
+  const controlsBox = $('wardrobe-controls');
+  controlsBox.textContent = '';
+  const items = (currentManifest.categories || {})[activeWardrobeTab] || [];
+  const toggles = items.filter(c => c.type === 'toggle');
+  const others = items.filter(c => c.type !== 'toggle');
+
+  for (const ctrl of others) {
+    if (ctrl.type === 'select') {
+      const grp = document.createElement('div');
+      grp.className = 'wardrobe-group';
+      const title = document.createElement('span');
+      title.textContent = ctrl.label;
+      const pills = document.createElement('div');
+      pills.className = 'wardrobe-pills';
+      const cur = currentValues[ctrl.key];
+      for (const opt of (ctrl.options || [])) {
+        const btn = document.createElement('button');
+        btn.textContent = opt.label;
+        btn.setAttribute('aria-pressed', opt.id === cur);
+        btn.onclick = () => {
+          const osc = ctrl.osc_param ? [{ param: ctrl.osc_param, kind: ctrl.osc_type || 'int', value: opt.osc_value ?? 0 }] : [];
+          pushWardrobeUpdate({ [ctrl.key]: opt.id }, osc);
+        };
+        pills.append(btn);
+      }
+      grp.append(title, pills);
+      controlsBox.append(grp);
+    } else if (ctrl.type === 'slider') {
+      const row = document.createElement('label');
+      row.className = 'slider-row';
+      row.style.marginBottom = '8px';
+      const cur = Number(currentValues[ctrl.key] ?? 0);
+      const sp = document.createElement('span');
+      sp.textContent = ctrl.label;
+      const out = document.createElement('output');
+      out.textContent = `${Math.round(cur * 100)}%`;
+      const inp = document.createElement('input');
+      inp.type = 'range';
+      inp.min = String(ctrl.min ?? 0);
+      inp.max = String(ctrl.max ?? 1);
+      inp.step = String(ctrl.step ?? 0.05);
+      inp.value = String(cur);
+      inp.oninput = e => {
+        const v = parseFloat(e.target.value);
+        out.textContent = `${Math.round(v * 100)}%`;
+        const osc = ctrl.osc_param ? [{ param: ctrl.osc_param, kind: 'float', value: v }] : [];
+        pushWardrobeUpdate({ [ctrl.key]: v }, osc);
+      };
+      row.append(sp, out, inp);
+      controlsBox.append(row);
+    }
+  }
+  if (toggles.length) {
+    const grid = document.createElement('div');
+    grid.className = 'toggle-grid';
+    for (const ctrl of toggles) {
+      const cur = Boolean(currentValues[ctrl.key]);
+      const btn = document.createElement('button');
+      btn.textContent = ctrl.label;
+      btn.setAttribute('aria-pressed', cur);
+      btn.onclick = () => {
+        const next = !cur;
+        const osc = ctrl.osc_param ? [{ param: ctrl.osc_param, kind: 'bool', value: next }] : [];
+        pushWardrobeUpdate({ [ctrl.key]: next }, osc);
+      };
+      grid.append(btn);
+    }
+    controlsBox.append(grid);
+  }
+}
+async function selectAvatarById(id) {
+  try {
+    status(`Switching to ${id}…`);
+    const res = await fetch('/avatar/select', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-vtuber': '1' },
+      body: JSON.stringify({ id }),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    currentAvatarId = data.active_id || id;
+    currentManifest = data.manifest || null;
+    currentValues = { ...(currentManifest?.defaults || {}), ...(data.values || {}) };
+    renderAvatarList();
+    renderWardrobeUI();
+    load();
+  } catch (_) {}
+}
+async function loadCatalog() {
+  try {
+    const res = await fetch('/avatar/catalog', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    catalogAvatars = data.avatars || [];
+    currentAvatarId = data.active_id || '';
+    currentManifest = data.manifest || null;
+    currentValues = { ...(currentManifest?.defaults || {}), ...(data.values || {}) };
+    if (studio) {
+      renderAvatarList();
+      renderWardrobeUI();
+    }
+    if (currentAvatarId && loadedAvatarId && currentAvatarId !== loadedAvatarId) {
+      load();
+    } else if (vrm && currentManifest) {
+      applyWardrobe(currentManifest, currentValues);
+      const tierLabel = rigTier === 'arkit52' ? '52-blendshape rig' : rigTier === 'vroid-fcl' ? `VRoid ${meshMorphs.size}-morph rig` : 'VRM preset rig';
+      status(`${currentManifest.name || modelName} · ${tierLabel}`);
+    }
+  } catch (_) {}
+}
+
 function disposeModel() {
   if (!vrm) return;
   clipLayers.length = 0;
   vrmaLibrary.clear();
+  sceneMeshes.clear();
+  meshShapeKeys.clear();
+  baselineMaterials.clear();
+  earBones.length = 0;
+  tailBones.length = 0;
   scene.remove(vrm.scene);
   VRMUtils.deepDispose(vrm.scene);
   bones.clear();
@@ -1042,11 +1573,54 @@ function install(model, name) {
   for (const e of vrm.expressionManager?.expressions ?? []) e.overrideMouth = 'none';
   meshMorphs.clear();
   arkitBindings.clear();
+  const springNodes = new Set();
+  for (const j of (vrm.springBoneManager?.joints ?? [])) {
+    if (j?.bone) springNodes.add(j.bone);
+  }
+  const isEarBoneName = s => {
+    const low = (s || '').toLowerCase();
+    return low.includes('ear') && !low.includes('tear') && !low.includes('wear') && !low.includes('heart') && !low.includes('pearl');
+  };
+  const isTailBoneName = s => {
+    const low = (s || '').toLowerCase();
+    return low.includes('tail') && !low.includes('pigtail') && !low.includes('ponytail');
+  };
   vrm.scene.traverse(obj => {
-    if (!obj.isMesh || !obj.morphTargetDictionary || !obj.morphTargetInfluences) return;
-    for (const [key, index] of Object.entries(obj.morphTargetDictionary)) {
-      if (!meshMorphs.has(key)) meshMorphs.set(key, []);
-      meshMorphs.get(key).push({ influences: obj.morphTargetInfluences, index });
+    const isPrimChild = obj.isMesh && obj.parent?.name && !obj.parent.isScene && obj.name.startsWith(obj.parent.name + '_');
+    if (obj.name && !isPrimChild) {
+      const k = normMesh(obj.name);
+      if (!sceneMeshes.has(k)) sceneMeshes.set(k, []);
+      sceneMeshes.get(k).push(obj);
+    }
+    if (obj.isMesh) {
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const mat of mats) {
+        if (mat && !baselineMaterials.has(mat.uuid)) {
+          baselineMaterials.set(mat.uuid, {
+            map: mat.map || null,
+            color: mat.color ? mat.color.clone() : null,
+          });
+        }
+      }
+      if (obj.morphTargetDictionary && obj.morphTargetInfluences) {
+        const keyOwner = normMesh(isPrimChild ? obj.parent.name : obj.name);
+        const skMap = meshShapeKeys.get(keyOwner) || new Map();
+        meshShapeKeys.set(keyOwner, skMap);
+        for (const [key, index] of Object.entries(obj.morphTargetDictionary)) {
+          if (!meshMorphs.has(key)) meshMorphs.set(key, []);
+          meshMorphs.get(key).push({ influences: obj.morphTargetInfluences, index });
+          if (!skMap.has(key)) skMap.set(key, []);
+          skMap.get(key).push({ influences: obj.morphTargetInfluences, index });
+        }
+      }
+    } else if (obj.isBone || obj.type === 'Bone') {
+      if (isEarBoneName(obj.name) && !isEarBoneName(obj.parent?.name)) {
+        const low = obj.name.toLowerCase();
+        const side = low.includes('_l') || low.includes('.l') || low.includes('left') ? -1 : 1;
+        earBones.push({ node: obj, q: obj.quaternion.clone(), side, isSpring: springNodes.has(obj) });
+      } else if (isTailBoneName(obj.name) && !isTailBoneName(obj.parent?.name)) {
+        tailBones.push({ node: obj, q: obj.quaternion.clone(), isSpring: springNodes.has(obj) });
+      }
     }
   });
   for (const name of ARKIT_52) {
@@ -1066,11 +1640,12 @@ function install(model, name) {
   const tierLabel = rigTier === 'arkit52' ? '52-blendshape rig' : rigTier === 'vroid-fcl' ? `VRoid ${meshMorphs.size}-morph rig` : 'VRM preset rig';
   for (const [animName, rawAnim] of vrmaRaw) vrmaLibrary.set(animName, compileVrma(rawAnim, animName));
   loadServerAnimations();
+  if (currentManifest) applyWardrobe(currentManifest, currentValues);
   frame(preset);
   gaze.position.copy(camera.position);
   $('empty').hidden = true;
   modelName = name;
-  status(`${name} · ${tierLabel}`);
+  status(`${currentManifest?.name || name} · ${tierLabel}`);
 }
 
 // GLTFLoader creates blob URLs for embedded buffer views. Reject file-provided URLs before decoding.
@@ -1090,18 +1665,24 @@ async function parse(bytes, animation) {
   return loader.parseAsync(bytes, '');
 }
 let generation = 0;
-const startup = new AbortController();
+let loadAbort = null;
+let loadedAvatarId = '';
 async function load(file) {
   const name = file?.name ?? 'model.vrm';
   const animation = /\.vrma$/i.test(name);
   if (!animation && !/\.vrm$/i.test(name)) return status('Choose a .vrm or .vrma file.', true);
   if (animation && !vrm) return status('Open a VRM first.', true);
   const ticket = ++generation;
-  if (file) startup.abort();
+  loadAbort?.abort();
+  const ctrl = new AbortController();
+  loadAbort = ctrl;
+  const targetId = file ? '' : currentAvatarId;
+  loadedAvatarId = targetId;
   status(`Loading ${name}…`);
   let gltf;
   try {
-    const source = file ?? await fetch('/avatar/model.vrm', { signal: startup.signal, redirect: 'error' });
+    const url = `/avatar/model.vrm?id=${encodeURIComponent(targetId || 'default')}`;
+    const source = file ?? await fetch(url, { signal: ctrl.signal, redirect: 'error', cache: 'no-store' });
     if (!file && !source.ok) throw new Error('No default model. Open a local .vrm.');
     const bytes = await source.arrayBuffer();
     if (ticket !== generation) return;
@@ -1325,6 +1906,26 @@ function flushTelemetry(t) {
   }).catch(() => {});
 }
 
+function applySpeciesIdle(t) {
+  if (earIdleOn && earBones.length) {
+    const twitch = Math.pow(Math.max(0, sin(t * 2.1) * sin(t * 5.7)), 6);
+    for (const b of earBones) {
+      if (!b.isSpring) b.node.quaternion.copy(b.q);
+      const rx = .03 * sin(t * 1.8) + .08 * affect.sad - .08 * affect.surprised;
+      const rz = b.side * (.04 * sin(t * 1.4) + .16 * twitch);
+      b.node.quaternion.multiply(delta.setFromEuler(angles.set(rx, 0, rz, 'ZXY')));
+    }
+  }
+  if (tailIdleOn && tailBones.length) {
+    for (let i = 0; i < tailBones.length; i++) {
+      const b = tailBones[i];
+      if (!b.isSpring) b.node.quaternion.copy(b.q);
+      const rx = .05 * sin(t * 1.9 - i * .4);
+      const ry = (.14 + .08 * energy) * sin(t * (2.6 + energy) - i * .55);
+      b.node.quaternion.multiply(delta.setFromEuler(angles.set(rx, ry, 0, 'ZXY')));
+    }
+  }
+}
 let request, previous = 0, next = 0;
 function animate(ms) {
   request = requestAnimationFrame(animate);
@@ -1346,17 +1947,19 @@ function animate(ms) {
   applySpringRig(dt);
   updateFaceState(t, dt);
   vrm.update(dt);
+  applySpeciesIdle(t);
   applyDirectMorphs();
   recordTelemetryFrame(t, dt);
   renderer.render(scene, camera);
 }
 fetch('/avatar/tuning', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(applyTuning).catch(() => {});
+loadCatalog();
 load();
 request = requestAnimationFrame(animate);
 window.addEventListener('pagehide', event => {
   if (event.persisted) return;
   generation++;
-  startup.abort();
+  loadAbort?.abort();
   cancelAnimationFrame(request);
   events.close();
   resize.disconnect();

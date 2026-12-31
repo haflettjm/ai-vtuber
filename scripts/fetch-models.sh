@@ -24,6 +24,14 @@ if [[ ! -f models/silero_vad.onnx ]]; then
   curl -L --fail --progress-bar -o models/silero_vad.onnx \
     "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
 fi
+if [[ ! -f models/smart-turn-v3.2-cpu.onnx ]]; then
+  SMART_TURN_REV=f766f81d3cfdf7737ac64aad813d91bbfd56bf93
+  SMART_TURN_SHA=2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f
+  curl -L --fail --progress-bar -o models/smart-turn-v3.2-cpu.onnx.part \
+    "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/${SMART_TURN_REV}/smart-turn-v3.2-cpu.onnx"
+  echo "${SMART_TURN_SHA}  models/smart-turn-v3.2-cpu.onnx.part" | sha256sum -c -
+  mv models/smart-turn-v3.2-cpu.onnx.part models/smart-turn-v3.2-cpu.onnx
+fi
 if [[ ! -f models/ecapa-any-length.onnx ]]; then
   curl -L --fail --progress-bar -o models/ecapa-any-length.onnx.part \
     "https://huggingface.co/kenrunio/transcriber-speaker-onnx/resolve/main/ecapa-any-length.onnx"

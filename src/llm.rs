@@ -18,6 +18,8 @@ pub struct LlmConfig {
     pub api_key_env: String,
     /// Speaker reasoning effort: off, low, medium, high (or minimal for codex-cli).
     pub reasoning_effort: String,
+    /// Optional per-request reasoning budget (TabbyAPI); 0 ends reasoning immediately.
+    pub reasoning_budget_tokens: Option<i32>,
     pub temperature: f32,
     pub max_tokens: u32,
     pub timeout_s: u64,
@@ -33,6 +35,7 @@ impl Default for LlmConfig {
             model: "qwen4-35b-a3b-uncensored".into(),
             api_key_env: String::new(),
             reasoning_effort: "off".into(),
+            reasoning_budget_tokens: None,
             temperature: 0.8,
             max_tokens: 600,
             timeout_s: 30,
@@ -112,6 +115,9 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
         "temperature": cfg.temperature,
         "max_tokens": cfg.max_tokens,
     });
+    if let Some(budget) = cfg.reasoning_budget_tokens {
+        body["reasoning_budget_tokens"] = json!(budget);
+    }
     let local_qwen = is_local_url(&cfg.base_url) || cfg.model.to_ascii_lowercase().contains("qwen4");
     let effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
     if json_mode && !(local_qwen && effort != "off") {
@@ -562,6 +568,19 @@ mod tests {
             ..local
         };
         assert!(OpenAiCompat::from_env(&remote).is_err());
+    }
+
+    #[test]
+    fn optional_reasoning_budget_is_only_sent_when_configured() {
+        let messages = [Msg::user("hello")];
+        let default_cfg: LlmConfig = toml::from_str("").unwrap();
+        assert!(build_chat_body(&default_cfg, &messages, false)
+            .get("reasoning_budget_tokens").is_none());
+        for budget in [0, 128, -1] {
+            let cfg: LlmConfig = toml::from_str(&format!("reasoning_budget_tokens = {budget}")).unwrap();
+            assert_eq!(build_chat_body(&cfg, &messages, false)["reasoning_budget_tokens"], json!(budget));
+            assert_eq!(build_chat_body(&cfg, &messages, true)["reasoning_budget_tokens"], json!(budget));
+        }
     }
 
     #[test]

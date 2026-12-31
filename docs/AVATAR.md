@@ -22,9 +22,11 @@ The sample is a stylized humanoid with vowel shapes and blink. It shows mood thr
 
 ## Performance
 
+See the [December studio review](NOVA-STUDIO-REVIEW.md) for the recorded behavior, motion settings, fixes and comparison procedure.
+
 `voice_start` and `voice_end` guide listening; `user_turn` and `reply` bracket thinking. Speech adds mood-driven cadence. The voice engine schedules 20 ms PCM windows when `pw-play` accepts them. `speech_viseme` carries `{viseme, weight, rms}` over `/events`. RMS is measured after ducking. Vowels use aligned characters, with an RMS jaw fallback. The estimated playhead excludes queued PCM but cannot measure PipeWire device latency. `FakeTts` approximates each word. Interruptions discard pending frames and clear mouth, speaking and movement. The stage ignores stale frames and closes the jaw after 220 ms without updates.
 
-Example line: `{gesture:wave} Hey! [chuckles] {look:away} I saw that.` Stage directions are stripped before subtitles and synthesis. Gestures: `wave`, `nod`, `shake`, `shrug`, `bow`, `point`, `laugh`, `think`. Gaze: `away`, `camera`. Explicit stage cues run at approved reply dispatch. Vocal cues use character progress with approximate timing when alignment is absent; normalization may shift their timing. Audio tags stay in the ElevenLabs request. Studio controls affect only that preview.
+Example line: `{gesture:wave} Hey! [chuckles] {look:away} I saw that.` Stage directions are stripped before subtitles and synthesis. Use `present`, `dismiss`, `wave`, `nod`, `shake`, `shrug`, `bow`, `point`, `laugh`, `think`, `sigh`, `scoff` or `gasp` for short gestures. The bundled full-body clips are `stretch`, `laugh_hard`, `victory`, `cheer`, `slump` and `dance`. Gaze accepts `away` or `camera`. During voiced replies, inline gestures, facial changes and vocal reactions follow spoken character positions on the audio playback clock. Timing is approximate without alignment and normalization can shift it. Gaze and inferred actions still start at dispatch. Without voice, all cues run at dispatch. Audio tags stay in the ElevenLabs request. Studio controls affect only that preview.
 
 ## OSC
 

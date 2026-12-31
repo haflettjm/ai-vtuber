@@ -167,6 +167,20 @@ fn clean_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Brief acknowledgments can accompany a call without asking Nova to replace a reply.
+pub(crate) fn is_backchannel(text: &str) -> bool {
+    let words = clean_words(text);
+    words.join(" ") == "thank you"
+        || (words.len() == 1 && (words[0] == "yes" || BACKCHANNELS.contains(&words[0].as_str())))
+}
+
+/// Only unambiguous short stop requests cancel a draft before it is spoken.
+pub(crate) fn is_explicit_stop(text: &str) -> bool {
+    let words = clean_words(text);
+    matches!(words.join(" ").as_str(), "stop" | "please stop" | "stop nova" | "nova stop"
+        | "nova please stop" | "stop talking" | "nova stop talking" | "never mind" | "nevermind")
+}
+
 pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
     let trimmed = state.user_utterance.trim();
     let words = clean_words(trimmed);
@@ -192,10 +206,12 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         || joined.contains("hold on")
         || joined.contains("hang on");
     let non_backchannels = words.iter().filter(|w| !BACKCHANNELS.contains(&w.as_str())).count();
-    let user_wants_floor = if has_stop || non_backchannels >= 2 {
+    let user_wants_floor = if has_stop {
         0.85
-    } else if joined == "thank you" || (words.len() == 1 && BACKCHANNELS.contains(&words[0].as_str())) {
+    } else if is_backchannel(trimmed) {
         0.15
+    } else if non_backchannels >= 2 {
+        0.85
     } else {
         0.50
     };
@@ -407,7 +423,7 @@ impl Operator {
         };
 
         let mut turn_action = decide_turn(&self.cfg, scores);
-        if self.cfg.ignore_unknown_speakers && state.speaker_role == "guest" && !state.nova_currently_speaking {
+        if self.cfg.ignore_unknown_speakers && state.speaker_role == "guest" && !matches!(state.channel.as_str(), "mumble" | "discord") && !state.nova_currently_speaking {
             turn_action = TurnAction::Ignore("other_speaker");
         }
         let overlap_action = decide_overlap(&self.cfg, scores);
@@ -482,6 +498,31 @@ mod tests {
         chat.channel = "stream_chat".into();
         chat.speaker_role = "chat_viewer".into();
         assert_eq!(decide_turn(&cfg, local_evaluate(&chat)), TurnAction::ChimeIn);
+    }
+
+    #[test]
+    fn call_acknowledgments_do_not_claim_floor_or_hide_stop_requests() {
+        let cfg = OperatorConfig::default();
+        for text in ["thank you", "Yes.", "yeah"] {
+            assert!(is_backchannel(text));
+            assert_eq!(decide_overlap(&cfg, local_evaluate(&st(text, true))), OverlapAction::UnduckAndContinue);
+        }
+        assert!(!is_backchannel("Nova, please answer another question"));
+        assert!(!is_backchannel("stop"));
+        assert!(is_explicit_stop("Nova, please stop."));
+        assert_eq!(decide_overlap(&cfg, local_evaluate(&st("stop", true))), OverlapAction::CancelAndYield);
+    }
+
+    #[tokio::test]
+    async fn local_guest_filter_does_not_silence_mumble_guests() {
+        let cfg = OperatorConfig { backend: "local".into(), ignore_unknown_speakers: true, ..Default::default() };
+        let op = Operator::from_config(cfg);
+        let mut speaker = st("Nova, what do you think?", false);
+        speaker.situation = "voice_call".into();
+        speaker.speaker_role = "guest".into();
+        assert_eq!(op.evaluate(&speaker, &Bus::new()).await.turn_action, TurnAction::Ignore("other_speaker"));
+        speaker.channel = "mumble".into();
+        assert_ne!(op.evaluate(&speaker, &Bus::new()).await.turn_action, TurnAction::Ignore("other_speaker"));
     }
 
     #[test]

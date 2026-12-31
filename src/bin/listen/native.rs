@@ -31,6 +31,7 @@ pub fn run(
     status: Arc<Mutex<Value>>,
     done: Arc<AtomicBool>,
     events: broadcast::Receiver<Event>,
+    mumble: Arc<Mutex<Option<Arc<vtuber::mumble_control::MumbleController>>>>,
 ) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -51,6 +52,11 @@ pub fn run(
                 status,
                 done,
                 events,
+                mumble,
+                mumble_settings: vtuber::mumble::MumbleSettings::load().unwrap_or_default(),
+                mumble_password: String::new(),
+                discord_settings: vtuber::discord::DiscordSettings::load().unwrap_or_default(),
+                discord_token: String::new(),
                 model: Default::default(),
                 input: String::new(),
                 error: String::new(),
@@ -112,6 +118,11 @@ struct Monitor {
     status: Arc<Mutex<Value>>,
     done: Arc<AtomicBool>,
     events: broadcast::Receiver<Event>,
+    mumble: Arc<Mutex<Option<Arc<vtuber::mumble_control::MumbleController>>>>,
+    mumble_settings: vtuber::mumble::MumbleSettings,
+    mumble_password: String,
+    discord_settings: vtuber::discord::DiscordSettings,
+    discord_token: String,
     model: model::Model,
     input: String,
     error: String,
@@ -292,11 +303,11 @@ impl Monitor {
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, status: &Value, ready: bool, muted: bool) {
+    fn header(&mut self, ui: &mut egui::Ui, status: &Value, ready: bool, muted: bool, active_muted: bool) {
         ui.horizontal(|ui| {
             ui.add(egui::WidgetAtom::new((Icon::Wave.draw(BLUE), RichText::new("Nova").size(21.).strong().color(WHITE))));
-            let activity = if muted { "Mic muted" } else { self.model.activity() };
-            let state_color = if muted {
+            let activity = if active_muted { "Input muted" } else { self.model.activity() };
+            let state_color = if active_muted {
                 RED
             } else if !ready {
                 MUTED
@@ -342,14 +353,14 @@ impl Monitor {
                     self.send(Command::Interrupt);
                 }
                 let mic_btn = if muted {
-                    egui::Button::new((Icon::MicOff.draw(RED), RichText::new("Unmute").color(RED)))
+                    egui::Button::new((Icon::MicOff.draw(RED), RichText::new("Unmute local mic").color(RED)))
                         .fill(Color32::from_rgb(56, 28, 32))
                 } else {
-                    egui::Button::new((Icon::Mic.draw(WHITE), "Mute mic"))
+                    egui::Button::new((Icon::Mic.draw(WHITE), "Mute local mic"))
                 };
                 if ui
                     .add_enabled(ready, mic_btn)
-                    .on_hover_text("Toggle microphone (M)")
+                    .on_hover_text("Toggle local microphone (M)")
                     .clicked()
                 {
                     self.send(Command::ToggleMute);
@@ -550,11 +561,15 @@ impl Monitor {
                     self.diagnostics(ui);
                     return;
                 }
-                for e in &self.model.history {
+                let entries = if self.layout.log == 1 {
+                    &self.model.history
+                } else {
+                    &self.model.session
+                };
+                for e in entries {
                     let k = e.kind.as_str();
                     if !match self.layout.log {
-                        0 => !matches!(k, events::PERF | events::PARTIAL_TEXT),
-                        1 => true,
+                        0 | 1 => true,
                         2 => k == events::THOUGHT,
                         _ => matches!(
                             k,
@@ -633,7 +648,7 @@ impl eframe::App for Monitor {
 
         egui::Panel::top("header")
             .frame(panel(PANEL).inner_margin(egui::Margin::symmetric(16, 10)))
-            .show(ui, |ui| self.header(ui, &status, ready, muted));
+            .show(ui, |ui| self.header(ui, &status, ready, muted, meter.muted));
         let logs = if self.layout.drawer {
             egui::Panel::bottom("logs")
                 .default_size(200.)
@@ -668,15 +683,96 @@ impl eframe::App for Monitor {
                             });
                             ui.add_space(8.);
                             card().show(ui, |ui| {
+                                title(ui, Icon::Setup, "Mumble");
+                                ui.label(RichText::new("A call replaces local input and output. One call at a time.").size(11.).color(MUTED));
+                                let status = self.mumble.lock().unwrap().as_ref().map(|m| m.status());
+                                let mutes = self.mumble.lock().unwrap().as_ref().and_then(|m| m.mute_snapshot());
+                                let discord_status = self.mumble.lock().unwrap().as_ref().map(|m| m.discord_status());
+                                let state = status.as_ref().map(|s| s.state.as_str()).unwrap_or("starting");
+                                ui.label(RichText::new(status.as_ref().map(|s| s.message.as_str()).unwrap_or("Starting integration…")).size(12.).color(MUTED));
+                                if let Some(mutes) = mutes {
+                                    let mut listen_muted = mutes.mumble_input;
+                                    if ui.checkbox(&mut listen_muted, "Mute Mumble listening").changed() {
+                                        self.send(Command::SetMute(vtuber::mute::MuteRoute::MumbleInput, listen_muted));
+                                    }
+                                    let mut speak_muted = mutes.mumble_output;
+                                    if ui.checkbox(&mut speak_muted, "Mute Mumble speech").changed() {
+                                        self.send(Command::SetMute(vtuber::mute::MuteRoute::MumbleOutput, speak_muted));
+                                    }
+                                }
+                                let editing = state == "disconnected" && discord_status.as_ref().is_some_and(|s| s.state == "disconnected");
+                                ui.add_enabled_ui(editing, |ui| {
+                                    ui.label("Server");
+                                    ui.text_edit_singleline(&mut self.mumble_settings.host);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Port");
+                                        ui.add(egui::DragValue::new(&mut self.mumble_settings.port).range(1..=65535));
+                                    });
+                                    ui.label("Nova’s username");
+                                    ui.text_edit_singleline(&mut self.mumble_settings.username);
+                                    ui.label("Channel path (optional)");
+                                    ui.text_edit_singleline(&mut self.mumble_settings.channel);
+                                    ui.label("Server password (optional)");
+                                    ui.add(egui::TextEdit::singleline(&mut self.mumble_password).password(true));
+                                    ui.label("Server CA certificate path (optional)");
+                                    ui.text_edit_singleline(&mut self.mumble_settings.ca_file);
+                                    ui.checkbox(&mut self.mumble_settings.insecure, "Skip server certificate check");
+                                });
+                                ui.label(RichText::new("Nova’s certificate: data/mumble/nova-cert.pem").size(11.).color(MUTED));
+                                if state == "connected" {
+                                    if ui.button("Disconnect").clicked() { self.send(Command::MumbleDisconnect); }
+                                } else if ui.add_enabled(editing, egui::Button::new("Connect")).clicked() {
+                                    let password = std::mem::take(&mut self.mumble_password);
+                                    self.send(Command::MumbleConnect(self.mumble_settings.clone(), password));
+                                }
+                            });
+                            ui.add_space(8.);
+                            card().show(ui, |ui| {
+                                title(ui, Icon::Setup, "Discord voice (experimental)");
+                                ui.label(RichText::new("A call replaces local input and output. One call at a time.").size(11.).color(MUTED));
+                                let status = self.mumble.lock().unwrap().as_ref().map(|m| m.discord_status());
+                                let mutes = self.mumble.lock().unwrap().as_ref().and_then(|m| m.mute_snapshot());
+                                let mumble_status = self.mumble.lock().unwrap().as_ref().map(|m| m.status());
+                                let state = status.as_ref().map(|s| s.state.as_str()).unwrap_or("starting");
+                                if let Some(mutes) = mutes {
+                                    let mut listen_muted = mutes.discord_input;
+                                    if ui.checkbox(&mut listen_muted, "Mute Discord listening").changed() {
+                                        self.send(Command::SetMute(vtuber::mute::MuteRoute::DiscordInput, listen_muted));
+                                    }
+                                    let mut speak_muted = mutes.discord_output;
+                                    if ui.checkbox(&mut speak_muted, "Mute Discord speech").changed() {
+                                        self.send(Command::SetMute(vtuber::mute::MuteRoute::DiscordOutput, speak_muted));
+                                    }
+                                }
+                                ui.label(RichText::new(status.as_ref().map(|s| s.message.as_str()).unwrap_or("Starting integration…")).size(12.).color(MUTED));
+                                ui.label(RichText::new("One call service at a time. Voice receive is experimental.").size(11.).color(MUTED));
+                                let editing = state == "disconnected" && mumble_status.as_ref().is_some_and(|s| s.state == "disconnected");
+                                ui.add_enabled_ui(editing, |ui| {
+                                    ui.label("Server ID");
+                                    ui.text_edit_singleline(&mut self.discord_settings.guild_id);
+                                    ui.label("Voice channel ID");
+                                    ui.text_edit_singleline(&mut self.discord_settings.channel_id);
+                                    ui.label("Bot token");
+                                    ui.add(egui::TextEdit::singleline(&mut self.discord_token).password(true));
+                                });
+                                if state == "connected" {
+                                    if ui.button("Disconnect").clicked() { self.send(Command::DiscordDisconnect); }
+                                } else if ui.add_enabled(editing, egui::Button::new("Connect")).clicked() {
+                                    let token = std::mem::take(&mut self.discord_token);
+                                    self.send(Command::DiscordConnect(self.discord_settings.clone(), token));
+                                }
+                            });
+                            ui.add_space(8.);
+                            card().show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    title(ui, Icon::Mic, "Microphone");
+                                    title(ui, Icon::Mic, "Audio input");
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.label(
-                                                RichText::new(if !ready { "Offline" } else if muted { "Muted" } else { "Live" })
+                                                RichText::new(if !ready { "Offline" } else if meter.muted { "Muted" } else { "Live" })
                                                     .size(12.5)
-                                                    .color(if !ready { MUTED } else if muted { RED } else { GREEN }),
+                                                    .color(if !ready { MUTED } else if meter.muted { RED } else { GREEN }),
                                             );
                                         },
                                     );
@@ -879,6 +975,11 @@ fn monitor_layout_keeps_controls_visible() {
         input: String::new(),
         error: String::new(),
         voice_id: String::new(),
+        mumble: Arc::new(Mutex::new(None)),
+        mumble_settings: Default::default(),
+        mumble_password: String::new(),
+        discord_settings: Default::default(),
+        discord_token: String::new(),
         layout: Layout::default(),
         viewport: Default::default(),
     };
@@ -899,7 +1000,7 @@ fn monitor_layout_keeps_controls_visible() {
         };
         draw(); // egui sizes panels on the first pass.
         let shapes = draw();
-        for label in ["Setup", "Mute mic", "Interrupt", "Conversation", "Send", "Stats", "Logs"] {
+        for label in ["Setup", "Mute local mic", "Interrupt", "Conversation", "Send", "Stats", "Logs"] {
             assert!(shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(t)
                     if t.galley.text() == label

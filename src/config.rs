@@ -92,6 +92,19 @@ pub struct UiConfig {
     pub port: u16,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmartTurnConfig {
+    pub enabled: bool,
+    pub model_path: String,
+}
+
+impl Default for SmartTurnConfig {
+    fn default() -> Self {
+        Self { enabled: true, model_path: "models/smart-turn-v3.2-cpu.onnx".into() }
+    }
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self { port: 8765 }
@@ -123,6 +136,7 @@ impl Default for AuditConfig {
 pub struct Config {
     pub audio: AudioConfig,
     pub vad: VadConfig,
+    pub smart_turn: SmartTurnConfig,
     pub asr: AsrConfig,
     pub ui: UiConfig,
     pub llm: crate::llm::LlmConfig,

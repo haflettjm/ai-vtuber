@@ -19,13 +19,16 @@ pub struct Frame {
     pub read_at: f64,
 }
 
+#[derive(Clone)]
 pub enum Source {
     Mic { device: String },
     File { path: String, realtime: bool },
+    #[cfg(test)]
+    TestProcess { script: std::path::PathBuf, counter: std::path::PathBuf },
 }
 
 impl Source {
-    fn command(&self) -> (Command, bool) {
+    fn command_at(&self, offset_s: f64) -> (Command, bool) {
         match self {
             Source::Mic { device } => {
                 let mut c = Command::new("pw-record");
@@ -38,15 +41,28 @@ impl Source {
             }
             Source::File { path, realtime } => {
                 let mut c = Command::new("ffmpeg");
-                c.args(["-loglevel", "error", "-i", path, "-f", "s16le", "-ac", "1", "-ar", "16000", "-"]);
+                c.args(["-loglevel", "error"]);
+                if offset_s > 0.0 { c.args(["-ss", &format!("{offset_s:.3}")]); }
+                c.args(["-i", path, "-f", "s16le", "-ac", "1", "-ar", "16000", "-"]);
                 (c, *realtime)
+            }
+            #[cfg(test)]
+            Source::TestProcess { script, counter } => {
+                let mut c = Command::new("python3");
+                c.arg("-u").arg(script).arg(counter);
+                (c, false)
             }
         }
     }
 
     /// Starts the source. Frames stop when the source ends or the receiver is dropped.
     pub fn start(&self, frame_samples: usize) -> Result<(mpsc::Receiver<Frame>, Child)> {
-        let (mut cmd, realtime) = self.command();
+        self.start_at(frame_samples, 0.0)
+    }
+
+    /// Start at an elapsed file position after a capture reset. Live sources ignore the offset.
+    pub fn start_at(&self, frame_samples: usize, offset_s: f64) -> Result<(mpsc::Receiver<Frame>, Child)> {
+        let (mut cmd, realtime) = self.command_at(offset_s.max(0.0));
         let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -111,4 +127,25 @@ pub async fn read_file(path: &str) -> Result<Vec<f32>> {
         all.extend_from_slice(&f.samples);
     }
     Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn file_capture_can_resume_without_replaying_muted_portion() {
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() { return; }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.wav");
+        let spec = hound::WavSpec { channels: 1, sample_rate: RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut wav = hound::WavWriter::create(&path, spec).unwrap();
+        for _ in 0..RATE { wav.write_sample(20_000i16).unwrap(); }
+        for _ in 0..RATE { wav.write_sample(2_000i16).unwrap(); }
+        wav.finalize().unwrap();
+        let source = Source::File { path: path.to_string_lossy().into(), realtime: true };
+        let (mut frames, _child) = source.start_at(512, 1.1).unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv()).await.unwrap().unwrap();
+        assert!((frame.samples[0] - 2_000.0 / 32_768.0).abs() < 0.01);
+    }
 }

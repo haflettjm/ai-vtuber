@@ -37,6 +37,12 @@ struct Args {
     /// PipeWire mic name (see --list-mics)
     #[arg(long)]
     device: Option<String>,
+    /// PipeWire output sink for Nova's voice
+    #[arg(long)]
+    voice_sink: Option<String>,
+    /// Treat the audio input as an untrusted remote voice call
+    #[arg(long)]
+    remote_audio: bool,
     /// Transcribe an audio file (played in real time) instead of the mic
     #[arg(long)]
     file: Option<String>,
@@ -59,27 +65,98 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let session = Session::new();
+    let startup_mumble = std::env::var_os("NOVA_MUMBLE_AUTOCONNECT").is_some();
+    let startup_password = std::env::var("NOVA_MUMBLE_PASSWORD").ok();
+    let startup_discord = std::env::var_os("NOVA_DISCORD_AUTOCONNECT").is_some();
+    let discord_token = std::env::var("NOVA_DISCORD_TOKEN").ok();
+    let reuse_browser = std::env::var_os("NOVA_REUSE_CONSOLE").is_some();
+    // No worker threads or async runtime exist yet. Remove the one-shot secret before
+    // starting any children; the Mumble helper receives it explicitly when needed.
+    unsafe {
+        std::env::remove_var("NOVA_MUMBLE_AUTOCONNECT");
+        std::env::remove_var("NOVA_MUMBLE_PASSWORD");
+        std::env::remove_var("NOVA_DISCORD_AUTOCONNECT");
+        std::env::remove_var("NOVA_DISCORD_TOKEN");
+        std::env::remove_var("NOVA_REUSE_CONSOLE");
+    }
+    let mute_path = std::env::var_os("NOVA_MUTE_SETTINGS")
+        .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("data/mutes.json"));
+    let mutes = vtuber::mute::MuteStore::open(mute_path)?;
+    let session = Session::new().with_mutes(mutes);
     let status = Arc::new(Mutex::new(serde_json::json!({"ok": false, "brain": "brain: off"})));
+    let (restart, quit_rx) = vtuber::mumble_control::RestartCoordinator::new();
+    let mumble_slot: Arc<Mutex<Option<Arc<vtuber::mumble_control::MumbleController>>>> = Arc::new(Mutex::new(None));
     #[cfg(feature = "desktop")]
     if args.native {
-        return run_native(args, session, status);
+        let result = run_native(args, session, status, restart.clone(), quit_rx, startup_mumble, startup_password, startup_discord, discord_token, mumble_slot.clone());
+        shutdown_mumble(mumble_slot)?;
+        result?;
+        return restart_process(restart.take_target());
     }
-    tokio::runtime::Runtime::new()?.block_on(listen(args, session, status, None))
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(listen(args, session, status, None, restart.clone(), quit_rx, startup_mumble, startup_password, startup_discord, discord_token, mumble_slot.clone(), reuse_browser));
+    drop(runtime);
+    shutdown_mumble(mumble_slot)?;
+    result?;
+    restart_process(restart.take_target())
+}
+
+fn shutdown_mumble(slot: Arc<Mutex<Option<Arc<vtuber::mumble_control::MumbleController>>>>) -> Result<()> {
+    let controller = slot.lock().unwrap().take();
+    if let Some(controller) = controller {
+        tokio::runtime::Runtime::new()?.block_on(controller.shutdown());
+    }
+    Ok(())
+}
+
+fn restart_process(target: Option<vtuber::mumble_control::RestartTarget>) -> Result<()> {
+    use vtuber::mumble_control::RestartTarget;
+    let Some(target) = target else { return Ok(()) };
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.args(std::env::args_os().skip(1));
+    command.env("NOVA_REUSE_CONSOLE", "1");
+    command.env_remove("NOVA_MUMBLE_AUTOCONNECT").env_remove("NOVA_MUMBLE_PASSWORD")
+        .env_remove("NOVA_DISCORD_AUTOCONNECT").env_remove("NOVA_DISCORD_TOKEN");
+    match target {
+        RestartTarget::Mumble(password) => {
+            command.env("NOVA_MUMBLE_AUTOCONNECT", "1");
+            if let Some(password) = password { command.env("NOVA_MUMBLE_PASSWORD", password); }
+            else { command.env_remove("NOVA_MUMBLE_PASSWORD"); }
+        }
+        RestartTarget::Discord(token) => {
+            command.env("NOVA_DISCORD_AUTOCONNECT", "1").env("NOVA_DISCORD_TOKEN", token);
+        }
+        RestartTarget::Local => { command.env_remove("NOVA_MUMBLE_AUTOCONNECT").env_remove("NOVA_MUMBLE_PASSWORD"); }
+    }
+    #[cfg(unix)]
+    {
+        // Replace this process after the old runtime and helper have stopped. This
+        // also keeps a container's supervised process alive across reconnections.
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().into())
+    }
+    #[cfg(not(unix))]
+    {
+        command.spawn()?;
+        Ok(())
+    }
 }
 
 #[cfg(feature = "desktop")]
-fn run_native(args: Args, session: Session, status: Arc<Mutex<serde_json::Value>>) -> Result<()> {
+fn run_native(args: Args, session: Session, status: Arc<Mutex<serde_json::Value>>,
+    restart: Arc<vtuber::mumble_control::RestartCoordinator>, quit_rx: tokio::sync::watch::Receiver<bool>,
+    startup_mumble: bool, startup_password: Option<String>, startup_discord: bool, discord_token: Option<String>,
+    mumble_slot: Arc<Mutex<Option<Arc<vtuber::mumble_control::MumbleController>>>>) -> Result<()> {
     // Subscribe before starting the worker so the window cannot miss session_start.
     let events = session.bus.subscribe();
-    let (quit, quit_rx) = tokio::sync::watch::channel(false);
+    let quit = restart.quit.clone();
     let done = Arc::new(AtomicBool::new(false));
     let worker_done = done.clone();
     let worker_status = status.clone();
     let (commands, requests) = tokio::sync::mpsc::channel(32);
     let meter = session.meter.clone();
     let muted = session.muted.clone();
-    let worker_quit = quit.clone();
+    let worker_mumble = mumble_slot.clone();
     let worker = std::thread::spawn(move || {
         // Set done even if the worker unwinds, so the window can close.
         struct MarkDone(Arc<AtomicBool>);
@@ -89,18 +166,10 @@ fn run_native(args: Args, session: Session, status: Arc<Mutex<serde_json::Value>
         let _done = MarkDone(worker_done.clone());
         let runtime = tokio::runtime::Runtime::new()?;
         runtime.block_on(async move {
-            let signal_done = worker_done.clone();
-            let signal_task = tokio::spawn(async move {
-                wait_for_signal().await;
-                let _ = worker_quit.send(true);
-                signal_done.store(true, Ordering::Release);
-            });
-            let result = listen(args, session, worker_status, Some((quit_rx, requests))).await;
-            signal_task.abort();
-            result
+            listen(args, session, worker_status, Some(requests), restart, quit_rx, startup_mumble, startup_password, startup_discord, discord_token, worker_mumble, false).await
         })
     });
-    let window_result = native::run(commands, meter, muted, status, done, events);
+    let window_result = native::run(commands, meter, muted, status, done, events, mumble_slot);
     let _ = quit.send(true);
     let worker_result = worker.join().map_err(|_| anyhow::anyhow!("listener thread panicked"))?;
     window_result?;
@@ -108,55 +177,122 @@ fn run_native(args: Args, session: Session, status: Arc<Mutex<serde_json::Value>
 }
 
 #[cfg(feature = "desktop")]
-type Desktop = (tokio::sync::watch::Receiver<bool>, tokio::sync::mpsc::Receiver<native::Command>);
+type Desktop = tokio::sync::mpsc::Receiver<native::Command>;
 #[cfg(not(feature = "desktop"))]
-type Desktop = (tokio::sync::watch::Receiver<bool>, ());
+type Desktop = ();
 
 async fn listen(
     args: Args,
     session: Session,
     status: Arc<Mutex<serde_json::Value>>,
     desktop: Option<Desktop>,
+    restart: Arc<vtuber::mumble_control::RestartCoordinator>,
+    mut quit: tokio::sync::watch::Receiver<bool>,
+    startup_mumble: bool,
+    startup_password: Option<String>,
+    startup_discord: bool,
+    discord_token: Option<String>,
+    mumble_slot: Arc<Mutex<Option<Arc<vtuber::mumble_control::MumbleController>>>>,
+    reuse_browser: bool,
 ) -> Result<()> {
-    let (mut quit, _requests) = desktop.unzip();
+    let native_window = desktop.is_some();
+    let _requests = desktop;
+    let signal_quit = restart.quit.clone();
+    let signal_task = tokio::spawn(async move { wait_for_signal().await; signal_quit.send_replace(true); });
     let mut cfg = config::load(&args.config)?;
+    let session = if cfg.smart_turn.enabled {
+        session.with_smart_turn(&cfg.smart_turn.model_path)
+    } else {
+        session
+    };
     if let Some(d) = args.device {
         cfg.audio.device = d;
+    }
+    if let Some(sink) = args.voice_sink {
+        cfg.voice.sink = sink;
+    }
+    let mut startup_error = None;
+    use vtuber::mumble_control::VoiceConnection;
+    let mut connection = if startup_mumble && startup_discord {
+        startup_error = Some("Only one voice service can be connected at a time".into());
+        None
+    } else if startup_discord && args.file.is_none() {
+        match (vtuber::discord::DiscordSettings::load(), discord_token.as_deref()) {
+            (Ok(settings), Some(token)) => match vtuber::discord::DiscordConnection::connect(&settings, token).await {
+                Ok(connection) => Some(VoiceConnection::Discord(connection)),
+                Err(e) => { startup_error = Some(format!("Connection failed: {e:#}")); None },
+            },
+            (Err(e), _) => { startup_error = Some(format!("Could not load Discord settings: {e:#}")); None },
+            (_, None) => { startup_error = Some("Discord bot token is required".into()); None },
+        }
+    } else if startup_mumble && args.file.is_none() {
+        match vtuber::mumble::MumbleSettings::load() {
+            Ok(settings) => match vtuber::mumble::MumbleConnection::connect(&settings, startup_password.as_deref()).await {
+                Ok(connection) => Some(VoiceConnection::Mumble(connection)),
+                Err(e) => { startup_error = Some(format!("Connection failed: {e:#}")); None },
+            },
+            Err(e) => { startup_error = Some(format!("Could not load Mumble settings: {e:#}")); None },
+        }
+    } else { None };
+    if let Some(c) = connection.as_mut() {
+        if !c.is_running() { connection = None; startup_error = Some("Voice service disconnected during startup".into()); }
+    }
+    if let Some(c) = &connection {
+        let (source, sink, service) = match c {
+            VoiceConnection::Mumble(c) => (&c.source, &c.sink, "mumble"),
+            VoiceConnection::Discord(c) => (&c.source, &c.sink, "discord"),
+        };
+        cfg.audio.device = source.clone();
+        cfg.voice.sink = sink.clone();
+        session.remote_source.send_replace(Some(source.clone()));
+        *session.remote_sink.lock().unwrap() = Some(sink.clone());
+        *session.remote_service.lock().unwrap() = Some(service.into());
+    }
+    if args.remote_audio || connection.is_some() {
+        cfg.situation.mode = "voice_call".into();
+        cfg.identity.untrusted_mic = true;
+        cfg.identity.enabled = false;
+        cfg.identity.auto_enroll_owner = false;
+        cfg.identity.unknown_mic_policy = "tag".into();
+        cfg.operator.ignore_unknown_speakers = false;
     }
     let source = match &args.file {
         Some(path) => Source::File { path: path.clone(), realtime: true },
         None => Source::Mic { device: cfg.audio.device.clone() },
     };
-    if quit.as_ref().is_some_and(|q| *q.borrow()) { return Ok(()); }
+    if *quit.borrow() { return Ok(()); }
     eprintln!("Loading Whisper ({})…", cfg.asr.model_path);
     let t = std::time::Instant::now();
     let engine = WhisperEngine::load(&cfg.asr)?;
-    if quit.as_ref().is_some_and(|q| *q.borrow()) { return Ok(()); }
+    if *quit.borrow() { return Ok(()); }
     let vad = SileroVad::new()?;
     eprintln!("Models loaded in {:.2}s", t.elapsed().as_secs_f64());
-    if quit.as_ref().is_some_and(|q| *q.borrow()) { return Ok(()); }
+    if *quit.borrow() { return Ok(()); }
 
     let stamp = timestamp();
     let brain_rx = session.bus.subscribe();
     let brain = if cfg.brain.enabled { start_brain(&cfg, &stamp, &session, status.clone()).await } else { None };
-    if quit.as_ref().is_some_and(|q| *q.borrow()) { return Ok(()); }
+    let mumble = vtuber::mumble_control::MumbleController::new(connection, restart.clone(), args.file.is_none(), startup_error, startup_discord);
+    if let Some(store) = session.mutes.clone() { mumble.attach_mutes(store, session.muted.clone()); }
+    *mumble_slot.lock().unwrap() = Some(mumble.clone());
+    if *quit.borrow() { return Ok(()); }
     let prune_task = brain.as_ref().and_then(|b| spawn_audit_pruner(b));
     #[cfg(feature = "desktop")]
     if let Some(rx) = _requests {
-        tokio::spawn(native::commands::serve(rx, session.bus.clone(), session.muted.clone(), brain.clone()));
+        tokio::spawn(native::commands::serve(rx, session.bus.clone(), session.muted.clone(), brain.clone(), Some(mumble.clone())));
     }
-    match ui::serve_with_avatar(
+    match ui::serve_with_avatar_and_mumble(
         session.bus.clone(), session.meter.clone(), session.muted.clone(), status.clone(),
         cfg.ui.port, brain.clone(), cfg.audit.freshness_ttl_s, cfg.audit.label_retention_days,
-        cfg.avatar.clone(),
+        cfg.avatar.clone(), Some(mumble.clone()),
     ).await {
         Ok(url) => {
             eprintln!("Console URL: {url}");
-            if quit.is_none() && !args.no_window {
+            if !native_window && !args.no_window && !reuse_browser {
                 ui::open_window(&url);
             }
         }
-        Err(e) if quit.is_some() => eprintln!("HTTP console skipped: {e}"),
+        Err(e) if native_window => eprintln!("HTTP console skipped: {e}"),
         Err(e) => return Err(e),
     }
     let mic = match &args.file {
@@ -168,16 +304,10 @@ async fn listen(
 
     let brain_task = brain.map(|b| tokio::spawn(b.run(brain_rx)));
     let log_path = PathBuf::from("runs").join(format!("{stamp}.jsonl"));
-    let shutdown = async {
-        if let Some(ref mut quit) = quit {
-            if !*quit.borrow() {
-                let _ = quit.changed().await;
-            }
-        } else {
-            wait_for_signal().await;
-        }
-    };
+    let shutdown = async { if !*quit.borrow() { let _ = quit.changed().await; } };
+    let using_mumble = session.remote_source.borrow().is_some();
     let state = session.run(&cfg, source, log_path.clone(), engine, Box::new(vad), shutdown).await?;
+    if using_mumble && !*quit.borrow() { mumble.connection_lost().await; }
     eprintln!("\n{} transcripts. Log: {}", state.finals.len(), log_path.display());
     if let Some(t) = prune_task {
         t.abort();
@@ -185,6 +315,7 @@ async fn listen(
     if let Some(t) = brain_task {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
     }
+    signal_task.abort();
     // Give the window a moment to receive session_end.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     Ok(())
@@ -327,6 +458,7 @@ async fn finish_brain(
     .with_operator(op_cfg)
     .with_speaker_registry(speaker_reg)
     .with_situation(cfg.situation.clone());
+    if let Some(gate) = session.active_input_gate() { brain = brain.with_input_gate(gate); }
 
     if cfg.audit.enabled {
         match AuditStore::open(&cfg.audit.db_path).await {
@@ -344,7 +476,7 @@ async fn finish_brain(
     eprintln!("Avatar face policy: {avatar_policy_name}");
 
     let voice_note = if cfg.voice.enabled {
-        match voice::from_config_with_face_policy(&cfg.voice, face_policy) {
+        match voice::from_config_with_routing(&cfg.voice, face_policy, session.remote_sink.clone()) {
             Ok(tts) => {
                 brain = brain.with_voice(tts, cfg.voice.clone());
                 format!("voice: {} ({})", cfg.voice.backend, cfg.voice.model_id)

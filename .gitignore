@@ -10,6 +10,8 @@
 # App runtime state
 runs/
 data/
+container-runs/
+container-data/
 models/
 /assets/avatars/
 

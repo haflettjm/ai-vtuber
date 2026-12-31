@@ -32,12 +32,52 @@ pub struct Session {
     pub meter: Arc<Mutex<Meter>>,
     /// When set, mic audio is replaced with silence before anything processes or saves it.
     pub muted: Arc<AtomicBool>,
+    /// A temporary remote source; None returns to the configured local input.
+    pub remote_source: tokio::sync::watch::Sender<Option<String>>,
+    /// A temporary remote speech sink; None uses the configured output.
+    pub remote_sink: Arc<Mutex<Option<String>>>,
+    pub remote_service: Mutex<Option<String>>,
+    pub mutes: Option<crate::mute::MuteStore>,
     speaker_registry: Mutex<Option<Arc<crate::speaker_id::SpeakerRegistry>>>,
+    smart_turn_path: Option<PathBuf>,
 }
 
 impl Default for Session {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// One bounded worker owns the ONNX session; capture never waits on inference.
+struct SmartTurnWorker {
+    requests: std::sync::mpsc::SyncSender<(Vec<f32>, tokio::sync::oneshot::Sender<Result<f32, String>>)>,
+}
+
+impl SmartTurnWorker {
+    fn start(path: PathBuf, bus: Bus) -> Self {
+        let (requests, rx) = std::sync::mpsc::sync_channel::<(Vec<f32>, tokio::sync::oneshot::Sender<Result<f32, String>>)>(1);
+        std::thread::spawn(move || {
+            let mut model = match crate::smart_turn::SmartTurn::load(&path) {
+                Ok(model) => { eprintln!("Smart Turn active: {}", path.display()); model }
+                Err(error) => {
+                    let message = format!("Smart Turn unavailable: {error:#}; using silence detection");
+                    eprintln!("{message}");
+                    bus.publish(Event::new(ERROR, json!({"where":"smart_turn", "message":message})));
+                    return;
+                }
+            };
+            while let Ok((audio, reply)) = rx.recv() {
+                if reply.is_closed() { continue; }
+                let result = model.predict(&audio).map_err(|e| format!("{e:#}"));
+                let _ = reply.send(result);
+            }
+        });
+        Self { requests }
+    }
+
+    fn submit(&self, audio: Vec<f32>) -> Option<tokio::sync::oneshot::Receiver<Result<f32, String>>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.requests.try_send((audio, tx)).ok().map(|_| rx)
     }
 }
 
@@ -76,16 +116,46 @@ impl Perf {
 
 impl Session {
     pub fn new() -> Self {
+        let (remote_source, _) = tokio::sync::watch::channel(None);
         Self {
             bus: Bus::new(),
             meter: Arc::new(Mutex::new(Meter::default())),
             muted: Arc::new(AtomicBool::new(false)),
+            remote_source,
+            remote_sink: Arc::new(Mutex::new(None)),
+            remote_service: Mutex::new(None),
+            mutes: None,
             speaker_registry: Mutex::new(None),
+            smart_turn_path: None,
         }
+    }
+
+    pub fn with_mutes(mut self, store: crate::mute::MuteStore) -> Self {
+        self.muted.store(store.get(crate::mute::MuteRoute::LocalInput), Ordering::Relaxed);
+        self.mutes = Some(store);
+        self
+    }
+
+    /// Enable local semantic endpoint detection using the supplied ONNX model.
+    pub fn with_smart_turn(mut self, path: impl Into<PathBuf>) -> Self {
+        self.smart_turn_path = Some(path.into());
+        self
     }
 
     pub fn set_speaker_registry(&self, reg: Arc<crate::speaker_id::SpeakerRegistry>) {
         *self.speaker_registry.lock().unwrap() = Some(reg);
+    }
+
+    /// The startup-pinned route's gate; changing another route cannot interrupt it.
+    pub fn active_input_gate(&self) -> Option<crate::mute::MuteGate> {
+        let store = self.mutes.as_ref()?;
+        let route = if self.remote_source.borrow().is_some() {
+            match self.remote_service.lock().unwrap().as_deref() {
+                Some("discord") => crate::mute::MuteRoute::DiscordInput,
+                _ => crate::mute::MuteRoute::MumbleInput,
+            }
+        } else { crate::mute::MuteRoute::LocalInput };
+        store.input_gate(route)
     }
 
     pub async fn run(
@@ -105,12 +175,22 @@ impl Session {
         });
         let nova_speaking = Arc::new(AtomicBool::new(false));
         let nova_flag = nova_speaking.clone();
+        let gate = self.active_input_gate();
+        let state_gate = gate.clone();
         let mut state_rx = bus.subscribe();
         let state_task = tokio::spawn(async move {
             let mut s = ConversationState::default();
             loop {
                 match state_rx.recv().await {
                     Ok(e) => {
+                        if let Some(gate) = &state_gate {
+                            if matches!(e.kind.as_str(), VOICE_START | VOICE_END | VOICE_DISCARD | crate::events::PARTIAL_TEXT | crate::events::FINAL_TEXT) {
+                                let state = gate.snapshot();
+                                let generation = e.data.get("mute_generation").and_then(|v| v.as_u64());
+                                if generation != Some(state.generation)
+                                    || (state.muted && e.kind != VOICE_DISCARD) { continue; }
+                            }
+                        }
                         match e.kind.as_str() {
                             SPEECH_START => nova_flag.store(true, Ordering::Relaxed),
                             SPEECH_END | TURN_CANCEL => nova_flag.store(false, Ordering::Relaxed),
@@ -134,40 +214,125 @@ impl Session {
         if let Some(reg) = self.speaker_registry.lock().unwrap().clone() {
             transcriber.set_speaker_registry(reg);
         }
+        if let Some(gate) = &gate { transcriber.set_input_gate(gate.clone()); }
+        let mut gate_rx = gate.as_ref().map(|g| g.subscribe());
         let mut seg = Segmenter::new(cfg.vad.clone(), vad).with_speaking_flag(nova_speaking);
+        let smart_worker = if let Some(path) = self.smart_turn_path.as_ref() {
+            seg = seg.with_smart_turn();
+            Some(SmartTurnWorker::start(path.clone(), bus.clone()))
+        } else { None };
+        let mut smart_pending: Option<(u64, Instant, tokio::sync::oneshot::Receiver<Result<f32, String>>)> = None;
         let utter = Arc::new(Mutex::new(Vec::<f32>::new()));
-        let (mut frames, _child) = source.start(cfg.audio.frame_samples)?;
+        // Pin the source for this entire session. Route changes require a fresh runtime.
+        let remote_device = self.remote_source.borrow().clone();
+        let remote = remote_device.is_some();
+        let service = remote.then(|| self.remote_service.lock().unwrap().clone().unwrap_or_else(|| "mumble".into()));
+        let initial = remote_device.map(|device| Source::Mic { device }).unwrap_or_else(|| source.clone());
+        #[cfg(test)]
+        let initial = if matches!(source, Source::TestProcess { .. }) { source.clone() } else { initial };
+        let initial_gate = gate.as_ref().map(|g| g.snapshot());
+        let mut capture_generation = initial_gate.map(|s| s.generation);
+        let replay_start = Instant::now();
+        let (mut frames, mut child) = if initial_gate.is_some_and(|s| s.muted) {
+            (None, None)
+        } else {
+            let (frames, child) = initial.start(cfg.audio.frame_samples)?;
+            (Some(frames), Some(child))
+        };
         let audio_dir = log_path.with_extension("");
         let recorder = cfg.audio.record_session.then(|| Recorder::start(audio_dir.join("session.wav")));
-        let mut finals = Vec::new();
+        let mut finals: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut uid = 0u64;
         let mut perf = Perf { window_start: events::now(), ..Default::default() };
         let silence_wait_s = cfg.vad.end_ms as f64 / 1000.0;
         let mut stats = UttStats::default();
-        let mut was_muted = false;
+        let mut was_muted = initial_gate.is_some_and(|s| s.muted);
 
         bus.publish(Event::new(SESSION_START, json!({
             "asr_model": cfg.asr.model_path, "asr_threads": cfg.asr.threads,
             "device": cfg.audio.device, "vad": format!("{:?}", cfg.vad),
         })));
+        if let Some(state) = initial_gate {
+            bus.publish(Event::new(MIC, json!({"muted":state.muted, "mute_generation":state.generation})));
+            self.meter.lock().unwrap().muted = state.muted;
+        }
 
         tokio::pin!(shutdown);
         loop {
             let frame: Frame = tokio::select! {
-                f = frames.recv() => match f { Some(f) => f, None => break },
+                biased;
+                changed = async {
+                    match gate_rx.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() { break; }
+                    let state = *gate_rx.as_mut().unwrap().borrow_and_update();
+                    // Even if a rapid mute/unmute collapses to the original value,
+                    // close the old capture pipe and discard its entire backlog.
+                    frames = None;
+                    child = None;
+                    for final_task in finals.drain(..) { final_task.abort(); }
+                    if uid != 0 {
+                        bus.publish(Event::new(VOICE_DISCARD, json!({
+                            "utterance_id": uid, "reason": "input_mute_changed", "mute_generation": state.generation,
+                        })));
+                    }
+                    transcriber.discard(uid);
+                    seg.reset();
+                    smart_pending = None;
+                    utter.lock().unwrap().clear();
+                    stats = UttStats::default();
+                    capture_generation = Some(state.generation);
+                    was_muted = state.muted;
+                    bus.publish(Event::new(MIC, json!({"muted":state.muted, "mute_generation":state.generation})));
+                    *self.meter.lock().unwrap() = Meter { muted: state.muted, ..Meter::default() };
+                    if matches!(initial, Source::File { realtime: false, .. }) {
+                        // A non-realtime decode can run arbitrarily far ahead of wall
+                        // time. There is no safe seek point after an invalidation.
+                        bus.publish(Event::new(ERROR, json!({"where":"audio.mute", "message":"Non-realtime file replay stopped after input mute changed"})));
+                        break;
+                    }
+                    if !state.muted {
+                        // For file replay, continue at elapsed playback time instead of
+                        // replaying audio that was already heard or muted.
+                        let (new_frames, new_child) = initial.start_at(cfg.audio.frame_samples, replay_start.elapsed().as_secs_f64())?;
+                        frames = Some(new_frames);
+                        child = Some(new_child);
+                    }
+                    continue;
+                },
                 _ = &mut shutdown => break,
+                f = async {
+                    match frames.as_mut() {
+                        Some(frames) => frames.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match f {
+                    Some(f) => f,
+                    None if remote => {
+                        bus.publish(Event::new(TURN_CANCEL, json!({"reason":"remote_audio_disconnected"})));
+                        // Never change output devices while old ASR or speech may be in flight.
+                        break;
+                    },
+                    None => break,
+                },
             };
+            if let (Some(gate), Some(generation)) = (&gate, capture_generation) {
+                if !gate.permits(generation) { continue; }
+            }
             let backlog_ms = (events::now() - frame.read_at) * 1000.0;
             let mut frame = frame;
-            let muted = self.muted.load(Ordering::Relaxed);
+            let muted = gate.as_ref().map(|g| g.snapshot().muted).unwrap_or_else(|| self.muted.load(Ordering::Relaxed));
             if muted != was_muted {
                 was_muted = muted;
                 bus.publish(Event::new(MIC, json!({"muted": muted})));
                 if muted {
                     // Close any sentence in progress with what was heard before muting.
                     match seg.flush() {
-                        Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, 0.0, &stats, &audio_dir)),
-                        Some(Segment::Discard { audio_s, confident_frames }) => discard(&bus, &mut transcriber, uid, audio_s, confident_frames),
+                        Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, 0.0, &stats, &audio_dir, service.as_deref(), capture_generation)),
+                        Some(Segment::Discard { audio_s, confident_frames }) => discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation),
                         _ => {}
                     }
                     seg.reset();
@@ -186,7 +351,36 @@ impl Session {
                 utter.lock().unwrap().extend_from_slice(&frame.samples);
             }
             let t0 = Instant::now();
-            let out = seg.push(frame.samples);
+            let mut out = seg.push(frame.samples);
+            if let Some((id, started, rx)) = smart_pending.as_mut() {
+                if !seg.pause_is_current(*id) {
+                    smart_pending = None;
+                } else {
+                    let result = match rx.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Some(Err("Smart Turn worker stopped".into())),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) if started.elapsed().as_millis() >= 750 => Some(Err("Smart Turn timed out".into())),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+                    };
+                    if let Some(result) = result {
+                        let complete = match result {
+                            Ok(probability) if probability.is_finite() => {
+                                bus.publish(Event::new("smart_turn", json!({
+                                    "utterance_id": uid, "probability": probability,
+                                    "complete": probability > 0.5, "inference_ms": started.elapsed().as_millis(),
+                                    "mute_generation": capture_generation,
+                                })));
+                                probability > 0.5
+                            }
+                            Ok(_) => { bus.publish(Event::new(ERROR, json!({"where":"smart_turn", "message":"Smart Turn returned a non-finite probability; using silence detection"}))); true }
+                            Err(message) => { bus.publish(Event::new(ERROR, json!({"where":"smart_turn", "message":message}))); true }
+                        };
+                        let id = *id;
+                        if let Some(ended) = seg.resolve_pause(id, complete) { out = Some(ended); }
+                        smart_pending = None;
+                    }
+                }
+            }
             perf.add(t0.elapsed().as_secs_f64() * 1e6, backlog_ms);
             {
                 let mut m = self.meter.lock().unwrap();
@@ -201,15 +395,35 @@ impl Session {
                     stats = UttStats::default();
                     stats.add(seg.last_prob, level);
                     *utter.lock().unwrap() = seg.current_audio();
-                    bus.publish(Event::new(VOICE_START, json!({"utterance_id": uid})));
-                    transcriber.voice_start(uid, utter.clone());
+                    let mut payload = json!({"utterance_id": uid});
+                    if let Some(generation) = capture_generation { payload["mute_generation"] = json!(generation); }
+                    let event = Event::new(VOICE_START, payload);
+                    match (&gate, capture_generation) {
+                        (Some(gate), Some(generation)) => { gate.if_permitted(generation, || bus.publish(event)); }
+                        (None, None) => bus.publish(event),
+                        _ => {}
+                    }
+                    transcriber.voice_start_guarded(uid, utter.clone(), service.clone(), capture_generation);
+                }
+                Some(Segment::Pause { id, audio }) => {
+                    if let Some(rx) = smart_worker.as_ref().and_then(|w| w.submit(audio)) {
+                        smart_pending = Some((id, Instant::now(), rx));
+                    } else {
+                        bus.publish(Event::new(ERROR, json!({"where":"smart_turn", "message":"Smart Turn worker unavailable or busy; using silence detection"})));
+                        match seg.resolve_pause(id, true) {
+                            Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, silence_wait_s, &stats, &audio_dir, service.as_deref(), capture_generation)),
+                            Some(Segment::Discard { audio_s, confident_frames }) => discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation),
+                            _ => {}
+                        }
+                        utter.lock().unwrap().clear();
+                    }
                 }
                 Some(Segment::End(audio)) => {
-                    finals.push(end_utterance(&bus, &mut transcriber, uid, audio, silence_wait_s, &stats, &audio_dir));
+                    finals.push(end_utterance(&bus, &mut transcriber, uid, audio, silence_wait_s, &stats, &audio_dir, service.as_deref(), capture_generation));
                     utter.lock().unwrap().clear();
                 }
                 Some(Segment::Discard { audio_s, confident_frames }) => {
-                    discard(&bus, &mut transcriber, uid, audio_s, confident_frames);
+                    discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation);
                     utter.lock().unwrap().clear();
                 }
                 None => {}
@@ -218,12 +432,13 @@ impl Session {
             finals.retain(|f| !f.is_finished());
         }
         drop(frames);
+        drop(child);
         if let Some(r) = recorder {
             r.finish();
         }
         match seg.flush() {
-            Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, 0.0, &stats, &audio_dir)),
-            Some(Segment::Discard { audio_s, confident_frames }) => discard(&bus, &mut transcriber, uid, audio_s, confident_frames),
+            Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, 0.0, &stats, &audio_dir, service.as_deref(), capture_generation)),
+            Some(Segment::Discard { audio_s, confident_frames }) => discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation),
             _ => {}
         }
         transcriber.stop_partials();
@@ -238,11 +453,13 @@ impl Session {
 }
 
 /// A clip that started like speech but was noise: logged, never transcribed.
-fn discard(bus: &Bus, t: &mut Transcriber, uid: u64, audio_s: f32, confident_frames: usize) {
+fn discard(bus: &Bus, t: &mut Transcriber, uid: u64, audio_s: f32, confident_frames: usize, generation: Option<u64>) {
     t.discard(uid);
-    bus.publish(Event::new(VOICE_DISCARD, json!({
+    let mut payload = json!({
         "utterance_id": uid, "audio_s": round3(audio_s as f64), "confident_frames": confident_frames,
-    })));
+    });
+    if let Some(generation) = generation { payload["mute_generation"] = json!(generation); }
+    bus.publish(Event::new(VOICE_DISCARD, payload));
 }
 
 /// Speech probability and loudness over one utterance, to diagnose cut-offs.
@@ -276,9 +493,11 @@ fn end_utterance(
     silence_wait_s: f64,
     stats: &UttStats,
     audio_dir: &Path,
+    service: Option<&str>,
+    generation: Option<u64>,
 ) -> tokio::task::JoinHandle<()> {
     let file = audio_dir.join(format!("utt-{uid:03}.wav"));
-    bus.publish(Event::new(VOICE_END, json!({
+    let mut payload = json!({
         "utterance_id": uid,
         "duration_s": round3(audio.len() as f64 / 16_000.0),
         "silence_wait_s": silence_wait_s,
@@ -286,7 +505,9 @@ fn end_utterance(
         "prob_min": round3(stats.prob_min as f64),
         "level_max": round3(stats.level_max as f64),
         "audio_file": file.display().to_string(),
-    })));
+    });
+    if let Some(generation) = generation { payload["mute_generation"] = json!(generation); }
+    bus.publish(Event::new(VOICE_END, payload));
     let copy = audio.clone();
     let err_bus = bus.clone();
     tokio::task::spawn_blocking(move || {
@@ -294,7 +515,7 @@ fn end_utterance(
             err_bus.publish(Event::new(ERROR, json!({"where": "session.wav", "message": e.to_string()})));
         }
     });
-    t.voice_end(uid, audio)
+    t.voice_end_guarded(uid, audio, service.map(str::to_owned), generation)
 }
 
 /// Saves an utterance as 16 kHz mono 16-bit WAV (for replay, debugging and eval sets).
@@ -345,5 +566,145 @@ impl Recorder {
     fn finish(self) {
         drop(self.tx);
         let _ = self.handle.join();
+    }
+}
+
+#[cfg(test)]
+mod mute_tests {
+    use super::*;
+    use crate::asr::Transcript;
+    use crate::mute::{MuteRoute, MuteStore};
+    use std::time::Duration;
+
+    struct FakeAsr;
+    impl Engine for FakeAsr {
+        fn transcribe(&mut self, _: &[f32], _: i32) -> anyhow::Result<Transcript> {
+            Ok(Transcript::text("stale captured speech"))
+        }
+    }
+
+    struct BlockingVad {
+        started: Option<std::sync::mpsc::Sender<()>>,
+        resume: std::sync::mpsc::Receiver<()>,
+    }
+    impl SpeechProb for BlockingVad {
+        fn prob(&mut self, frame: &[f32]) -> f32 {
+            if let Some(started) = self.started.take() {
+                started.send(()).unwrap();
+                self.resume.recv().unwrap();
+            }
+            if frame[0] > 0.5 { 1.0 } else { 0.0 }
+        }
+    }
+
+    async fn exercise_capture_restart(service: Option<&str>, route: MuteRoute) {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("capture.py");
+        let counter = dir.path().join("starts");
+        std::fs::write(&script, r#"import pathlib, sys, time
+p=pathlib.Path(sys.argv[1]); n=int(p.read_text())+1 if p.exists() else 1; p.write_text(str(n))
+frame=(b'\xff\x7f' if n==1 else b'\x00\x00')*512
+try:
+    for _ in range(600): sys.stdout.buffer.write(frame)
+    sys.stdout.buffer.flush()
+    time.sleep(2)
+except BrokenPipeError: pass
+"#).unwrap();
+        let store = MuteStore::open(dir.path().join("mutes.json")).unwrap();
+        let session = Session::new().with_mutes(store.clone());
+        if let Some(service) = service {
+            session.remote_source.send_replace(Some("test-source".into()));
+            *session.remote_service.lock().unwrap() = Some(service.into());
+        }
+        let source = Source::TestProcess { script, counter: counter.clone() };
+        let mut cfg = Config::default();
+        cfg.audio.record_session = false;
+        cfg.vad.start_frames = 1;
+        cfg.vad.end_ms = 32;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let vad = BlockingVad { started: Some(started_tx), resume: resume_rx };
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let log = dir.path().join("session.jsonl");
+        let toggler = std::thread::spawn(move || {
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            store.set(route, true).unwrap();
+            store.set(route, false).unwrap();
+            resume_tx.send(()).unwrap();
+        });
+        let task = tokio::spawn(async move {
+            session.run(&cfg, source, log, FakeAsr, Box::new(vad), async move {
+                let _ = shutdown_rx.changed().await;
+            }).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if std::fs::read_to_string(&counter).ok().as_deref() == Some("2") { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("capture was not restarted after rapid mute/unmute");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        shutdown_tx.send_replace(true);
+        let state = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+        toggler.join().unwrap();
+        assert!(state.finals.is_empty(), "backlogged speech escaped after unmute: {:?}", state.finals);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rapid_mute_unmute_restarts_capture_and_discards_backlog() {
+        exercise_capture_restart(None, MuteRoute::LocalInput).await;
+        exercise_capture_restart(Some("mumble"), MuteRoute::MumbleInput).await;
+        exercise_capture_restart(Some("discord"), MuteRoute::DiscordInput).await;
+    }
+
+    #[test]
+    fn active_gate_follows_only_the_pinned_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MuteStore::open(dir.path().join("mutes.json")).unwrap();
+        let session = Session::new().with_mutes(store.clone());
+        let local = session.active_input_gate().unwrap();
+        session.remote_source.send_replace(Some("mumble-source".into()));
+        *session.remote_service.lock().unwrap() = Some("mumble".into());
+        let remote = session.active_input_gate().unwrap();
+        store.set(MuteRoute::MumbleInput, true).unwrap();
+        assert!(!local.snapshot().muted);
+        assert!(remote.snapshot().muted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nonrealtime_file_stops_instead_of_replaying_old_audio_after_mute() {
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() { return; }
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("input.wav");
+        let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut wav = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for _ in 0..(16_000 * 5) { wav.write_sample(30_000i16).unwrap(); }
+        wav.finalize().unwrap();
+        let store = MuteStore::open(dir.path().join("mutes.json")).unwrap();
+        let session = Session::new().with_mutes(store.clone());
+        let source = Source::File { path: wav_path.to_string_lossy().into(), realtime: false };
+        let mut cfg = Config::default();
+        cfg.audio.record_session = false;
+        cfg.vad.start_frames = 1;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let toggler = std::thread::spawn(move || {
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            store.set(MuteRoute::LocalInput, true).unwrap();
+            store.set(MuteRoute::LocalInput, false).unwrap();
+            resume_tx.send(()).unwrap();
+        });
+        let log = dir.path().join("nonrealtime.jsonl");
+        let task_log = log.clone();
+        let task = tokio::spawn(async move {
+            session.run(&cfg, source, task_log, FakeAsr,
+                Box::new(BlockingVad { started: Some(started_tx), resume: resume_rx }),
+                std::future::pending()).await
+        });
+        let state = tokio::time::timeout(Duration::from_secs(8), task).await.unwrap().unwrap().unwrap();
+        toggler.join().unwrap();
+        assert!(state.finals.is_empty());
+        assert!(crate::eventlog::read(&log).unwrap().iter().any(|e| e.kind == ERROR && e.data["where"] == "audio.mute"));
     }
 }

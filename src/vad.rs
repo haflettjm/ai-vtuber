@@ -84,6 +84,8 @@ impl SpeechProb for SileroVad {
 #[derive(Debug, PartialEq)]
 pub enum Segment {
     Start,
+    /// A silence boundary awaiting a local turn-completion judgment.
+    Pause { id: u64, audio: Vec<f32> },
     /// The whole utterance, including pre-roll.
     End(Vec<f32>),
     /// Started like speech but had too few confident speech frames (a cough, a scratch,
@@ -105,6 +107,10 @@ pub struct Segmenter {
     frames: Option<Vec<Vec<f32>>>,
     nova_speaking: Arc<AtomicBool>,
     pub last_prob: f32,
+    smart_turn: bool,
+    pause_sequence: u64,
+    pause_id: Option<u64>,
+    pause_rejected: bool,
 }
 
 impl Segmenter {
@@ -125,12 +131,33 @@ impl Segmenter {
             frames: None,
             nova_speaking: Arc::new(AtomicBool::new(false)),
             last_prob: 0.0,
+            smart_turn: false, pause_sequence: 0, pause_id: None, pause_rejected: false,
         }
     }
 
     pub fn with_speaking_flag(mut self, flag: Arc<AtomicBool>) -> Self {
         self.nova_speaking = flag;
         self
+    }
+
+    /// Enable bounded semantic endpoint checks at silence boundaries.
+    pub fn with_smart_turn(mut self) -> Self { self.smart_turn = true; self }
+
+    pub fn pause_is_current(&self, id: u64) -> bool { self.pause_id == Some(id) }
+
+    /// Accept or reject only the currently pending silence boundary.
+    pub fn resolve_pause(&mut self, id: u64, complete: bool) -> Option<Segment> {
+        if self.pause_id != Some(id) { return None; }
+        self.pause_id = None;
+        if complete {
+            if let Some(frames) = self.frames.as_mut() {
+                let keep = (self.cfg.tail_keep_ms / FRAME_MS) as usize;
+                let drop = self.silence_run.saturating_sub(keep).min(frames.len().saturating_sub(1));
+                frames.truncate(frames.len() - drop);
+            }
+            self.speech_run = 0;
+            self.flush()
+        } else { self.pause_rejected = true; None }
     }
 
     pub fn speaking(&self) -> bool {
@@ -144,6 +171,8 @@ impl Segmenter {
         self.silence_run = 0;
         self.confident = 0;
         self.last_prob = 0.0;
+        self.pause_id = None;
+        self.pause_rejected = false;
         self.prob.reset();
     }
 
@@ -154,6 +183,8 @@ impl Segmenter {
     /// Ends the current utterance now (e.g. the source ran out).
     pub fn flush(&mut self) -> Option<Segment> {
         let frames = self.frames.take()?;
+        self.pause_id = None;
+        self.pause_rejected = false;
         let peak = frames.iter().flatten().fold(0.0f32, |m, s| m.max(s.abs()));
         if self.confident < self.cfg.min_speech_frames
             || (self.cfg.min_peak > 0.0 && peak < self.cfg.min_peak)
@@ -193,7 +224,25 @@ impl Segmenter {
                     self.confident += 1;
                 }
                 self.silence_run = if p < self.cfg.end_prob { self.silence_run + 1 } else { 0 };
-                if self.silence_run >= self.end_frames || frames.len() >= self.max_frames {
+                if self.silence_run == 0 {
+                    self.pause_id = None;
+                    self.pause_rejected = false;
+                }
+                // A model rejection may extend this pause by at most 1.5s. This
+                // cap also guarantees progress if a model worker hangs.
+                let forced = frames.len() >= self.max_frames
+                    || self.silence_run >= self.end_frames + (1500 / FRAME_MS) as usize;
+                if self.smart_turn && !forced && self.silence_run >= self.end_frames {
+                    if self.pause_id.is_none() && !self.pause_rejected {
+                        self.pause_sequence = self.pause_sequence.wrapping_add(1);
+                        self.pause_id = Some(self.pause_sequence);
+                        let audio = frames.iter().rev().take((8000 / FRAME_MS) as usize)
+                            .rev().flat_map(|f| f.iter().copied()).collect();
+                        return Some(Segment::Pause { id: self.pause_sequence, audio });
+                    }
+                    return None;
+                }
+                if forced || (!self.smart_turn && self.silence_run >= self.end_frames) {
                     // Drop most of the trailing silence: Whisper guesses worse with a long quiet tail.
                     let keep = (self.cfg.tail_keep_ms / FRAME_MS) as usize;
                     let drop = self.silence_run.saturating_sub(keep).min(frames.len().saturating_sub(1));
@@ -221,7 +270,7 @@ mod tests {
                 Some(Segment::Start) => out.push((n, "start")),
                 Some(Segment::End(_)) => out.push((n, "end")),
                 Some(Segment::Discard { .. }) => out.push((n, "discard")),
-                None => {}
+                Some(Segment::Pause { .. }) | None => {}
             }
         }
         out
@@ -371,4 +420,65 @@ mod tests {
         }
         assert!(matches!(last2, Some(Segment::End(_))), "got {last2:?}");
     }
+    fn smart_test_segmenter(min_peak: f32) -> Segmenter {
+        let cfg = VadConfig { start_frames: 1, end_ms: 64, preroll_ms: 32,
+            min_speech_frames: 1, min_peak, tail_keep_ms: 32, ..Default::default() };
+        Segmenter::new(cfg, Box::new(|frame: &[f32]| frame[0])).with_smart_turn()
+    }
+    fn smart_frame(prob: f32) -> Vec<f32> { vec![prob; 512] }
+    fn smart_pause(seg: &mut Segmenter) -> u64 {
+        assert!(seg.push(smart_frame(0.0)).is_none());
+        match seg.push(smart_frame(0.0)) {
+            Some(Segment::Pause { id, audio }) => { assert!(!audio.is_empty()); id }
+            got => panic!("expected candidate pause, got {got:?}"),
+        }
+    }
+    #[test]
+    fn smart_turn_incomplete_resume_preserves_utterance_and_rejects_stale_result() {
+        let mut seg = smart_test_segmenter(0.0);
+        assert_eq!(seg.push(smart_frame(0.9)), Some(Segment::Start));
+        let first = smart_pause(&mut seg);
+        assert!(seg.resolve_pause(first, false).is_none());
+        assert!(seg.push(smart_frame(0.9)).is_none());
+        assert!(!seg.pause_is_current(first));
+        let second = smart_pause(&mut seg);
+        assert_ne!(first, second);
+        assert!(seg.resolve_pause(first, true).is_none());
+        let audio = match seg.resolve_pause(second, true) { Some(Segment::End(a)) => a, x => panic!("{x:?}") };
+        assert!(audio.iter().filter(|&&s| s > 0.8).count() >= 1024);
+        assert!(!seg.speaking());
+    }
+    #[test]
+    fn smart_turn_incomplete_or_hung_inference_has_bounded_silence_and_eof_flush() {
+        for reject in [false, true] {
+            let mut seg = smart_test_segmenter(0.0);
+            seg.push(smart_frame(0.9));
+            let id = smart_pause(&mut seg);
+            if reject { seg.resolve_pause(id, false); }
+            let mut ended = None;
+            for _ in 0..50 {
+                if let Some(value) = seg.push(smart_frame(0.0)) { ended = Some(value); break; }
+            }
+            assert!(matches!(ended, Some(Segment::End(_))));
+        }
+        let mut seg = smart_test_segmenter(0.0);
+        seg.push(smart_frame(0.9));
+        let id = smart_pause(&mut seg);
+        seg.resolve_pause(id, false);
+        assert!(matches!(seg.flush(), Some(Segment::End(_))));
+    }
+    #[test]
+    fn smart_turn_fallback_discards_noise_and_reset_invalidates_pending_judgment() {
+        let mut noise = smart_test_segmenter(1.0);
+        noise.push(smart_frame(0.9));
+        let id = smart_pause(&mut noise);
+        assert!(matches!(noise.resolve_pause(id, true), Some(Segment::Discard { .. })));
+        let mut seg = smart_test_segmenter(0.0);
+        seg.push(smart_frame(0.9));
+        let old = smart_pause(&mut seg);
+        seg.reset();
+        assert!(seg.resolve_pause(old, true).is_none());
+        assert!(!seg.speaking());
+    }
+
 }

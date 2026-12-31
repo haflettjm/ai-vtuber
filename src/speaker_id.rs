@@ -14,6 +14,8 @@ pub struct IdentityConfig {
     pub model_path: String,
     pub match_threshold: f32,
     pub auto_enroll_owner: bool,
+    /// Treat all audio from this source as an untrusted guest, without voice enrollment.
+    pub untrusted_mic: bool,
     /// "tag" labels non-owner mic speech as Other voice (guest); "ignore" drops it in Operator.
     pub unknown_mic_policy: String,
 }
@@ -26,6 +28,7 @@ impl Default for IdentityConfig {
             model_path: "models/ecapa-any-length.onnx".into(),
             match_threshold: 0.30,
             auto_enroll_owner: true,
+            untrusted_mic: false,
             unknown_mic_policy: "tag".into(),
         }
     }
@@ -45,6 +48,20 @@ pub struct SpeakerTag {
 }
 
 impl SpeakerTag {
+    pub fn guest_mic() -> Self {
+        Self {
+            id: "guest".into(), name: "Other voice".into(), role: "guest".into(),
+            channel: "mic".into(), trusted: false, similarity: None,
+        }
+    }
+
+    pub fn mumble_guest() -> Self {
+        Self { channel: "mumble".into(), ..Self::guest_mic() }
+    }
+
+    pub fn discord_guest() -> Self {
+        Self { channel: "discord".into(), ..Self::guest_mic() }
+    }
     pub fn owner_typed(owner_name: &str) -> Self {
         Self {
             id: "owner".into(),
@@ -216,6 +233,9 @@ impl SpeakerRegistry {
 
     /// Identifies a 16 kHz mono mic utterance. Returns `(tag, optional_newly_auto_enrolled_profile)`.
     pub fn identify_mic(&self, samples_16k: &[f32]) -> (SpeakerTag, Option<SpeakerProfile>) {
+        if self.cfg.untrusted_mic {
+            return (SpeakerTag::guest_mic(), None);
+        }
         if !self.cfg.enabled {
             return (SpeakerTag::owner_mic(&self.cfg.owner_name, None), None);
         }
@@ -452,6 +472,39 @@ mod tests {
         assert_eq!(t3.role, "guest");
         assert_eq!(t3.name, "Other voice");
         assert!(!t3.trusted);
+    }
+
+    #[test]
+    fn untrusted_source_never_matches_or_enrolls_owner() {
+        for (enabled, embedder) in [
+            (false, None),
+            (true, None),
+            (true, Some(Arc::new(FakeSpeakerEmbedder) as Arc<dyn SpeakerEmbedder>)),
+        ] {
+            let existing = SpeakerProfile {
+                id: "owner".into(), name: "Host".into(), role: "owner".into(),
+                trusted: true, samples: 1,
+                emb: FakeSpeakerEmbedder.embed_voice(&sine(120.0, 1.2)).unwrap(),
+            };
+            let reg = SpeakerRegistry::new(
+                IdentityConfig { enabled, untrusted_mic: true, auto_enroll_owner: true, ..Default::default() },
+                embedder,
+                vec![existing.clone()],
+            );
+            for audio in [sine(120.0, 0.2), sine(120.0, 1.2)] {
+                let (tag, enrolled) = reg.identify_mic(&audio);
+                assert_eq!(tag.role, "guest");
+                assert!(!tag.trusted);
+                assert!(enrolled.is_none());
+                assert_eq!(reg.profiles(), vec![existing.clone()]);
+            }
+        }
+        let reg = SpeakerRegistry::new(
+            IdentityConfig { untrusted_mic: true, ..Default::default() },
+            Some(Arc::new(FakeSpeakerEmbedder)), vec![],
+        );
+        assert!(reg.identify_mic(&sine(120.0, 1.2)).1.is_none());
+        assert!(reg.profiles().is_empty());
     }
 
     #[test]

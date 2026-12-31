@@ -4,7 +4,7 @@ Run `cargo run --release --bin listen -- --native`. Add `--file recording.wav` t
 
 The native path uses eframe and egui on the main thread. The same toolkit provides immediate drawing for the rig and plots, AccessKit, local font support, Wayland and X11. OpenGL leaves Vulkan device selection to Whisper. On this Linux system the first release listener weighed 115 MiB. The tradeoffs are a larger dependency tree and limited complex text shaping. Color emoji, animated images and screen reader behavior need separate verification.
 
-The Tokio worker owns the listener. Native mode starts no browser or UI server. Model and voice backends still follow your config. The monitor subscribes before session start, drains events in bounded batches, and samples the latest meters. Its 500-event buffer lives only for this run. M toggles input outside the composer. Interrupt requests cancellation through the brain. Neither action holds future replies.
+The Tokio worker owns the listener. Native mode serves the loopback UI without opening a browser. Model and voice backends still follow your config. The monitor subscribes before session start, drains events in bounded batches, and samples the latest meters. Conversation, Session, Thoughts and Actions retain the current session. Only the raw Events view rolls over after 500 events. High-frequency mouth frames, partial transcripts and performance samples stay out of the session timeline. The session log in `runs/` includes those samples. Accepted turns and spoken replies are saved separately in the configured memory database. M toggles input outside the composer. Interrupt requests cancellation through the brain. Neither action holds future replies.
 
 ## Reading the monitor
 
