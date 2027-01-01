@@ -175,10 +175,11 @@ fn source(facts: &[&FactRow], about: Option<&str>) -> (String, bool) {
 /// shown, and its wording must stay with what the facts say.
 pub fn choose(facts: &[FactRow], who: &[Who], rules: Vec<Proposal>, model: Vec<Proposal>) -> Vec<Proposal> {
     let mut checked: Vec<Proposal> = model.into_iter().filter_map(|m| {
-        let mut ids = m.facts.clone();
-        ids.dedup();
+        // The first one stays and the others go, so a number that comes twice would delete the one to keep.
+        let mut ids: Vec<i64> = Vec::new();
+        for id in &m.facts { if !ids.contains(id) { ids.push(*id); } }
         let rows: Vec<&FactRow> = ids.iter().filter_map(|id| facts.iter().find(|f| f.id == *id && !f.pinned)).collect();
-        if rows.is_empty() || rows.len() != m.facts.len() { return None; }
+        if rows.is_empty() || rows.len() != ids.len() { return None; }
         let why = plain_line(&m.why, 160);
         if m.action == "drop" {
             return Some(Proposal { action: "drop".into(), facts: ids, before: rows.iter().map(|f| f.text.clone()).collect(), why: if why.is_empty() { "Not worth keeping.".into() } else { why }, ..Default::default() });

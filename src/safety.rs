@@ -56,6 +56,20 @@ impl Default for SafetyGate {
     }
 }
 
+static IN_USE: std::sync::OnceLock<SafetyGate> = std::sync::OnceLock::new();
+
+/// Puts the owner's `[safety]` settings to work for everything she says. Called once at the
+/// start; without it the defaults apply.
+pub fn use_settings(cfg: &SafetyConfig) {
+    let _ = IN_USE.set(SafetyGate::from_config(cfg));
+}
+
+/// The gate that her spoken lines go through.
+pub fn in_use() -> &'static SafetyGate {
+    static DEFAULT: std::sync::LazyLock<SafetyGate> = std::sync::LazyLock::new(SafetyGate::default);
+    IN_USE.get().unwrap_or(&DEFAULT)
+}
+
 impl SafetyGate {
     pub fn from_config(cfg: &SafetyConfig) -> Self {
         Self {

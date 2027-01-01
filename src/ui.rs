@@ -267,6 +267,14 @@ pub async fn serve_with_avatar_and_mumble(
             }
             r
         }))
+        // Every page and route, so that a new one cannot be forgotten: a website that points its
+        // own name at 127.0.0.1 can neither listen in nor give orders.
+        .layer(axum::middleware::from_fn(|request: axum::extract::Request, next: axum::middleware::Next| async move {
+            match book::from_here(request.headers()) {
+                Ok(()) => next.run(request).await,
+                Err(refused) => refused,
+            }
+        }))
         .with_state(AppState {
             bus,
             meter,

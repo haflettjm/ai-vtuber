@@ -804,9 +804,9 @@ fn prefix_at(chars: &[(String, f64)], elapsed: f64) -> String {
     plain_text_str(&raw)
 }
 
-/// Passes outbound line text through the default fail-closed safety gate before TTS formatting.
-fn sanitize_outbound(text: &str) -> String {
-    match SafetyGate::default().check(text) {
+/// Passes outbound line text through the fail-closed safety gate before TTS formatting.
+fn sanitize_outbound(gate: &SafetyGate, text: &str) -> String {
+    match gate.check(text) {
         SafetyVerdict::Pass(s) | SafetyVerdict::Filtered { replacement: s, .. } => s,
     }
 }
@@ -814,12 +814,16 @@ fn sanitize_outbound(text: &str) -> String {
 // Parse positions before removing stage directions. Check the actual outbound
 // text as well, since removing a cue could join two fragments of a blocked term.
 fn prepare_voice_line(text: &str) -> (String, VocalTrack) {
-    let safe = sanitize_outbound(text);
+    prepare_with(crate::safety::in_use(), text)
+}
+
+fn prepare_with(gate: &SafetyGate, text: &str) -> (String, VocalTrack) {
+    let safe = sanitize_outbound(gate, text);
     let tagged = to_elevenlabs_text(&safe);
     if tagged.is_empty() {
         return (tagged, VocalTrack::default());
     }
-    let outbound = sanitize_outbound(&tagged);
+    let outbound = sanitize_outbound(gate, &tagged);
     let track = if outbound == tagged { VocalTrack::new(&safe) } else { VocalTrack::default() };
     (outbound, track)
 }
@@ -1034,6 +1038,15 @@ impl TtsEngine for FakeTts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_owners_blocked_words_are_not_spoken() {
+        let gate = SafetyGate::from_config(&crate::safety::SafetyConfig { blocked_terms: vec!["pineapple".into()], replacement: "Nope.".into(), ..Default::default() });
+        assert_eq!(prepare_with(&gate, "Pineapple on pizza is great.").0, "Nope.");
+        assert_eq!(prepare_with(&gate, "Pine[laughs]apple on pizza is great.").0.to_lowercase().contains("pineapple"), false);
+        assert_eq!(prepare_with(&gate, "Cheese is fine.").0, "Cheese is fine.");
+    }
+
 
     #[tokio::test]
     async fn waiting_for_a_call_never_uses_the_local_speakers() {

@@ -280,6 +280,14 @@ async fn a_model_can_help_to_tidy_but_cannot_invent_or_touch_what_is_pinned() {
     ]);
     assert_eq!(found.len(), 1);
     assert_eq!((found[0].text.as_str(), found[0].heard_from.as_str()), ("mogg is a big builder who does stage and avatar work", "mogg"));
+    // A model that names a fact twice must not get the one it keeps deleted.
+    let twice = choose(&facts, &who, vec![], vec![p("merge", &[2, 5, 2, 6, 8, 10, 2], "mogg is a big builder who does stage and avatar work")]);
+    assert_eq!(twice[0].facts, found[0].facts);
+    let n = facts.len();
+    m.apply_tidy(&twice.into_iter().map(|t| { let v = emb(&t.text); (t, v) }).collect::<Vec<_>>()).await.unwrap();
+    let left = m.facts(30.0).await.unwrap();
+    assert_eq!(left.len(), n - 4);
+    assert!(left.iter().any(|f| f.text == "mogg is a big builder who does stage and avatar work"));
 }
 
 #[tokio::test]

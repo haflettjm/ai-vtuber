@@ -214,6 +214,7 @@ async fn listen(
     let signal_quit = restart.quit.clone();
     let signal_task = tokio::spawn(async move { wait_for_signal().await; signal_quit.send_replace(true); });
     let mut cfg = config::load(&args.config)?;
+    vtuber::safety::use_settings(&cfg.safety);
     let session = if cfg.smart_turn.enabled {
         session.with_smart_turn(&cfg.smart_turn.model_path)
     } else {
