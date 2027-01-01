@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Learning - Nova Studio</title>
+<link rel="stylesheet" href="/nova.css">
+<style>
+.item .row .gap{flex:1}
+.edit{display:grid;gap:10px}
+h3{font-size:12.5px;font-weight:600;color:var(--mute);margin:12px 0 4px}
+.item h2{overflow-wrap:anywhere}
+.item p{margin:0;color:var(--ink);overflow-wrap:anywhere}
+.item p.quiet,.quiet-text{color:var(--mute)}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:4px}
+.pair>div{background:var(--card);border-radius:8px;padding:8px 10px;overflow-wrap:anywhere}
+.pair b{display:block;color:var(--mute);font-size:12.5px;font-weight:550}
+.said{margin-top:8px!important}
+ul{margin:0;padding-left:18px;overflow-wrap:anywhere}
+details{margin-top:12px}
+summary{cursor:pointer;color:var(--mute);font-size:12.5px}
+pre{margin:8px 0 0;padding:8px 10px;background:var(--card);border-radius:8px;font:12.5px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.minus,.worse,.item p.worse{color:var(--red)}
+.plus{color:var(--green)}
+.choice{display:flex!important;gap:8px;align-items:start;color:var(--ink)!important;font-size:14px!important}
+.choice small{display:block;color:var(--mute);font-size:12.5px}
+.under{display:grid;gap:10px;margin-left:25px}
+.clip{display:grid;gap:8px;padding:10px 0;border-top:1px solid var(--line)}
+.stages+p+.clip{border-top:0}
+.clip .bar{margin:0}
+.stages{margin:0 0 4px}
+.stages iframe{display:block;width:100%;aspect-ratio:4/5;border:0;border-radius:6px;background:var(--bg)}
+@media(max-width:560px){.pair{grid-template-columns:1fr}.stages.pair{grid-template-columns:1fr 1fr}.stages.pair>div{padding:4px 6px 6px}}
+</style>
+</head>
+<body>
+<div class="shell">
+<nav class="rail" data-here="learning" aria-label="Nova"></nav>
+<main class="workspace page">
+<header class="topbar"><h1>Learning</h1><p class="lead">Changes Nova suggests to herself.</p></header>
+<div class="sheet">
+  <section id="run" class="item" hidden aria-label="Learning now"></section>
+  <div role="tablist" aria-label="Parts of learning">
+    <button role="tab" id="tab-suggestions" aria-controls="panel" data-shelf="suggestions">Suggestions</button>
+    <button role="tab" id="tab-emotes" aria-controls="panel" data-shelf="emotes">Emotes</button>
+    <button role="tab" id="tab-lessons" aria-controls="panel" data-shelf="lessons">Lessons</button>
+    <button role="tab" id="tab-settings" aria-controls="panel" data-shelf="settings">Settings</button>
+  </div>
+  <div id="note" role="status" aria-live="polite"></div>
+  <section id="panel" role="tabpanel" tabindex="-1"></section>
+</div>
+</main>
+</div>
+<script type="module" src="/nav.js"></script>
+<script src="/learning.js"></script>
+</body>
+</html>

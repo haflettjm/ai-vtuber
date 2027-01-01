@@ -1,7 +1,10 @@
 //! Chat client for any OpenAI-compatible API (local llama-server by default) and Codex CLI.
 //! Any API key is read from the environment variable named in config, never from files.
 
+pub mod brains;
+
 use anyhow::{anyhow, bail, Context, Result};
+use crate::usage;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,9 +21,22 @@ pub struct LlmConfig {
     pub api_key_env: String,
     /// Speaker reasoning effort: off, low, medium, high (or minimal for codex-cli).
     pub reasoning_effort: String,
+    /// Optional per-request reasoning budget (TabbyAPI); 0 ends reasoning immediately.
+    pub reasoning_budget_tokens: Option<i32>,
     pub temperature: f32,
     pub max_tokens: u32,
     pub timeout_s: u64,
+    #[serde(default)]
+    pub slot_id: Option<i32>,
+    /// Wake a local model after this long without use, before someone waits for it (0 = never).
+    /// Keep it below the time after which the model server unloads the model.
+    pub warm_idle_s: u64,
+    /// Pictures in chat: "auto" asks a local server whether its model can see, "on", "off".
+    pub vision: String,
+    /// The model takes instructions only at the start. Later ones go in as notes from the user side.
+    pub one_system: bool,
+    /// Sent as is with every request, for options only one provider has.
+    pub extra_body: serde_json::Map<String, Value>,
 }
 
 impl Default for LlmConfig {
@@ -31,9 +47,15 @@ impl Default for LlmConfig {
             model: "qwen4-35b-a3b-uncensored".into(),
             api_key_env: String::new(),
             reasoning_effort: "off".into(),
+            reasoning_budget_tokens: None,
             temperature: 0.8,
             max_tokens: 600,
             timeout_s: 30,
+            slot_id: None,
+            warm_idle_s: 480,
+            vision: "auto".into(),
+            one_system: false,
+            extra_body: Default::default(),
         }
     }
 }
@@ -42,17 +64,20 @@ impl Default for LlmConfig {
 pub struct Msg {
     pub role: String,
     pub content: String,
+    /// Pictures as data URLs, sent with this message only.
+    #[serde(skip)]
+    pub pictures: Vec<std::sync::Arc<str>>,
 }
 
 impl Msg {
     pub fn system(c: impl Into<String>) -> Self {
-        Self { role: "system".into(), content: c.into() }
+        Self { role: "system".into(), content: c.into(), pictures: vec![] }
     }
     pub fn user(c: impl Into<String>) -> Self {
-        Self { role: "user".into(), content: c.into() }
+        Self { role: "user".into(), content: c.into(), pictures: vec![] }
     }
     pub fn assistant(c: impl Into<String>) -> Self {
-        Self { role: "assistant".into(), content: c.into() }
+        Self { role: "assistant".into(), content: c.into(), pictures: vec![] }
     }
 }
 
@@ -67,12 +92,46 @@ pub struct ChatReply {
 pub trait Llm: Send + Sync {
     /// `json` asks the model for a single JSON object.
     fn chat(&self, messages: Vec<Msg>, json: bool) -> BoxFuture<'_, Result<ChatReply>>;
+
+    /// Streams content deltas as they arrive; defaults to a single `chat` call.
+    fn chat_stream(
+        &self,
+        messages: Vec<Msg>,
+        json: bool,
+        on_delta: Box<dyn FnMut(&str) + Send>,
+    ) -> BoxFuture<'_, Result<ChatReply>> {
+        Box::pin(async move {
+            let mut cb = on_delta;
+            let r = self.chat(messages, json).await?;
+            if !r.text.is_empty() {
+                cb(&r.text);
+            }
+            Ok(r)
+        })
+    }
+
+    /// Whether this model can look at pictures, or the reason to show when it cannot.
+    fn sees(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("Nova's model reads text only.".to_string()) })
+    }
+
+    /// Time since a local model last answered, Duration::MAX if it never did. None when
+    /// that says nothing, as for a remote API.
+    fn idle(&self) -> Option<Duration> { None }
+
+    /// Makes a local model load itself and remember the start of the prompt. Backends that
+    /// could cost money do nothing.
+    fn warm(&self, _messages: Vec<Msg>) -> BoxFuture<'_, Result<()>> { Box::pin(async { Ok(()) }) }
 }
+
+/// A server that is still loading its model says 503. Longest time to wait for it.
+const LOADING_WAIT: Duration = Duration::from_secs(40);
 
 pub struct OpenAiCompat {
     http: reqwest::Client,
     cfg: LlmConfig,
     key: String,
+    last_answer: std::sync::Mutex<Option<Instant>>,
 }
 
 pub fn is_local_url(base_url: &str) -> bool {
@@ -81,23 +140,61 @@ pub fn is_local_url(base_url: &str) -> bool {
         .strip_prefix("http://")
         .or_else(|| lower.strip_prefix("https://"))
         .unwrap_or(&lower);
+    if rest.split('/').next().unwrap_or("").contains('@') {
+        return false;
+    }
     let host = rest.split(['/', ':']).next().unwrap_or("");
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+/// Some chat templates refuse a system message that is not the first one. The ones right after the
+/// first join it, later ones keep their place, marked so that nobody seems to have said them.
+fn notes_for_one_system(messages: &[Msg]) -> Vec<Msg> {
+    let mut out: Vec<Msg> = Vec::with_capacity(messages.len());
+    for m in messages {
+        match out.last_mut() {
+            Some(first) if m.role == "system" && first.role == "system" => { first.content.push_str("\n\n"); first.content.push_str(&m.content); }
+            Some(_) if m.role == "system" => out.push(Msg::user(format!("[Private notes from your own program. Nobody said this.]\n{}", m.content))),
+            _ => out.push(m.clone()),
+        }
+    }
+    out
+}
+
 pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Value {
+    let noted;
+    let messages = if cfg.one_system { noted = notes_for_one_system(messages); &noted[..] } else { messages };
+    let messages: Vec<Value> = messages.iter().map(|m| {
+        if m.pictures.is_empty() { return json!(m); }
+        let mut parts = vec![json!({"type": "text", "text": m.content})];
+        parts.extend(m.pictures.iter().map(|p| json!({"type": "image_url", "image_url": {"url": &**p}})));
+        json!({"role": m.role, "content": parts})
+    }).collect();
     let mut body = json!({
         "model": cfg.model,
         "messages": messages,
         "temperature": cfg.temperature,
         "max_tokens": cfg.max_tokens,
     });
+    if let Some(budget) = cfg.reasoning_budget_tokens {
+        body["reasoning_budget_tokens"] = json!(budget);
+    }
     let local_qwen = is_local_url(&cfg.base_url) || cfg.model.to_ascii_lowercase().contains("qwen4");
     let effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
     if json_mode && !(local_qwen && effort != "off") {
         body["response_format"] = json!({"type": "json_object"});
     }
     if local_qwen {
+        if is_local_url(&cfg.base_url) {
+            body["cache_prompt"] = json!(true);
+            if !json_mode {
+                body["repeat_penalty"] = json!(1.12);
+                body["presence_penalty"] = json!(0.25);
+            }
+            if let Some(slot) = cfg.slot_id {
+                body["id_slot"] = json!(slot);
+            }
+        }
         let kwargs = match effort.as_str() {
             "off" => Some(json!({"reasoning_effort": "off", "enable_thinking": false})),
             "low" | "medium" => Some(json!({"reasoning_effort": "low"})),
@@ -108,6 +205,12 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
         if let Some(k) = kwargs {
             body["chat_template_kwargs"] = k;
         }
+    }
+    if !local_qwen && !effort.is_empty() {
+        body["reasoning_effort"] = json!(if effort == "off" { "none" } else { effort.as_str() });
+    }
+    for (name, value) in &cfg.extra_body {
+        body[name.as_str()] = value.clone();
     }
     body
 }
@@ -128,8 +231,32 @@ impl OpenAiCompat {
             }
         };
         let http = reqwest::Client::builder().timeout(Duration::from_secs(cfg.timeout_s)).build()?;
-        Ok(Self { http, cfg: cfg.clone(), key })
+        Ok(Self { http, cfg: cfg.clone(), key, last_answer: Default::default() })
     }
+
+    async fn send(&self, body: &Value) -> Result<usage::Reply> {
+        let started = Instant::now();
+        let cold = self.idle().is_some_and(|idle| idle >= crate::warm::COLD_AFTER);
+        loop {
+            let mut req = self.http.post(format!("{}/chat/completions", self.cfg.base_url)).json(body);
+            if cold {
+                // Some servers hold the request while the model loads.
+                req = req.timeout(crate::warm::COLD_PATIENCE.max(Duration::from_secs(self.cfg.timeout_s)));
+            }
+            if !self.key.is_empty() {
+                req = req.bearer_auth(&self.key);
+            }
+            let r = usage::send(usage::Call::tokens(&self.cfg.base_url, &self.cfg.model), req).await?;
+            let loading = r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE && is_local_url(&self.cfg.base_url);
+            if !loading || started.elapsed() > LOADING_WAIT {
+                return Ok(r);
+            }
+            r.not_run();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    fn answered(&self) { *self.last_answer.lock().unwrap() = Some(Instant::now()); }
 
     /// Model ids this key can use (GET /models).
     pub async fn models(&self) -> Result<Vec<String>> {
@@ -137,13 +264,23 @@ impl OpenAiCompat {
         if !self.key.is_empty() {
             req = req.bearer_auth(&self.key);
         }
-        let r = req.send().await?;
+        let r = usage::send_free(req).await?;
         let status = r.status();
         let body: Value = r.json().await.context("models response")?;
         if !status.is_success() {
             bail!("listing models failed ({status}): {}", body["error"]);
         }
+        usage::learn_price(&self.cfg.base_url, &self.cfg.model, &body);
         Ok(body["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+    }
+
+    /// What is left on the provider's account, for providers that tell (GET /credits).
+    pub async fn balance(&self) -> Result<Value> {
+        let req = self.http.get(format!("{}/credits", self.cfg.base_url)).bearer_auth(&self.key).timeout(Duration::from_secs(10));
+        let r = usage::send_free(req).await?.error_for_status()?;
+        let d = &r.json::<Value>().await?["data"];
+        if !d["remaining_usd"].is_number() { bail!("no balance in the answer"); }
+        Ok(json!({ "remaining_usd": d["remaining_usd"], "balance_usd": d["balance_usd"], "pending_usd": d["pending_usage_usd"] }))
     }
 }
 
@@ -152,19 +289,13 @@ impl Llm for OpenAiCompat {
         Box::pin(async move {
             let body = build_chat_body(&self.cfg, &messages, json_mode);
             let t = Instant::now();
-            let mut req = self
-                .http
-                .post(format!("{}/chat/completions", self.cfg.base_url))
-                .json(&body);
-            if !self.key.is_empty() {
-                req = req.bearer_auth(&self.key);
-            }
-            let r = req.send().await?;
+            let r = self.send(&body).await?;
             let status = r.status();
             let v: Value = r.json().await.context("chat response")?;
             if !status.is_success() {
-                bail!("LLM error ({status}): {}", v["error"]);
+                bail!("LLM error ({status}): {}", if v["error"].is_null() { &v["detail"] } else { &v["error"] });
             }
+            self.answered();
             let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or_default();
             let text = strip_think_and_fences(raw).to_string();
             Ok(ChatReply {
@@ -174,6 +305,202 @@ impl Llm for OpenAiCompat {
                 secs: t.elapsed().as_secs_f64(),
             })
         })
+    }
+
+    fn chat_stream(
+        &self,
+        messages: Vec<Msg>,
+        json_mode: bool,
+        mut on_delta: Box<dyn FnMut(&str) + Send>,
+    ) -> BoxFuture<'_, Result<ChatReply>> {
+        Box::pin(async move {
+            let mut body = build_chat_body(&self.cfg, &messages, json_mode);
+            body["stream"] = json!(true);
+            body["stream_options"] = json!({"include_usage": true});
+            let t = Instant::now();
+            let mut resp = self.send(&body).await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = resp.text().await.unwrap_or_default();
+                bail!("LLM error ({status}): {err_body}");
+            }
+            let mut line_buf = Vec::<u8>::new();
+            let mut filter = ThinkStreamFilter::default();
+            let mut full_raw = String::new();
+            let mut prompt_tokens = 0u64;
+            let mut completion_tokens = 0u64;
+            let mut done = false;
+            while let Some(chunk) = resp.chunk().await? {
+                line_buf.extend_from_slice(&chunk);
+                let mut consumed = 0usize;
+                while let Some(nl) = line_buf[consumed..].iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&line_buf[consumed..consumed + nl]).trim().to_string();
+                    consumed += nl + 1;
+                    if let Some(ev) = parse_sse_line(&line) {
+                        if let Some((pt, ct)) = ev.usage {
+                            prompt_tokens = pt;
+                            completion_tokens = ct;
+                        }
+                        if !ev.delta.is_empty() {
+                            if full_raw.is_empty() { self.answered(); }
+                            full_raw.push_str(&ev.delta);
+                            if let Some(out) = filter.push(&ev.delta) {
+                                on_delta(&out);
+                            }
+                        }
+                        if ev.done {
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+                line_buf.drain(..consumed);
+                if done {
+                    break;
+                }
+            }
+            if !done && !line_buf.is_empty() {
+                let line = String::from_utf8_lossy(&line_buf).trim().to_string();
+                if let Some(ev) = parse_sse_line(&line) {
+                    if let Some((pt, ct)) = ev.usage {
+                        prompt_tokens = pt;
+                        completion_tokens = ct;
+                    }
+                    if !ev.delta.is_empty() {
+                        full_raw.push_str(&ev.delta);
+                        if let Some(out) = filter.push(&ev.delta) {
+                            on_delta(&out);
+                        }
+                    }
+                }
+            }
+            if let Some(tail) = filter.flush() {
+                on_delta(&tail);
+            }
+            self.answered();
+            let text = strip_think_and_fences(&full_raw).to_string();
+            Ok(ChatReply {
+                text,
+                prompt_tokens,
+                completion_tokens,
+                secs: t.elapsed().as_secs_f64(),
+            })
+        })
+    }
+
+    fn sees(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            match self.cfg.vision.trim() {
+                "on" => return Ok(()),
+                "off" => return Err("Pictures are switched off in config.toml ([llm] vision).".into()),
+                _ => {}
+            }
+            let unsure = "Nova could not find out whether her model can look at pictures. If it can, set vision = \"on\" under [llm] in config.toml.";
+            if !is_local_url(&self.cfg.base_url) {
+                return Err(format!("{unsure} Pictures then go to the model provider set there."));
+            }
+            // llama-server tells what its loaded model takes.
+            let root = self.cfg.base_url.trim_end_matches('/').trim_end_matches("/v1");
+            let mut req = self.http.get(format!("{root}/props")).timeout(Duration::from_secs(4));
+            if !self.key.is_empty() { req = req.bearer_auth(&self.key); }
+            let props: Option<Value> = async { usage::send_free(req).await.ok()?.error_for_status().ok()?.json().await.ok() }.await;
+            match props.and_then(|p| p["modalities"]["vision"].as_bool()) {
+                Some(true) => Ok(()),
+                Some(false) => Err("The model Nova runs on reads text only. Load a vision model (with its mmproj file) in the model server to show her pictures.".into()),
+                None => Err(unsure.into()),
+            }
+        })
+    }
+
+    fn idle(&self) -> Option<Duration> {
+        is_local_url(&self.cfg.base_url).then(|| self.last_answer.lock().unwrap().map_or(Duration::MAX, |t| t.elapsed()))
+    }
+
+    fn warm(&self, messages: Vec<Msg>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if !is_local_url(&self.cfg.base_url) { return Ok(()); }
+            let mut body = build_chat_body(&self.cfg, &messages, false);
+            body["max_tokens"] = json!(1);
+            let r = self.send(&body).await?;
+            if !r.status().is_success() { bail!("the model server answered {}", r.status()); }
+            let _ = r.bytes().await?;
+            self.answered();
+            Ok(())
+        })
+    }
+}
+
+#[derive(Default)]
+struct SseLineOutcome {
+    delta: String,
+    usage: Option<(u64, u64)>,
+    done: bool,
+}
+
+fn parse_sse_line(line: &str) -> Option<SseLineOutcome> {
+    let payload = line.strip_prefix("data:")?.trim();
+    if payload.is_empty() {
+        return None;
+    }
+    if payload == "[DONE]" {
+        return Some(SseLineOutcome { done: true, ..Default::default() });
+    }
+    let v: Value = serde_json::from_str(payload).ok()?;
+    let mut out = SseLineOutcome::default();
+    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+        let pt = u["prompt_tokens"].as_u64().unwrap_or(0);
+        let ct = u["completion_tokens"].as_u64().unwrap_or(0);
+        if pt > 0 || ct > 0 {
+            out.usage = Some((pt, ct));
+        }
+    }
+    if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
+        out.delta = delta.to_string();
+    }
+    Some(out)
+}
+
+#[derive(Default)]
+struct ThinkStreamFilter {
+    buf: String,
+    streaming: bool,
+}
+
+impl ThinkStreamFilter {
+    fn push(&mut self, delta: &str) -> Option<String> {
+        if self.streaming {
+            return (!delta.is_empty()).then(|| delta.to_string());
+        }
+        self.buf.push_str(delta);
+        let trimmed = self.buf.trim_start();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("<think>") {
+            if let Some(end) = trimmed.find("</think>") {
+                let after = trimmed[end + "</think>".len()..].trim_start().to_string();
+                self.buf.clear();
+                self.streaming = true;
+                return (!after.is_empty()).then_some(after);
+            }
+            return None;
+        }
+        if "<think>".starts_with(trimmed) {
+            return None;
+        }
+        let out = std::mem::take(&mut self.buf);
+        self.streaming = true;
+        Some(out)
+    }
+
+    fn flush(&mut self) -> Option<String> {
+        if self.streaming || self.buf.is_empty() {
+            return None;
+        }
+        self.streaming = true;
+        let out = std::mem::take(&mut self.buf);
+        let cleaned = strip_think_and_fences(&out).to_string();
+        (!cleaned.is_empty()).then_some(cleaned)
     }
 }
 
@@ -205,7 +532,7 @@ impl CodexCli {
     }
 
     pub async fn check(&self) -> Result<()> {
-        self.run("You are a connection test.", "Reply with the single word: ok").await.map(|_| ())
+        usage::as_job(usage::SIGN_IN, usage::program("codex-cli", &self.model, self.run("You are a connection test.", "Reply with the single word: ok"))).await.map(|_| ())
     }
 
     async fn run(&self, system: &str, prompt: &str) -> Result<String> {
@@ -262,7 +589,7 @@ impl Llm for CodexCli {
                 system.push_str("\n\nRespond with the JSON object only: no code fences, no other text.");
             }
             let t = Instant::now();
-            let raw = self.run(&system, &prompt).await?;
+            let raw = usage::program("codex-cli", &self.model, self.run(&system, &prompt)).await?;
             let text = if json { extract_json(&raw).unwrap_or(raw) } else { raw };
             Ok(ChatReply { text, prompt_tokens: 0, completion_tokens: 0, secs: t.elapsed().as_secs_f64() })
         })
@@ -309,7 +636,8 @@ in your first response, with only what is asked for.";
 pub fn strip_think_and_fences(s: &str) -> &str {
     let trimmed = s.trim();
     let after_think = if trimmed.starts_with("<think>") {
-        trimmed.find("</think>").map(|end| trimmed[end + "</think>".len()..].trim()).unwrap_or(trimmed)
+        // Cut off while still thinking: there is no answer, and the thoughts are not for the room.
+        trimmed.find("</think>").map_or("", |end| trimmed[end + "</think>".len()..].trim())
     } else if let Some(end) = trimmed.find("</think>") {
         trimmed[end + "</think>".len()..].trim()
     } else {
@@ -334,6 +662,36 @@ pub fn extract_json(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_becomes_a_content_part_and_text_stays_text() {
+        let mut m = Msg::user("look");
+        m.pictures = vec!["data:image/png;base64,AA==".into()];
+        let body = build_chat_body(&LlmConfig::default(), &[Msg::system("s"), m], false);
+        assert_eq!(body["messages"][0], json!({"role": "system", "content": "s"}));
+        assert_eq!(body["messages"][1]["content"][1]["image_url"]["url"], "data:image/png;base64,AA==");
+    }
+
+    #[tokio::test]
+    async fn a_remote_model_gets_pictures_only_when_the_owner_says_so() {
+        let cfg = LlmConfig { base_url: "http://model.invalid/v1".into(), ..Default::default() };
+        let llm = |cfg: &LlmConfig| OpenAiCompat { http: reqwest::Client::new(), cfg: cfg.clone(), key: String::new(), last_answer: Default::default() };
+        assert!(llm(&cfg).sees().await.unwrap_err().contains("model provider"));
+        assert!(llm(&LlmConfig { vision: "on".into(), ..cfg }).sees().await.is_ok());
+    }
+
+    #[test]
+    fn provider_options_from_config_reach_the_request() {
+        let cfg: LlmConfig = toml::from_str(
+            "base_url = 'https://api.example.org/v1'\nmodel = 'glm'\nreasoning_effort = 'off'\n[extra_body]\nrouting = { compliance = ['zdr'] }",
+        ).unwrap();
+        let body = build_chat_body(&cfg, &[Msg::user("hi")], false);
+        assert_eq!(body["routing"]["compliance"][0], "zdr");
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["messages"][0]["content"], "hi");
+        let thinker = LlmConfig { reasoning_effort: "medium".into(), ..cfg };
+        assert_eq!(build_chat_body(&thinker, &[Msg::user("hi")], true)["reasoning_effort"], "medium");
+    }
 
     #[test]
     fn strips_agent_narration() {
@@ -374,6 +732,77 @@ mod tests {
         assert!(OpenAiCompat::from_env(&remote).is_err());
     }
 
+    #[tokio::test]
+    async fn warming_asks_a_local_model_for_one_token_and_waits_while_it_loads() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let log = seen.clone();
+        let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let mut log = log.lock().unwrap();
+            log.push(body);
+            let code = if log.len() == 1 { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+            async move { (code, Json(json!({"choices":[{"message":{"content":"x"}}]}))) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let llm = OpenAiCompat::from_env(&LlmConfig { base_url, ..Default::default() }).unwrap();
+        assert_eq!(llm.idle(), Some(Duration::MAX));
+        llm.warm(vec![Msg::system("s"), Msg::user("hi")]).await.unwrap();
+        assert!(llm.idle().unwrap() < Duration::from_secs(5));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1]["max_tokens"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_holds_the_request_while_loading_gets_the_longer_time() {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route("/v1/chat/completions", post(|| async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            Json(json!({"choices":[{"message":{"content":"x"}}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let llm = OpenAiCompat::from_env(&LlmConfig { base_url, timeout_s: 1, ..Default::default() }).unwrap();
+        llm.chat(vec![Msg::user("hi")], false).await.unwrap();
+        assert!(llm.chat(vec![Msg::user("hi")], false).await.is_err(), "a loaded model has the normal limit");
+    }
+
+    #[test]
+    fn a_model_with_one_system_message_gets_later_ones_as_notes() {
+        let msgs = [Msg::system("a"), Msg::system("b"), Msg::user("hi"), Msg::assistant("yo"), Msg::system("c"), Msg::user("well")];
+        let roles = |on| -> Vec<String> {
+            let body = build_chat_body(&LlmConfig { one_system: on, ..Default::default() }, &msgs, false);
+            body["messages"].as_array().unwrap().iter().map(|m| format!("{}:{}", m["role"].as_str().unwrap(), m["content"].as_str().unwrap().lines().last().unwrap())).collect()
+        };
+        assert_eq!(roles(false).len(), 6);
+        assert_eq!(roles(true), ["system:b", "user:hi", "assistant:yo", "user:c", "user:well"]);
+    }
+
+    #[tokio::test]
+    async fn a_remote_api_is_never_warmed() {
+        // Nothing listens there: a request would fail.
+        let cfg = LlmConfig { base_url: "http://192.0.2.1:9/v1".into(), api_key_env: "PATH".into(), timeout_s: 1, ..Default::default() };
+        let llm = OpenAiCompat::from_env(&cfg).unwrap();
+        assert_eq!(llm.idle(), None);
+        llm.warm(vec![Msg::user("hi")]).await.unwrap();
+    }
+
+    #[test]
+    fn optional_reasoning_budget_is_only_sent_when_configured() {
+        let messages = [Msg::user("hello")];
+        let default_cfg: LlmConfig = toml::from_str("").unwrap();
+        assert!(build_chat_body(&default_cfg, &messages, false)
+            .get("reasoning_budget_tokens").is_none());
+        for budget in [0, 128, -1] {
+            let cfg: LlmConfig = toml::from_str(&format!("reasoning_budget_tokens = {budget}")).unwrap();
+            assert_eq!(build_chat_body(&cfg, &messages, false)["reasoning_budget_tokens"], json!(budget));
+            assert_eq!(build_chat_body(&cfg, &messages, true)["reasoning_budget_tokens"], json!(budget));
+        }
+    }
+
     #[test]
     fn local_reasoning_body_mapping() {
         let msgs = vec![Msg::user("hi")];
@@ -402,6 +831,70 @@ mod tests {
     fn strips_think_block_and_fences_before_parse() {
         let raw = "<think>let me consider {\"fake\": 1}</think>\n```json\n{\"lines\":[{\"emotion\":\"calm\",\"text\":\"ok\"}]}\n```";
         assert_eq!(extract_json(raw).unwrap(), r#"{"lines":[{"emotion":"calm","text":"ok"}]}"#);
+    }
+
+    #[test]
+    fn local_body_sets_cache_prompt_and_slot_id_and_remote_omits_them() {
+        let msgs = vec![Msg::user("hi")];
+        let local = LlmConfig {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "qwen4-35b-a3b-uncensored".into(),
+            slot_id: Some(0),
+            ..Default::default()
+        };
+        let b = build_chat_body(&local, &msgs, false);
+        assert_eq!(b["cache_prompt"], json!(true));
+        assert_eq!(b["id_slot"], json!(0));
+
+        let remote = LlmConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-6-luna".into(),
+            slot_id: Some(0),
+            ..Default::default()
+        };
+        let rb = build_chat_body(&remote, &msgs, false);
+        assert!(rb.get("cache_prompt").is_none());
+        assert!(rb.get("id_slot").is_none());
+    }
+
+    #[test]
+    fn sse_stream_and_think_filter_emit_clean_deltas() {
+        let mut filter = ThinkStreamFilter::default();
+        let chunks = [
+            r#"data: {"choices":[{"delta":{"content":"<thi"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"nk>secret thought</think>\nMOOD: happy | 0.1 | 0.0 | warm\n"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"Hey bro."}}],"usage":{"prompt_tokens":120,"completion_tokens":18}}"#,
+            "data: [DONE]",
+        ];
+        let mut emitted = String::new();
+        let mut usage = (0, 0);
+        let mut done = false;
+        for line in chunks {
+            let ev = parse_sse_line(line).unwrap();
+            if let Some(u) = ev.usage {
+                usage = u;
+            }
+            if !ev.delta.is_empty() {
+                if let Some(out) = filter.push(&ev.delta) {
+                    emitted.push_str(&out);
+                }
+            }
+            if ev.done {
+                done = true;
+            }
+        }
+        assert!(done);
+        assert_eq!(usage, (120, 18));
+        assert_eq!(emitted, "MOOD: happy | 0.1 | 0.0 | warm\nHey bro.");
+    }
+
+    #[test]
+    fn thoughts_that_were_cut_off_are_never_an_answer() {
+        assert_eq!(strip_think_and_fences("<think>they seem sad, so I should"), "");
+        assert_eq!(strip_think_and_fences("<think>hm</think>Hey."), "Hey.");
+        let mut filter = ThinkStreamFilter::default();
+        assert_eq!(filter.push("<think>they seem sad, so I should"), None);
+        assert_eq!(filter.flush(), None);
     }
 }
 

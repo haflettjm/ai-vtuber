@@ -1,0 +1,4 @@
+src/ui/people.motion holds short clips cut from the BEAT2 dataset, retargeted to VRM bones.
+BEAT2: Haiyang Liu et al., "EMAGE", CVPR 2024. https://huggingface.co/datasets/haiyangliu0/BEAT2
+Licensed under the Apache License 2.0, see Apache-2.0.txt.
+Changes: cut into clips, converted from SMPL-X joint angles, turned to face the camera, steps removed.

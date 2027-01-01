@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hot-swap Nova's ElevenLabs [voice] voice_id in config.toml while listen is running.
-# Usage: scripts/swap-voice.sh [emma|chloe|sakura|nya|next|status|list|<voice_id>]
+# Usage: scripts/swap-voice.sh [emma|chloe|sakura|nya|swavkey|next|status|list|<voice_id>)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -10,6 +10,7 @@ EMMA_ID="khRJR4biCazcMtaSblGC"
 CHLOE_ID="1RgOAZT1cscKjTFOVVW6"
 SAKURA_ID="Mre81FT5WrNgC4rax2Lu"
 NYA_ID="himC1tMkC8kwMzzibjH2"
+SWAVKEY_ID="S29Yy3PosGjTwEfhnQXd"
 
 current_id() {
     awk '
@@ -29,6 +30,7 @@ label_for() {
         "$CHLOE_ID") echo "chloe (Chloe - Bright, Relatable)" ;;
         "$SAKURA_ID") echo "sakura (Sakura - Clear, Warm, Japanese, narrator)" ;;
         "$NYA_ID") echo "nya (Nya - Warm, Smooth)" ;;
+        "$SWAVKEY_ID") echo "swavkey (Swavkey - cloned, session-04 input)" ;;
         *) echo "custom" ;;
     esac
 }
@@ -63,7 +65,8 @@ cmd_list() {
         "emma:$EMMA_ID:Emma - Natural UGC Storyteller" \
         "chloe:$CHLOE_ID:Chloe - Bright, Relatable" \
         "sakura:$SAKURA_ID:Sakura - Clear, Warm, Japanese, narrator" \
-        "nya:$NYA_ID:Nya - Warm, Smooth"
+        "nya:$NYA_ID:Nya - Warm, Smooth" \
+        "swavkey:$SWAVKEY_ID:Swavkey - cloned, session-04 input"
     do
         IFS=':' read -r key id desc <<<"$entry"
         if [ "$cur" = "$id" ]; then
@@ -96,11 +99,16 @@ case "$arg" in
     nya)
         set_id "$NYA_ID"
         ;;
+    swavkey)
+        set_id "$SWAVKEY_ID"
+        ;;
     next | toggle)
         case "$cur" in
             "$EMMA_ID") set_id "$CHLOE_ID" ;;
             "$CHLOE_ID") set_id "$SAKURA_ID" ;;
             "$SAKURA_ID") set_id "$NYA_ID" ;;
+            "$NYA_ID") set_id "$SWAVKEY_ID" ;;
+            "$SWAVKEY_ID") set_id "$EMMA_ID" ;;
             *) set_id "$EMMA_ID" ;;
         esac
         ;;

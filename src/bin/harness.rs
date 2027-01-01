@@ -111,6 +111,8 @@ async fn run_avatar_test(cfg_path: &PathBuf) -> Result<()> {
 
 async fn run_voice_test(cfg_path: &PathBuf, text: Option<String>) -> Result<()> {
     let cfg = config::load(cfg_path)?;
+    let _usage = vtuber::usage::open(vtuber::usage::PATH, None);
+    vtuber::safety::use_settings(&cfg.safety);
     let tts = voice::from_config(&cfg.voice)?;
     let line = Line {
         emotion: "happy".into(),
@@ -151,7 +153,7 @@ fn run_audit_replay(cfg_path: &PathBuf, old_cutoff: Option<f32>, new_cutoff: Opt
             Arc::new(FakeEmbed)
         }
     };
-    let mut skills = Skills::new(&cfg.brain.skills_dir);
+    let mut skills = Skills::new(cfg.brain.skill_folders());
     skills.refresh(embedder.as_ref())?;
 
     let old_cfg = RouteConfig {

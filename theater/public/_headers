@@ -1,0 +1,124 @@
+# Cloudflare Pages — HTTP 响应头
+#
+# ponytail: 文件路径匹配规则 — 一行路径,其后缩进的 Header 全部应用。
+# `/assets/*` 等带 hash 的静态资源(Vite 自动生成)走 immutable 强缓存一年;
+# VRM / VRMA / PNG 等用户上传的运行时内容不缓存。
+# 根路径与所有 HTML 走安全头 + 短缓存(SPA-style)。
+
+# === 根路径与所有页面:安全头 + 短缓存(SSR 内容必须短缓存)===
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(self), geolocation=(), interest-cohort=()
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless
+  Cache-Control: public, max-age=0, must-revalidate
+  Content-Signal: ai-train=yes, search=yes, ai-input=yes
+
+# === 根路径与首页主动投喂: RFC 8288 Link 关系标头 ===
+/
+  Link: </llms.txt>; rel="service-doc", </llms-full.txt>; rel="describedby", </llms.txt>; rel="alternate"; type="text/markdown", </.well-known/api-catalog>; rel="api-catalog", </auth.md>; rel="service-doc"
+
+/index.html
+  Link: </llms.txt>; rel="service-doc", </llms-full.txt>; rel="describedby", </llms.txt>; rel="alternate"; type="text/markdown", </.well-known/api-catalog>; rel="api-catalog", </auth.md>; rel="service-doc"
+
+# === 静态资源(指纹化,长缓存)===
+# 注意 (顺序很重要): `/*` 也会命中 /assets/* 并给出 `Cache-Control: max-age=0, must-revalidate`; Cloudflare 对同名头多规则命中是"拼成逗号串"
+# (`public, max-age=31536000, immutable, public, max-age=0, must-revalidate`), 浏览器 / CDN 解析成互相矛盾的指令, 可能让带 hash 的资源每次都重新校验。
+# `! Cache-Control` 只能摘掉"排在它前面的规则"给的值, 所以这两块 (/assets/*、/*.woff2) 必须写在下面 `/*` 块的**后面**, 先摘再设 (/vrm/* 同理)。
+# 已用 `wrangler dev` 实测: /assets/x.js 只剩 `public, max-age=31536000, immutable`。
+/assets/*
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+
+# === 字体(跨域 + 长缓存)===
+/*.woff2
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+  Access-Control-Allow-Origin: *
+
+# === /wasm/* WASM 核心运行时 (Stream ASR 等二进制与胶水层) ===
+/wasm/*
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+  Access-Control-Allow-Origin: *
+
+# === /vrm/* 模型资源 (.vrmbase / .vrmaddon / .vrma) ===
+# 这些文件的 URL **不带内容哈希** (xiaochun_maid.vrmaddon 重建后路径不变), 所以不能用 immutable 长缓存:
+#   - 应用侧另有 IndexedDB 缓存 (键 = url + sha, 见 src/lib/idb-vrm-cache.ts), 命中时根本不走网络, 这才是"长缓存"的主力;
+#   - 如果 HTTP 缓存把旧字节留得太久, 部署新版 (config.ts 里 sha 变了) 后, 旧字节会被写进新 sha 的 IDB 键, 之后一直命中到下次改 sha ——
+#     所以 HTTP 层只用来吸收同一会话/同一 Tab 的重复下载 (预取 + 换装、多个 iframe、IDB 不可用的隐私模式),
+#     取 max-age=3600 (1 小时的部署错位窗口) + must-revalidate (过期后带 ETag 条件请求, 未变化则 304, 不重下)。
+#   - 要更长的缓存, 前提是 URL 带哈希 (如 ?v=<sha> 或把 sha 放进文件名), 与"迁 CDN"一起做。
+# 上面的 `/*` 已经给了 `Cache-Control: max-age=0, must-revalidate`; 同名头多规则命中会被拼成逗号串, 所以先 `!` 摘掉再设。
+/vrm/*
+  ! Cache-Control
+  Cache-Control: public, max-age=3600, must-revalidate
+
+# === /scene/* 场景贴图素材 (海滩 3D 的云图集 clouds.webp / 棕榈羽叶 palm-frond.webp, 共约 150 KB) ===
+# 与 /vrm/* 同一策略: URL 不带内容哈希 (换图后路径不变), 所以不能 immutable; 1 小时 + must-revalidate (过期后带 ETag 条件请求, 未变化则 304)。
+# 只在切到"海滩"场景时才请求; 同源加载, /embed iframe 里同样可用 (COEP credentialless 不影响同源图片)。
+# 同样要先 `!` 摘掉上面 `/*` 给的 `max-age=0, must-revalidate`, 否则会被拼成逗号串。
+/scene/*
+  ! Cache-Control
+  Cache-Control: public, max-age=3600, must-revalidate
+
+# === /embed: 允许被第三方站点 iframe 内嵌 (docs/EMBED.md) ===
+# 主站 `/*` 的 X-Frame-Options: DENY 在这里用 `!` 摘掉, 改发 CSP frame-ancestors。
+# frame-ancestors 默认 `*`; 要收紧为白名单, 改成空格分隔的来源, 例如:
+#   Content-Security-Policy: frame-ancestors https://example.com https://*.example.org
+# (Worker/SSR 路径读 wrangler vars 里的 EMBED_FRAME_ANCESTORS, 与这里保持一致。)
+# Permissions-Policy 直接继承上面 `/*` 的值 (microphone=(self)): 只放行 iframe 自己的 origin,
+# 宿主还须在 <iframe allow="microphone"> 里委派。不要在这里重复写, 同名头多规则命中会被拼成逗号串。
+# CORP: cross-origin 让开了 COEP: require-corp 的宿主页也能嵌入。
+/embed
+  ! X-Frame-Options
+  Content-Security-Policy: frame-ancestors *
+  Cross-Origin-Resource-Policy: cross-origin
+
+/embed/*
+  ! X-Frame-Options
+  Content-Security-Policy: frame-ancestors *
+  Cross-Origin-Resource-Policy: cross-origin
+
+# === /api/* 由 src/server.ts 动态处理,本身不带静态缓存 ===
+/api/*
+  Cache-Control: public, max-age=86400
+
+# === AI / Agent 发现与 Markdown 语料 (RFC 9727, Markdown, LLMs) ===
+/.well-known/api-catalog
+  ! Cache-Control
+  Content-Type: application/linkset+json; charset=utf-8
+  Access-Control-Allow-Origin: *
+  Cross-Origin-Resource-Policy: cross-origin
+  Cache-Control: public, max-age=86400, must-revalidate
+
+/llms.txt
+  ! Cache-Control
+  Content-Type: text/markdown; charset=utf-8
+  Access-Control-Allow-Origin: *
+  Cross-Origin-Resource-Policy: cross-origin
+  Cache-Control: public, max-age=3600, must-revalidate
+
+/llms-full.txt
+  ! Cache-Control
+  Content-Type: text/markdown; charset=utf-8
+  Access-Control-Allow-Origin: *
+  Cross-Origin-Resource-Policy: cross-origin
+  Cache-Control: public, max-age=3600, must-revalidate
+
+/auth.md
+  ! Cache-Control
+  Content-Type: text/markdown; charset=utf-8
+  Access-Control-Allow-Origin: *
+  Cross-Origin-Resource-Policy: cross-origin
+  Cache-Control: public, max-age=86400, must-revalidate
+
+/docs/*
+  ! Cache-Control
+  Content-Type: text/markdown; charset=utf-8
+  Access-Control-Allow-Origin: *
+  Cross-Origin-Resource-Policy: cross-origin
+  Cache-Control: public, max-age=3600, must-revalidate
+

@@ -86,7 +86,9 @@ pub struct GateSummary {
 
 #[derive(Default)]
 pub struct Model {
+    /// Raw events are bounded. The readable session survives bursts of animation frames.
     pub history: VecDeque<Event>,
+    pub session: VecDeque<Event>,
     pub board: Value,
     pub mood: Value,
     pub mood_history: Vec<[f32; 2]>,
@@ -284,6 +286,12 @@ impl Model {
                 _ => {}
             }
         }
+        if !matches!(
+            e.kind.as_str(),
+            events::SPEECH_VISEME | events::AVATAR_TELEMETRY | events::PERF | events::PARTIAL_TEXT
+        ) {
+            self.session.push_back(e.clone());
+        }
         if self.history.len() == HISTORY_LIMIT {
             self.history.pop_front();
         }
@@ -350,6 +358,27 @@ mod tests {
     fn event(kind: &str, data: Value) -> Event {
         Event::new(kind, data)
     }
+    #[test]
+    fn session_survives_speech_frames_and_resets_only_on_new_session() {
+        let mut m = Model::default();
+        m.apply(event(events::SESSION_START, json!({})));
+        m.apply(event(events::FINAL_TEXT, json!({"text":"Hello"})));
+        m.apply(event(events::REPLY, json!({"text":"Hey!"})));
+        for _ in 0..6000 {
+            m.apply(event(events::SPEECH_VISEME, json!({"viseme":"aa"})));
+        }
+        for kind in [events::AVATAR_TELEMETRY, events::PERF, events::PARTIAL_TEXT] {
+            m.apply(event(kind, json!({})));
+        }
+        m.apply(event(events::SESSION_END, json!({})));
+        assert_eq!(m.history.len(), HISTORY_LIMIT);
+        assert_eq!(m.session.len(), 4);
+        assert_eq!(m.session[1].text(), "Hello");
+        assert_eq!(m.session[2].text(), "Hey!");
+        m.apply(event(events::SESSION_START, json!({})));
+        assert_eq!(m.session.len(), 1);
+    }
+
     #[test]
     fn history_eviction_preserves_projection_and_metrics() {
         let mut m = Model::default();

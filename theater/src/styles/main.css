@@ -1,0 +1,594 @@
+@import "tailwindcss" source(none);
+@plugin "tailwindcss-animate";
+@source "../**";
+@source "../../packages/**";
+
+@theme {
+  /* 1. 标准语义主题 Token (Primary) */
+  --color-primary: #ff9945;
+  --color-primary-foreground: #1a1009;
+  --color-primary-light: #ffca9a;
+  --color-primary-dark: #ff9945;
+  --color-primary-highlight: #ffe6cc;
+
+  /* 2. 小蠢品牌色阶 (Brand 50 ~ 700) */
+  --color-brand-50: #fff7ef;
+  --color-brand-100: #ffe6cc;
+  --color-brand-200: #ffd8b5;
+  --color-brand-300: #ffca9a;
+  --color-brand-400: #ff9945;
+  --color-brand-500: #ff9945;
+  --color-brand-600: #f0832b;
+  --color-brand-700: #c4641a;
+
+  --color-brand-primary: #ff9945;
+  --color-brand-light: #ffca9a;
+  --color-brand-highlight: #ffe6cc;
+  --color-brand-dark: #ff9945;
+}
+
+@layer base {
+  body,
+  html {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    font-family:
+      system-ui,
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      "PingFang SC",
+      "Hiragino Sans GB",
+      "Microsoft YaHei",
+      "Apple Color Emoji",
+      "Segoe UI Emoji",
+      "Segoe UI Symbol",
+      "Noto Color Emoji",
+      sans-serif;
+    color: #f8fafc;
+    -webkit-user-select: none;
+    user-select: none;
+    background-color: #08090f;
+    /* ponytail: 禁止横向滚动 — 移动端任何定位元素溢出都会被截,避免界面"跳动"。 */
+    overflow-x: hidden;
+    /* ponytail: iOS 点击高亮关掉,避免 button 闪蓝光。 */
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* 角色画布: 任何场景 (主站 / Tauri / /embed) 都不参与选区, 不出现蓝色高亮或点按高亮 (/embed 里宿主页的 Cmd+A 也不会染它)。 */
+  canvas {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* /embed 宿主开了拖动 / 缩放手势 (gestures.ts 给 html 加 xc-gestures): 拖拽期间不出现选中蓝框 / 原生图片拖拽 / 长按菜单。Safari 需要 -webkit- 前缀。 */
+  html.xc-gestures,
+  html.xc-gestures body,
+  html.xc-gestures canvas {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html.xc-gestures canvas {
+    -webkit-user-drag: none;
+    outline: none;
+  }
+
+  /* ponytail: 全局字体平滑 + 阻止 iOS Safari 文本大小自动调整。 */
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+
+  /* ponytail: ChatBar useEffect 在 keyboard 出现时把键盘高度写到 --kb。
+   ChatBar 用 calc(... + var(--kb)) 浮起 — 3D 场景保持原尺寸不被挤压。
+   iOS Safari 100dvh 不跟随键盘收缩,只能 JS 兜底。 */
+  :root {
+    --kb: 0px;
+  }
+
+  /* 按钮状态变化统一过渡。不过渡 background 简写,避免渐变↔纯色时 background-image 插值成透明、透出白场景。 */
+  button {
+    transition-property:
+      color, background-color, border-color, box-shadow, transform, opacity,
+      filter;
+    transition-duration: 200ms;
+    transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+  }
+}
+
+/* 全局精致细滚动条 (WebKit / Chromium / Safari) */
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.25);
+  border-radius: 9999px;
+  transition: background-color 0.2s ease;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255,153,69, 0.75);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* 气泡专属极细微型滚动条 (3px 精准控制，默认静默透明，仅在鼠标悬停时柔和显现，杜绝打字时闪现) */
+.custom-bubble-scrollbar::-webkit-scrollbar {
+  width: 3px !important;
+  height: 3px !important;
+}
+
+.custom-bubble-scrollbar::-webkit-scrollbar-track {
+  background: transparent !important;
+}
+
+.custom-bubble-scrollbar::-webkit-scrollbar-thumb {
+  background-color: transparent !important;
+  border-radius: 9999px !important;
+  transition: background-color 0.2s ease;
+}
+
+.custom-bubble-scrollbar:hover::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.35) !important;
+}
+
+.custom-bubble-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255,153,69, 0.95) !important;
+}
+
+/* 仅在 Firefox 下应用标准 scrollbar 属性 (避免 Chromium 121+ 因触发该属性而强制回退到系统粗滚动条) */
+@supports (-moz-appearance: none) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.25) transparent;
+  }
+  .custom-bubble-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+  .custom-bubble-scrollbar:hover {
+    scrollbar-color: rgba(255, 255, 255, 0.35) transparent;
+  }
+}
+
+/* Range input slider styling using brand theme tokens */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+  outline: none;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--color-brand-300);
+  box-shadow: 0 0 12px var(--color-brand-400);
+  cursor: pointer;
+  border: 2px solid #ffffff;
+  transition: transform 0.15s ease;
+}
+
+input[type="range"]::-webkit-slider-thumb:hover {
+  transform: scale(1.2);
+}
+
+/* Hardware-accelerated distinct anime float animations for MAD preloader (PC 端生动浮动) */
+/* 移动端专属自然微浮动（幅度 12~14px，运动生动灵巧不拖沓） */
+
+/* ─────────────────────────────────────────────────────────────
+ * 桌面端/桌宠/透明模式：位于所有 @layer 之外（Unlayered CSS），
+ * 拥有超越任何 Tailwind utility 类的最高级联优先级。
+ * 彻底铲除 html, body, #root, #app, canvas 等容器上的任何深色底色、边框、外阴影与滤镜。
+ * ───────────────────────────────────────────────────────────── */
+html.scene-transparent,
+html.scene-transparent body,
+html.scene-transparent #root,
+html.scene-transparent #app,
+html.scene-transparent canvas {
+  background-color: transparent !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border: none !important;
+  outline: none !important;
+  filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* ─────────────────────────────────────────────────────────────
+ * Tauri 桌面端专属全局无框圆角视口规范 (仅在 is-tauri 生效)
+ * 1. 严格隔离：标准 Web 浏览器环境完全不触发，保留原生浏览器视口与滚动特性；
+ * 2. 全局生效：不论处于启动 Loading 遮罩、3D 房间、线稿世界还是透明桌宠场景，
+ *    整个窗口均统一由 20px 硬件级圆角与防溢出裁切接管；
+ * 3. 极客微光边框：提供极细腻的 1px 晶透内高光，契合 macOS/VSCode 高级原生质感。
+ * ───────────────────────────────────────────────────────────── */
+/* 窗口圆角半径: 单一来源。/embed SDK 的默认外壳圆角 (packages/project-xiaochun 的 XC_WINDOW_CORNER_RADIUS) 与它同值, 有单测 (windowRadius.test.ts) 防漂移。 */
+html.is-tauri {
+  --xc-window-radius: 20px;
+}
+
+html.is-tauri,
+html.is-tauri body {
+  background-color: transparent !important;
+  background: transparent !important;
+  overflow: hidden !important;
+}
+
+html.is-tauri #root {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  border-radius: var(--xc-window-radius, 20px) !important;
+  overflow: hidden !important;
+  transform: translateZ(0) !important;
+}
+
+html.is-tauri #app {
+  border-radius: var(--xc-window-radius, 20px) !important;
+  overflow: hidden !important;
+}
+
+html.is-tauri #loading-overlay {
+  border-radius: var(--xc-window-radius, 20px) !important;
+  overflow: hidden !important;
+}
+
+/* Radix Dialog 挂到 body，不在 #root 裁切内；遮罩必须自己圆角，否则盖住窗口 20px 圆角。 */
+html.is-tauri .dialog-overlay {
+  border-radius: var(--xc-window-radius, 20px) !important;
+}
+
+/* ChatBar STT: repeating ripple while listening */
+@keyframes mic-ripple {
+  0% { transform: scale(0.95); opacity: 0.5; }
+  100% { transform: scale(1.35); opacity: 0; }
+}
+.mic-ripple {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  border: 1.5px solid rgba(255,153,69, 0.8);
+  pointer-events: none;
+  animation: mic-ripple 1.4s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+.mic-ripple--d1 { animation-delay: 0.5s; }
+.mic-ripple--d2 { animation-delay: 1s; }
+
+/* recognizing: denser/faster ripples; keep mic glyph */
+@keyframes mic-ripple-busy {
+  0% { transform: scale(0.92); opacity: 0.65; }
+  100% { transform: scale(1.28); opacity: 0; }
+}
+.mic-ripple--busy {
+  animation: mic-ripple-busy 0.7s cubic-bezier(0, 0, 0.2, 1) infinite;
+  border-color: rgba(255,153,69, 0.95);
+  border-width: 1.5px;
+}
+.mic-ripple--busy-d1 { animation-delay: 0.175s; }
+.mic-ripple--busy-d2 { animation-delay: 0.35s; }
+.mic-ripple--busy-d3 { animation-delay: 0.525s; }
+
+/* Silero VAD Voice-Locked Halo */
+@keyframes mic-halo-pulse {
+  0%, 100% { transform: scale(1); opacity: 0.75; }
+  50% { transform: scale(1.08); opacity: 0.95; }
+}
+.mic-halo-active {
+  position: absolute;
+  inset: -4px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, rgba(255,153,69, 0.35) 0%, rgba(255,153,69, 0.05) 70%, transparent 100%);
+  pointer-events: none;
+  animation: mic-halo-pulse 1.2s ease-in-out infinite;
+  box-shadow: 0 0 16px rgba(255,153,69, 0.3);
+}
+
+/* Soundwave Equalizer Bars */
+.soundwave-bar {
+  width: 2px;
+  border-radius: 9999px;
+  background-color: #ff9945;
+  transition: height 0.08s ease-out;
+}
+
+/* ── 新手向导卡片出场/退场动画 ── */
+@keyframes onboarding-card-in {
+  0% {
+    opacity: 0;
+    transform: translateY(20px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes onboarding-dock-out {
+  0% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(20px) scale(0.96);
+  }
+}
+
+.onboarding-card-enter {
+  animation: onboarding-card-in 360ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.onboarding-dock-exit {
+  animation: onboarding-dock-out 260ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+  pointer-events: none;
+}
+
+/* ─── LoadingOverlay：偶像出道海报风（仅 transform/opacity 动画） ─── */
+.font-xc-italic {
+  font-family: Didot, 'Bodoni 72', 'Iowan Old Style', 'Palatino Linotype', Palatino, 'Noto Serif', 'Songti SC', Georgia, serif;
+  font-style: italic;
+  font-weight: 400;
+}
+.font-xc-sc {
+  font-family: 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif;
+  font-weight: 500;
+}
+.font-xc-cjk {
+  font-family: 'Songti SC', 'STSong', 'Noto Serif SC', 'Noto Serif CJK SC', 'Source Han Serif SC', serif;
+}
+/* Bottom fade for the hero <img> only; the warp canvas bakes the identical ramp into its fragment shader (fd uniform in
+   keyvisualWarp.ts, keep the stops in sync). NEVER put a mask, filter or background on the canvas or its wrapper
+   (heroBoxRef): user-confirmed in real Chrome that either one paints the hero box as a white rect during load. */
+.xc-hero-img {
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 52%, transparent 64%);
+  mask-image: linear-gradient(180deg, #000 0%, #000 52%, transparent 64%);
+}
+@media (min-width: 768px) {
+  .xc-hero-img {
+    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 80%, transparent 99%);
+    mask-image: linear-gradient(180deg, #000 0%, #000 80%, transparent 99%);
+  }
+}
+.xc-sweep {
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 236, 214, 0.07) 45%, rgba(200, 170, 255, 0.06) 55%, transparent 100%);
+  animation: xc-sweep 9s ease-in-out infinite;
+  will-change: transform;
+}
+.xc-twinkle {
+  opacity: 0.2;
+  animation: xc-twinkle 3.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+.xc-breathe {
+  animation: xc-breathe 7s ease-in-out infinite;
+  will-change: transform;
+}
+.xc-paused,
+.xc-paused * {
+  animation-play-state: paused !important;
+}
+@keyframes xc-drift {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(24px, -18px, 0); }
+}
+@keyframes xc-sweep {
+  0% { transform: translate3d(0, 0, 0) skewX(-16deg); }
+  55%, 100% { transform: translate3d(320%, 0, 0) skewX(-16deg); }
+}
+@keyframes xc-twinkle {
+  0%, 100% { opacity: 0.15; transform: scale(0.6) rotate(0deg); }
+  50% { opacity: 0.9; transform: scale(1) rotate(20deg); }
+}
+@keyframes xc-breathe {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(0, -6px, 0) scale(1.012); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .xc-sweep, .xc-twinkle, .xc-breathe { animation: none; }
+  .xc-sweep { opacity: 0; }
+}
+
+/* 标题：香槟金金属渐变 + 缓慢高光扫过（background-position，仅重绘标题区域） */
+.xc-title {
+  letter-spacing: 0.01em;
+  color: transparent;
+  background-image:
+    linear-gradient(100deg, transparent 38%, rgba(255, 252, 244, 0.85) 48%, transparent 58%),
+    linear-gradient(180deg, #fbf3e2 0%, #ecd9ae 38%, #d6b77a 58%, #efdcb6 74%, #cbb6e6 100%);
+  background-size: 260% 100%, 100% 100%;
+  background-position: 130% 0, 0 0;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  filter: drop-shadow(0 1px 0 rgba(10, 6, 20, 0.55)) drop-shadow(0 6px 18px rgba(10, 6, 20, 0.55));
+  animation: xc-title-sheen 7s ease-in-out infinite;
+}
+@keyframes xc-title-sheen {
+  0%, 35% { background-position: 130% 0, 0 0; }
+  75%, 100% { background-position: -30% 0, 0 0; }
+}
+/* 星空：多层 radial-gradient 平铺，静态；一层做 opacity 闪烁 */
+.xc-stars {
+  background-image:
+    radial-gradient(1px 1px at 12px 18px, rgba(255, 255, 255, 0.75), transparent 60%),
+    radial-gradient(1px 1px at 83px 64px, rgba(255, 240, 220, 0.6), transparent 60%),
+    radial-gradient(1.2px 1.2px at 140px 120px, rgba(255, 228, 180, 0.7), transparent 60%),
+    radial-gradient(0.8px 0.8px at 47px 150px, rgba(255, 255, 255, 0.5), transparent 60%),
+    radial-gradient(1px 1px at 176px 30px, rgba(255, 255, 255, 0.55), transparent 60%);
+  background-size: 190px 190px;
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 55%, transparent 95%);
+  mask-image: linear-gradient(180deg, #000 0%, #000 55%, transparent 95%);
+  opacity: 0.7;
+}
+.xc-stars--twinkle {
+  background-image:
+    radial-gradient(1.4px 1.4px at 60px 40px, rgba(255, 255, 255, 0.95), transparent 60%),
+    radial-gradient(1.6px 1.6px at 250px 210px, rgba(255, 236, 200, 0.9), transparent 60%),
+    radial-gradient(1.2px 1.2px at 330px 90px, rgba(255, 232, 190, 0.9), transparent 60%);
+  background-size: 410px 330px;
+  animation: xc-star-twinkle 4.5s ease-in-out infinite;
+}
+@keyframes xc-star-twinkle {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.95; }
+}
+.xc-nebula {
+  position: absolute;
+  border-radius: 9999px;
+  will-change: transform;
+  animation: xc-drift 22s ease-in-out infinite alternate;
+}
+.xc-nebula--lav {
+  width: 120vmax; height: 60vmax; left: -30vmax; top: -12vmax;
+  background: radial-gradient(closest-side, rgba(160, 120, 210, 0.13), rgba(160, 120, 210, 0.04) 55%, transparent);
+  transform: rotate(-12deg);
+}
+.xc-nebula--rose {
+  width: 100vmax; height: 50vmax; right: -35vmax; top: 20%;
+  background: radial-gradient(closest-side, rgba(240, 160, 160, 0.11), rgba(240, 160, 160, 0.03) 55%, transparent);
+  animation-duration: 28s;
+  animation-delay: -9s;
+}
+.xc-mist {
+  position: absolute;
+  left: -20%; right: -20%; bottom: -8%; height: 38%;
+  background: radial-gradient(60% 60% at 50% 100%, rgba(230, 190, 200, 0.12), transparent 70%);
+  will-change: transform;
+  animation: xc-mist 18s ease-in-out infinite alternate;
+}
+@keyframes xc-mist {
+  from { transform: translate3d(-4%, 0, 0); }
+  to { transform: translate3d(4%, -2%, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .xc-title, .xc-stars--twinkle, .xc-nebula, .xc-mist, .xc-tip { animation: none; }
+  #loading-overlay.xc-loading { transform: none !important; transition-property: opacity !important; }
+}
+.xc-tip {
+  animation: xc-tip-in 0.6s ease-out both;
+}
+@keyframes xc-tip-in {
+  from { opacity: 0; transform: translate3d(0, 3px, 0); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ── Loading 左侧文字面板：避让主视觉 ──
+   几何与 LoadingOverlay 主舞台一致：容器宽 W = min(100vw, 72rem)（max-w-6xl），
+   主视觉列宽 md 46% / lg 50%，立绘高 = 列高 96%、宽高比 619/1000，水平居中于列。
+   立绘左缘距列中心 = 0.96 * 100dvh * 0.619 / 2 ≈ 29.71dvh。
+   当立绘半宽 > 列半宽时，立绘向左越界 (29.71dvh - C/2)，面板右内边距随之加大。 */
+@media (min-width: 768px) {
+  .xc-copy-panel {
+    container-type: inline-size;
+    --xc-stage-w: min(100vw, 72rem);
+    --xc-hero-col: calc(var(--xc-stage-w) * 0.46);
+    --xc-hero-half: 29.71vh;
+    --xc-hero-half: 29.71dvh;
+    /* 额外 1.25rem 留白；不越界时保持原 pr-4 (1rem) */
+    padding-right: max(1rem, calc(var(--xc-hero-half) - var(--xc-hero-col) / 2 + 1.25rem));
+  }
+  .xc-copy-panel > :not(.xc-title) { max-width: 100%; }
+  /* 按面板真实内容宽度 (100cqi) 缩放字号，且不设 max-width 以免 background-clip: text 裁切斜体字尾 */
+  .xc-copy-panel > .xc-title {
+    font-size: clamp(42px, 5.4vw, 84px);
+    font-size: clamp(42px, 20cqi, 96px);
+  }
+}
+@media (min-width: 1024px) {
+  .xc-copy-panel { --xc-hero-col: calc(var(--xc-stage-w) * 0.5); }
+}
+
+/* ── 故事剧场模式：头顶气泡与前情提要卡片 View Transition ── */
+::view-transition-group(story-dialog-card) {
+  animation-duration: 0.38s;
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+::view-transition-old(story-dialog-card),
+::view-transition-new(story-dialog-card) {
+  animation-duration: 0.38s;
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  mix-blend-mode: normal;
+}
+
+/* ── 头顶对话气泡高质感平滑打字机动效 (方案一：字符微渐显 Cascade Blur & Fade，不改变垂直盒子高度) ── */
+@keyframes bubble-char-reveal {
+  0% {
+    opacity: 0;
+    transform: scale(0.96);
+    filter: blur(2px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0);
+  }
+}
+
+.animate-char-reveal {
+  display: inline-block;
+  vertical-align: baseline;
+  opacity: 0;
+  animation: bubble-char-reveal 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: opacity, transform, filter;
+}
+
+/* ── 头顶气泡状态行上下推拉平滑动效 (Slide & Push) ── */
+@keyframes bubble-status-push {
+  0% {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-status-push {
+  animation: bubble-status-push 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* ── 头顶气泡多段切句推挤滑入动效 (Segment Push-In) ── */
+@keyframes bubble-segment-push {
+  0% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-segment-push {
+  animation: bubble-segment-push 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-char-reveal,
+  .animate-status-push,
+  .animate-segment-push {
+    opacity: 1 !important;
+    transform: none !important;
+    filter: none !important;
+    animation: none !important;
+  }
+}

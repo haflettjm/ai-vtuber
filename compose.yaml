@@ -1,0 +1,42 @@
+# Linux host networking preserves Nova's loopback-only UI and host-local LLM access.
+# Run one service at a time; see docs/CONTAINER.md for socket and GPU permissions.
+x-nova: &nova
+  init: true
+  network_mode: host
+  working_dir: /app
+  user: "${NOVA_UID:-1000}:${NOVA_GID:-1000}"
+  environment:
+    XDG_RUNTIME_DIR: "${NOVA_RUNTIME_DIR:-/run/user/1000}"
+    PULSE_SERVER: "unix:${NOVA_RUNTIME_DIR:-/run/user/1000}/pulse/native"
+    ELEVENLABS_API_KEY: "${ELEVENLABS_API_KEY:-}"
+    TYPESAFE_API_KEY: "${TYPESAFE_API_KEY:-}"
+    OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+  volumes:
+    - "${NOVA_CONFIG:-./config.toml}:/app/config.toml:rw"
+    - "${NOVA_MODELS:-./models}:/app/models:ro"
+    - "${NOVA_DATA:-./container-data}:/app/data:rw"
+    - "${NOVA_RUNS:-./container-runs}:/app/runs:rw"
+    - "${NOVA_AVATARS:-./assets/avatars}:/app/assets/avatars:ro"
+    - "${NOVA_RUNTIME_DIR:-/run/user/1000}/pipewire-0:${NOVA_RUNTIME_DIR:-/run/user/1000}/pipewire-0:ro"
+    - "${NOVA_RUNTIME_DIR:-/run/user/1000}/pulse/native:${NOVA_RUNTIME_DIR:-/run/user/1000}/pulse/native:ro"
+
+services:
+  nova:
+    <<: *nova
+    image: nova-vtuber:cpu
+    build:
+      context: .
+      args:
+        NOVA_FEATURES: cpu
+  nova-gpu:
+    <<: *nova
+    profiles: [gpu]
+    image: nova-vtuber:gpu
+    build:
+      context: .
+      args:
+        NOVA_FEATURES: gpu
+    devices:
+      - "${NOVA_RENDER_DEVICE:-/dev/dri/renderD128}:${NOVA_RENDER_DEVICE:-/dev/dri/renderD128}"
+    group_add:
+      - "${NOVA_RENDER_GID:-989}"

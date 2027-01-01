@@ -1,8 +1,9 @@
 //! Speaker identification (ECAPA-TDNN ONNX via `ort`) and voice profile registry.
 
 use crate::embed::{cosine, normalize};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,8 @@ pub struct IdentityConfig {
     pub model_path: String,
     pub match_threshold: f32,
     pub auto_enroll_owner: bool,
+    /// Treat all audio from this source as an untrusted guest, without voice enrollment.
+    pub untrusted_mic: bool,
     /// "tag" labels non-owner mic speech as Other voice (guest); "ignore" drops it in Operator.
     pub unknown_mic_policy: String,
 }
@@ -26,6 +29,7 @@ impl Default for IdentityConfig {
             model_path: "models/ecapa-any-length.onnx".into(),
             match_threshold: 0.30,
             auto_enroll_owner: true,
+            untrusted_mic: false,
             unknown_mic_policy: "tag".into(),
         }
     }
@@ -42,9 +46,26 @@ pub struct SpeakerTag {
     pub trusted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similarity: Option<f32>,
+    /// The room of the call they are in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
 }
 
 impl SpeakerTag {
+    pub fn guest_mic() -> Self {
+        Self {
+            id: "guest".into(), name: "Other voice".into(), role: "guest".into(),
+            channel: "mic".into(), trusted: false, similarity: None, place: None,
+        }
+    }
+
+    pub fn mumble_guest() -> Self {
+        Self { channel: "mumble".into(), ..Self::guest_mic() }
+    }
+
+    pub fn discord_guest() -> Self {
+        Self { channel: "discord".into(), ..Self::guest_mic() }
+    }
     pub fn owner_typed(owner_name: &str) -> Self {
         Self {
             id: "owner".into(),
@@ -53,6 +74,7 @@ impl SpeakerTag {
             channel: "typed".into(),
             trusted: true,
             similarity: None,
+            place: None,
         }
     }
 
@@ -64,6 +86,7 @@ impl SpeakerTag {
             channel: "mic".into(),
             trusted: true,
             similarity,
+            place: None,
         }
     }
 
@@ -77,6 +100,7 @@ impl SpeakerTag {
             channel: "stream_chat".into(),
             trusted: false,
             similarity: None,
+            place: None,
         }
     }
 }
@@ -88,6 +112,9 @@ pub struct SpeakerProfile {
     pub role: String,
     pub trusted: bool,
     pub samples: u32,
+    /// The owner saved this voice. Otherwise she picked it up herself and it is provisional.
+    #[serde(default)]
+    pub saved: bool,
     pub emb: Vec<f32>,
 }
 
@@ -119,7 +146,8 @@ impl EcapaOnnx {
 impl SpeakerEmbedder for EcapaOnnx {
     fn embed_voice(&self, samples_16k: &[f32]) -> Result<Vec<f32>> {
         use ort::value::Tensor;
-        let mut pcm = crate::asr::normalize_speech(samples_16k);
+        let trimmed = trim_quiet_edges(samples_16k, 256, 0.015, 3_200);
+        let mut pcm = crate::asr::normalize_speech(trimmed);
         if pcm.len() < 1600 {
             pcm.resize(1600, 0.0);
         }
@@ -142,6 +170,57 @@ impl SpeakerEmbedder for EcapaOnnx {
         normalize(&mut vec);
         Ok(vec)
     }
+}
+
+/// Speech a clip needs before a voice is learned from it, in seconds.
+const LEARN_SPEECH_S: f32 = 1.5;
+/// Clips of one voice that make a profile.
+const LEARN_CLIPS: usize = 3;
+/// How alike two clips must be to count as one voice. Stricter than `match_threshold`, because a
+/// wrong clip here spoils every later answer.
+const SAME_VOICE: f32 = 0.40;
+const KEPT_CLIPS: usize = 12;
+const CLIP_AGE: Duration = Duration::from_secs(600);
+/// A profile stops moving after this many clips, so that late ones cannot carry it off.
+const MAX_SAMPLES: u32 = 20;
+
+/// One microphone clip, and why a voice cannot be learned from it, if so.
+pub struct HeardVoice {
+    emb: Vec<f32>,
+    problem: Option<&'static str>,
+}
+
+struct Clip {
+    emb: Vec<f32>,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct Recent {
+    clips: VecDeque<Clip>,
+    /// What was wrong with the newest clip.
+    problem: Option<&'static str>,
+}
+
+/// Why a voice cannot be learned from this clip. Recognizing a known voice works with less.
+fn clip_problem(samples: &[f32]) -> Option<&'static str> {
+    let mut levels: Vec<f32> = samples
+        .chunks_exact(512)
+        .map(|w| (w.iter().map(|x| x * x).sum::<f32>() / 512.0).sqrt())
+        .collect();
+    levels.sort_by(f32::total_cmp);
+    let Some(&loudest) = levels.last() else { return Some("the last sentence was too short") };
+    let speech_s = levels.iter().filter(|l| **l >= loudest * 0.1).count() as f32 * 512.0 / 16_000.0;
+    if speech_s < LEARN_SPEECH_S {
+        return Some("the last sentence was too short");
+    }
+    if samples.iter().filter(|x| x.abs() >= 0.99).count() * 200 > samples.len() {
+        return Some("the microphone is too loud and distorts");
+    }
+    if levels[levels.len() * 9 / 10] < levels[levels.len() / 20] * 4.0 {
+        return Some("there is too much background noise");
+    }
+    None
 }
 
 /// Deterministic offline speaker embedder for tests based on zero-crossing rate,
@@ -186,8 +265,9 @@ pub struct SpeakerRegistry {
     cfg: IdentityConfig,
     embedder: Option<Arc<dyn SpeakerEmbedder>>,
     profiles: Mutex<Vec<SpeakerProfile>>,
-    last_emb: Mutex<Option<Vec<f32>>>,
-    recent_tag: Mutex<Option<(SpeakerTag, Instant)>>,
+    recent: Mutex<Recent>,
+    /// Whether Nova is talking, and when that last changed.
+    nova: Mutex<(bool, Option<Instant>)>,
 }
 
 impl SpeakerRegistry {
@@ -200,8 +280,8 @@ impl SpeakerRegistry {
             cfg,
             embedder,
             profiles: Mutex::new(initial_profiles),
-            last_emb: Mutex::new(None),
-            recent_tag: Mutex::new(None),
+            recent: Mutex::new(Recent::default()),
+            nova: Mutex::new((false, None)),
         }
     }
 
@@ -213,83 +293,111 @@ impl SpeakerRegistry {
         self.profiles.lock().unwrap().clone()
     }
 
-    /// Identifies a 16 kHz mono mic utterance. Returns `(tag, optional_newly_auto_enrolled_profile)`.
-    pub fn identify_mic(&self, samples_16k: &[f32]) -> (SpeakerTag, Option<SpeakerProfile>) {
-        if !self.cfg.enabled {
-            return (SpeakerTag::owner_mic(&self.cfg.owner_name, None), None);
+    /// Tells the registry when Nova talks: a clip with her voice in it is never learned from.
+    pub fn nova_speaking(&self, on: bool) {
+        let mut nova = self.nova.lock().unwrap();
+        if nova.0 != on {
+            *nova = (on, Some(Instant::now()));
         }
-        let Some(embedder) = &self.embedder else {
-            return (SpeakerTag::owner_mic(&self.cfg.owner_name, None), None);
-        };
-        if samples_16k.len() < 9_600 {
-            if let Some((tag, at)) = self.recent_tag.lock().unwrap().as_ref() {
-                if at.elapsed() < Duration::from_secs(10) {
-                    return (tag.clone(), None);
-                }
-            }
-            return (SpeakerTag::owner_mic(&self.cfg.owner_name, None), None);
-        }
-        let Ok(emb) = embedder.embed_voice(samples_16k) else {
-            return (SpeakerTag::owner_mic(&self.cfg.owner_name, None), None);
-        };
-        *self.last_emb.lock().unwrap() = Some(emb.clone());
-
-        let mut profiles = self.profiles.lock().unwrap();
-        let has_owner = profiles.iter().any(|p| p.role == "owner");
-        if !has_owner && self.cfg.auto_enroll_owner && samples_16k.len() >= 16_000 {
-            let profile = SpeakerProfile {
-                id: "owner".into(),
-                name: self.cfg.owner_name.clone(),
-                role: "owner".into(),
-                trusted: true,
-                samples: 1,
-                emb,
-            };
-            profiles.push(profile.clone());
-            let tag = SpeakerTag::owner_mic(&self.cfg.owner_name, Some(1.0));
-            *self.recent_tag.lock().unwrap() = Some((tag.clone(), Instant::now()));
-            return (tag, Some(profile));
-        }
-
-        if profiles.is_empty() {
-            return (SpeakerTag::owner_mic(&self.cfg.owner_name, None), None);
-        }
-
-        let mut best: Option<(&SpeakerProfile, f32)> = None;
-        for p in profiles.iter() {
-            if p.emb.len() != emb.len() {
-                continue;
-            }
-            let sim = cosine(&p.emb, &emb);
-            if best.is_none_or(|(_, s)| sim > s) {
-                best = Some((p, sim));
-            }
-        }
-
-        let tag = match best {
-            Some((p, sim)) if sim >= self.cfg.match_threshold => SpeakerTag {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                role: p.role.clone(),
-                channel: "mic".into(),
-                trusted: p.trusted,
-                similarity: Some((sim * 1000.0).round() / 1000.0),
-            },
-            Some((_, sim)) => SpeakerTag {
-                id: "guest".into(),
-                name: "Other voice".into(),
-                role: "guest".into(),
-                channel: "mic".into(),
-                trusted: false,
-                similarity: Some((sim * 1000.0).round() / 1000.0),
-            },
-            None => SpeakerTag::owner_mic(&self.cfg.owner_name, None),
-        };
-        *self.recent_tag.lock().unwrap() = Some((tag.clone(), Instant::now()));
-        (tag, None)
     }
 
-    pub fn enroll_embedding(&self, name: &str, role: &str, emb: &[f32]) -> SpeakerProfile {
+    fn heard_nova(&self, samples: usize) -> bool {
+        let length = Duration::from_secs_f64(samples as f64 / 16_000.0 + 1.0);
+        let nova = self.nova.lock().unwrap();
+        nova.0 || nova.1.is_some_and(|at| at.elapsed() < length)
+    }
+
+    /// Identifies a 16 kHz mono mic utterance. Pass what it heard to [`Self::learn`] once the words are known.
+    pub fn identify_mic(&self, samples_16k: &[f32]) -> (SpeakerTag, Option<HeardVoice>) {
+        if self.cfg.untrusted_mic {
+            return (SpeakerTag::guest_mic(), None);
+        }
+        let owner = || SpeakerTag::owner_mic(&self.cfg.owner_name, None);
+        let Some(embedder) = self.embedder.as_ref().filter(|_| self.cfg.enabled) else {
+            return (owner(), None);
+        };
+        let profiles = self.profiles();
+        let Ok(emb) = embedder.embed_voice(samples_16k) else {
+            return (if profiles.is_empty() { owner() } else { SpeakerTag::guest_mic() }, None);
+        };
+        let tag = if profiles.is_empty() {
+            // Nobody is known yet: the first voice is taken for the owner, a different one is not.
+            let recent = self.recent.lock().unwrap();
+            let same = recent.clips.iter().any(|c| cosine(&c.emb, &emb) >= self.cfg.match_threshold);
+            if recent.clips.is_empty() || same { owner() } else { SpeakerTag::guest_mic() }
+        } else {
+            let best = profiles
+                .iter()
+                .filter(|p| p.emb.len() == emb.len())
+                .map(|p| (p, cosine(&p.emb, &emb)))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            // Short clips get no easier rule: owner lines are trusted, and strangers say "yes" too.
+            let mut tag = match best {
+                Some((p, sim)) if sim >= self.cfg.match_threshold => SpeakerTag {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    role: p.role.clone(),
+                    trusted: p.trusted,
+                    ..SpeakerTag::guest_mic()
+                },
+                _ => SpeakerTag::guest_mic(),
+            };
+            tag.similarity = best.map(|(_, sim)| (sim * 1000.0).round() / 1000.0);
+            tag
+        };
+        let problem = if self.heard_nova(samples_16k.len()) {
+            Some("Nova was talking at the same time")
+        } else {
+            clip_problem(samples_16k)
+        };
+        (tag, Some(HeardVoice { emb, problem }))
+    }
+
+    /// Keeps a clip for learning the owner's voice. `clear` means the words in it were understood.
+    /// Returns the provisional owner profile when this clip made or improved it.
+    pub fn learn(&self, heard: HeardVoice, clear: bool) -> Option<SpeakerProfile> {
+        let mut recent = self.recent.lock().unwrap();
+        recent.problem = heard.problem.or((!clear).then_some("the last sentence was not clear"));
+        if recent.problem.is_some() {
+            return None;
+        }
+        recent.clips.retain(|c| c.at.elapsed() < CLIP_AGE);
+        if recent.clips.len() == KEPT_CLIPS {
+            recent.clips.pop_front();
+        }
+        recent.clips.push_back(Clip { emb: heard.emb.clone(), at: Instant::now() });
+        if !self.cfg.auto_enroll_owner {
+            return None;
+        }
+        let mut profiles = self.profiles.lock().unwrap();
+        if let Some(p) = profiles.iter_mut().find(|p| p.role == "owner") {
+            // A provisional voice gets better with more of the same voice. It never becomes another
+            // voice by itself: only "Save my voice" does that.
+            if p.saved || p.samples >= MAX_SAMPLES || p.emb.len() != heard.emb.len() || cosine(&p.emb, &heard.emb) < SAME_VOICE {
+                return None;
+            }
+            p.add(&heard.emb, 1);
+            return Some(p.clone());
+        }
+        let (emb, samples) = newest_voice(&recent.clips)?;
+        if samples < LEARN_CLIPS as u32 {
+            return None;
+        }
+        let profile = SpeakerProfile {
+            id: "owner".into(),
+            name: self.cfg.owner_name.clone(),
+            role: "owner".into(),
+            trusted: true,
+            samples,
+            saved: false,
+            emb,
+        };
+        profiles.push(profile.clone());
+        Some(profile)
+    }
+
+    /// Saves a voice on request. It replaces a provisional profile, and one of a different voice.
+    pub fn enroll_embedding(&self, name: &str, role: &str, emb: &[f32], samples: u32) -> SpeakerProfile {
         let clean_name = if name.trim().is_empty() {
             self.cfg.owner_name.as_str()
         } else {
@@ -304,52 +412,89 @@ impl SpeakerRegistry {
         } else {
             slug(clean_name)
         };
-        let trusted = clean_role == "owner" || clean_role == "friend";
-        let mut profiles = self.profiles.lock().unwrap();
-        if let Some(existing) = profiles.iter_mut().find(|p| p.id == id && p.emb.len() == emb.len()) {
-            let w = existing.samples.max(1) as f32;
-            for (a, b) in existing.emb.iter_mut().zip(emb.iter()) {
-                *a = *a * w + *b;
-            }
-            normalize(&mut existing.emb);
-            existing.samples = existing.samples.saturating_add(1);
-            existing.name = clean_name.to_string();
-            existing.role = clean_role.to_string();
-            existing.trusted = trusted;
-            return existing.clone();
-        }
         let mut norm_emb = emb.to_vec();
         normalize(&mut norm_emb);
-        let profile = SpeakerProfile {
+        let mut profile = SpeakerProfile {
             id,
             name: clean_name.to_string(),
             role: clean_role.to_string(),
-            trusted,
-            samples: 1,
+            trusted: clean_role == "owner" || clean_role == "friend",
+            samples,
+            saved: true,
             emb: norm_emb,
         };
+        let mut profiles = self.profiles.lock().unwrap();
+        let old = profiles.iter().find(|p| p.id == profile.id && p.saved && p.emb.len() == emb.len());
+        if let Some(old) = old.filter(|p| cosine(&p.emb, &profile.emb) >= SAME_VOICE) {
+            profile.add(&old.emb, old.samples);
+        }
         profiles.retain(|p| p.id != profile.id);
         profiles.push(profile.clone());
         profile
     }
 
+    /// Saves the voice of the last few sentences.
     pub fn enroll_last(&self, name: &str, role: &str) -> Result<SpeakerProfile> {
-        let emb = self
-            .last_emb
-            .lock()
-            .unwrap()
-            .clone()
-            .context("no recent mic utterance embedding available to enroll")?;
-        Ok(self.enroll_embedding(name, role, &emb))
+        let mut recent = self.recent.lock().unwrap();
+        recent.clips.retain(|c| c.at.elapsed() < CLIP_AGE);
+        let newest = newest_voice(&recent.clips);
+        let have = newest.as_ref().map_or(0, |(_, n)| *n as usize);
+        if have < LEARN_CLIPS {
+            let need = LEARN_CLIPS - have;
+            let why = recent.problem.map(|p| format!("{p}. ")).unwrap_or_default();
+            bail!("{why}Nova needs {need} more clear sentence{} from you", if need == 1 { "" } else { "s" });
+        }
+        let (emb, samples) = newest.unwrap();
+        recent.clips.clear();
+        Ok(self.enroll_embedding(name, role, &emb, samples))
     }
+}
 
-    pub fn enroll_audio(&self, name: &str, role: &str, samples_16k: &[f32]) -> Result<SpeakerProfile> {
-        let embedder = self
-            .embedder
-            .as_ref()
-            .context("speaker embedder not loaded")?;
-        let emb = embedder.embed_voice(samples_16k)?;
-        Ok(self.enroll_embedding(name, role, &emb))
+impl SpeakerProfile {
+    /// Averages in a voice that stands for `samples` clips.
+    fn add(&mut self, emb: &[f32], samples: u32) {
+        let (old, new) = (self.samples.clamp(1, MAX_SAMPLES), samples.clamp(1, MAX_SAMPLES));
+        for (a, b) in self.emb.iter_mut().zip(emb) {
+            *a = *a * old as f32 + *b * new as f32;
+        }
+        normalize(&mut self.emb);
+        self.samples = (old + new).min(MAX_SAMPLES);
+    }
+}
+
+/// The voice of the newest clip, averaged over every kept clip that sounds the same.
+fn newest_voice(clips: &VecDeque<Clip>) -> Option<(Vec<f32>, u32)> {
+    let newest = &clips.back()?.emb;
+    let mut sum = vec![0.0; newest.len()];
+    let mut n = 0;
+    for c in clips.iter().filter(|c| cosine(&c.emb, newest) >= SAME_VOICE) {
+        sum.iter_mut().zip(&c.emb).for_each(|(a, b)| *a += b);
+        n += 1;
+    }
+    normalize(&mut sum);
+    Some((sum, n))
+}
+
+fn trim_quiet_edges(samples: &[f32], win: usize, min_rms: f32, min_keep: usize) -> &[f32] {
+    if samples.len() <= min_keep || win == 0 {
+        return samples;
+    }
+    let chunks = samples.len() / win;
+    let is_loud = |idx: usize| {
+        let s = &samples[idx * win..(idx + 1) * win];
+        let sum: f32 = s.iter().map(|&x| x * x).sum();
+        (sum / win as f32).sqrt() >= min_rms
+    };
+    let Some(first) = (0..chunks).find(|&i| is_loud(i)) else {
+        return samples;
+    };
+    let last = (0..chunks).rev().find(|&i| is_loud(i)).unwrap_or(first);
+    let start = first * win;
+    let end = ((last + 1) * win).min(samples.len());
+    if end.saturating_sub(start) >= min_keep {
+        &samples[start..end]
+    } else {
+        samples
     }
 }
 
@@ -374,33 +519,159 @@ mod tests {
             .collect()
     }
 
+    fn registry(profiles: Vec<SpeakerProfile>) -> SpeakerRegistry {
+        SpeakerRegistry::new(IdentityConfig { match_threshold: 0.75, ..Default::default() }, Some(Arc::new(FakeSpeakerEmbedder)), profiles)
+    }
+
+    /// Speech-like for the clip checks: a tone with pauses.
+    fn talk(freq_hz: f32, secs: f32) -> Vec<f32> {
+        sine(freq_hz, secs).iter().enumerate().map(|(i, x)| if i % 8_000 < 1_500 { 0.0 } else { *x }).collect()
+    }
+
+    fn say(reg: &SpeakerRegistry, audio: &[f32]) -> (SpeakerTag, Option<SpeakerProfile>) {
+        let (tag, heard) = reg.identify_mic(audio);
+        (tag, reg.learn(heard.unwrap(), true))
+    }
+
     #[test]
-    fn fake_embedder_enrolls_owner_and_flags_distinct_voice_as_guest() {
-        let reg = SpeakerRegistry::new(
-            IdentityConfig {
-                match_threshold: 0.75,
-                ..Default::default()
-            },
-            Some(Arc::new(FakeSpeakerEmbedder)),
-            vec![],
+    fn a_voice_is_learned_from_three_good_clips_not_from_the_first_sound() {
+        let reg = registry(vec![]);
+        // A cough, a word that was not understood, and a clip with Nova's own voice in it.
+        assert!(say(&reg, &talk(300.0, 1.28)).1.is_none());
+        let (_, heard) = reg.identify_mic(&talk(300.0, 3.0));
+        assert!(reg.learn(heard.unwrap(), false).is_none());
+        reg.nova_speaking(true);
+        assert!(say(&reg, &talk(300.0, 3.0)).1.is_none());
+        *reg.nova.lock().unwrap() = (false, None);
+        assert!(reg.recent.lock().unwrap().clips.is_empty());
+
+        assert_eq!(say(&reg, &talk(120.0, 3.0)).0.role, "owner");
+        assert_eq!(say(&reg, &talk(420.0, 3.0)).0.role, "guest", "a second voice is not the owner");
+        assert!(say(&reg, &talk(121.0, 3.0)).1.is_none());
+        let made = say(&reg, &talk(122.0, 3.0)).1.expect("three clips of one voice");
+        assert_eq!((made.samples, made.saved), (3, false));
+        let (tag, better) = say(&reg, &talk(121.0, 3.0));
+        assert!(tag.trusted && tag.similarity.unwrap() > 0.9);
+        assert_eq!(better.unwrap().samples, 4);
+        let (tag, change) = say(&reg, &talk(420.0, 3.0));
+        assert!(!tag.trusted && change.is_none());
+    }
+
+    #[test]
+    fn a_short_line_of_a_stranger_is_not_the_owner() {
+        let owner = SpeakerProfile { saved: true, ..profile(&talk(120.0, 3.0)) };
+        let reg = registry(vec![owner]);
+        assert!(reg.identify_mic(&talk(120.0, 3.0)).0.trusted);
+        for secs in [0.6, 0.9, 1.1, 1.5] {
+            let (tag, _) = reg.identify_mic(&sine(420.0, secs));
+            assert_eq!((tag.role.as_str(), tag.trusted), ("guest", false), "{secs} s right after the owner");
+            assert!(tag.similarity.is_some());
+        }
+    }
+
+    #[test]
+    fn save_my_voice_replaces_a_poor_profile_and_says_what_is_missing() {
+        let bad = profile(&talk(900.0, 1.28));
+        let reg = registry(vec![bad.clone()]);
+        assert_eq!(reg.enroll_last("Host", "owner").unwrap_err().to_string(), "Nova needs 3 more clear sentences from you");
+        for hz in [120.0, 121.0] {
+            assert_eq!(say(&reg, &talk(hz, 3.0)).0.role, "guest");
+        }
+        assert_eq!(reg.profiles(), vec![bad.clone()], "another voice never takes over by itself");
+        say(&reg, &talk(122.0, 0.8));
+        assert_eq!(
+            reg.enroll_last("Host", "owner").unwrap_err().to_string(),
+            "the last sentence was too short. Nova needs 1 more clear sentence from you"
         );
+        say(&reg, &talk(122.0, 3.0));
+        let saved = reg.enroll_last("Host", "owner").unwrap();
+        assert_eq!((saved.samples, saved.saved), (3, true));
+        assert!(cosine(&saved.emb, &profile(&talk(121.0, 3.0)).emb) > 0.95, "nothing of the bad one is left");
+        assert!(reg.identify_mic(&talk(121.0, 3.0)).0.trusted);
+        assert!(say(&reg, &talk(121.0, 3.0)).1.is_none(), "a saved voice only changes when asked");
+    }
 
-        let owner_clip_1 = sine(120.0, 1.2);
-        let (t1, enrolled) = reg.identify_mic(&owner_clip_1);
-        assert_eq!(t1.name, "Host");
-        assert_eq!(t1.role, "owner");
-        assert!(enrolled.is_some());
+    #[test]
+    fn noisy_and_distorted_clips_are_refused() {
+        assert_eq!(clip_problem(&talk(120.0, 3.0)), None);
+        assert_eq!(clip_problem(&[]), Some("the last sentence was too short"));
+        let loud: Vec<f32> = talk(120.0, 3.0).iter().map(|x| (x * 40.0).clamp(-1.0, 1.0)).collect();
+        assert_eq!(clip_problem(&loud), Some("the microphone is too loud and distorts"));
+        let hum: Vec<f32> = talk(120.0, 3.0).iter().zip(sine(50.0, 3.0)).map(|(a, b)| a + b).collect();
+        assert_eq!(clip_problem(&hum), Some("there is too much background noise"));
+    }
 
-        let owner_clip_2 = sine(122.0, 1.0);
-        let (t2, enrolled2) = reg.identify_mic(&owner_clip_2);
-        assert_eq!(t2.role, "owner");
-        assert!(enrolled2.is_none());
+    fn profile(audio: &[f32]) -> SpeakerProfile {
+        SpeakerProfile {
+            id: "owner".into(), name: "Host".into(), role: "owner".into(),
+            trusted: true, samples: 1, saved: false,
+            emb: FakeSpeakerEmbedder.embed_voice(audio).unwrap(),
+        }
+    }
 
-        let other_clip = sine(420.0, 1.2);
-        let (t3, _) = reg.identify_mic(&other_clip);
-        assert_eq!(t3.role, "guest");
-        assert_eq!(t3.name, "Other voice");
-        assert!(!t3.trusted);
+    #[test]
+    fn untrusted_source_never_matches_or_enrolls_owner() {
+        for (enabled, embedder) in [
+            (false, None),
+            (true, None),
+            (true, Some(Arc::new(FakeSpeakerEmbedder) as Arc<dyn SpeakerEmbedder>)),
+        ] {
+            let existing = profile(&sine(120.0, 1.2));
+            let reg = SpeakerRegistry::new(
+                IdentityConfig { enabled, untrusted_mic: true, auto_enroll_owner: true, ..Default::default() },
+                embedder,
+                vec![existing.clone()],
+            );
+            for audio in [sine(120.0, 0.2), sine(120.0, 1.2)] {
+                let (tag, heard) = reg.identify_mic(&audio);
+                assert_eq!(tag.role, "guest");
+                assert!(!tag.trusted);
+                assert!(heard.is_none());
+                assert_eq!(reg.profiles(), vec![existing.clone()]);
+            }
+        }
+        let reg = SpeakerRegistry::new(
+            IdentityConfig { untrusted_mic: true, ..Default::default() },
+            Some(Arc::new(FakeSpeakerEmbedder)), vec![],
+        );
+        assert!(reg.identify_mic(&sine(120.0, 1.2)).1.is_none());
+        assert!(reg.profiles().is_empty());
+    }
+
+    /// Real speech from the local `flite` voices, with the quiet before and after that the mic adds.
+    fn flite(voice: &str, text: &str) -> Option<Vec<f32>> {
+        let dir = tempfile::tempdir().ok()?;
+        let (raw, wav) = (dir.path().join("raw.wav"), dir.path().join("16k.wav"));
+        let ok = |c: &mut std::process::Command| c.status().is_ok_and(|s| s.success());
+        if !ok(std::process::Command::new("flite").args(["-voice", voice, "-t", text, "-o"]).arg(&raw))
+            || !ok(std::process::Command::new("ffmpeg").args(["-loglevel", "error", "-i"]).arg(&raw).args(["-ac", "1", "-ar", "16000"]).arg(&wav)) {
+            return None;
+        }
+        let speech = hound::WavReader::open(&wav).ok()?.into_samples::<i16>().map(|s| s.unwrap() as f32 / 65_536.0);
+        Some(std::iter::repeat_n(0.0, 4_800).chain(speech).chain(std::iter::repeat_n(0.0, 4_000)).collect())
+    }
+
+    #[test]
+    fn real_model_knows_the_owner_after_a_bad_start_and_no_one_else() {
+        let path = "models/ecapa-any-length.onnx";
+        let Some(first) = std::path::Path::new(path).exists().then(|| flite("rms", "uh")).flatten() else { return };
+        let ecapa = Arc::new(EcapaOnnx::load(path).unwrap());
+        // What the first version kept: one short sound.
+        let bad = SpeakerProfile { emb: ecapa.embed_voice(&first).unwrap(), ..profile(&sine(120.0, 1.2)) };
+        let reg = SpeakerRegistry::new(IdentityConfig::default(), Some(ecapa), vec![bad]);
+        for text in ["I would like to play a different game tonight.", "The weather was cold, so I stayed inside.", "Can you tell me what the next song is?"] {
+            let (_, heard) = reg.identify_mic(&flite("rms", text).unwrap());
+            let heard = heard.unwrap();
+            assert_eq!(heard.problem, None);
+            reg.learn(heard, true);
+        }
+        reg.enroll_last("Host", "owner").unwrap();
+        for text in ["What do you think about it?", "We should clean up the workshop before Saturday."] {
+            assert!(reg.identify_mic(&flite("rms", text).unwrap()).0.trusted);
+            for other in ["slt", "kal16"] {
+                assert!(!reg.identify_mic(&flite(other, text).unwrap()).0.trusted, "{other}");
+            }
+        }
     }
 
     #[test]

@@ -7,7 +7,9 @@
 #   scripts/start-local-brain.sh stop
 #
 # Numbers measured on the RX 9070 XT (see docs/PERFORMANCE.md): chat about 13 GB VRAM total at
-# 32 tok/s, vr about 5 GB total at 27 to 28 tok/s. -np 2 and q8_0 cache are not measured yet.
+# 32 tok/s, vr about 5 GB total at 27 to 28 tok/s (both measured at 16k context).
+# Context is 262144 split over 2 slots = 128k per slot, which needs a q8_0 KV cache to fit:
+# about 15.4 GB VRAM total in chat mode, 31 tok/s generation, ~1000 tok/s prompt processing.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -61,7 +63,7 @@ cmd_stop() {
 cmd_start() {
     local mode="$1" moe cache
     case "$mode" in
-        chat) moe=24; cache="" ;;
+        chat) moe=24; cache="-ctk q8_0 -ctv q8_0" ;;
         vr | gaming) moe=99; cache="-ctk q8_0 -ctv q8_0" ;;
         *) echo "unknown mode: $mode" >&2; exit 2 ;;
     esac
@@ -80,7 +82,7 @@ cmd_start() {
     chmod 700 "$DIR"
     # shellcheck disable=SC2086
     HSA_ENABLE_SDMA=1 setsid "$BIN" -m "$MODEL" --alias qwen4-35b-a3b-uncensored \
-        --host 127.0.0.1 --port "$PORT" -ngl 99 --n-cpu-moe "$moe" -np 2 -c 16384 -fa on --jinja $cache \
+        --host 127.0.0.1 --port "$PORT" -ngl 99 --n-cpu-moe "$moe" -np 2 -c 262144 -fa on --jinja $cache \
         >"$LOG_FILE" 2>&1 &
     echo $! >"$PID_FILE"
     echo "started pid $(cat "$PID_FILE") in $mode mode (n-cpu-moe $moe); log: $LOG_FILE"

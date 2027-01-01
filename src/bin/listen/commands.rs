@@ -13,10 +13,15 @@ use vtuber::{
 pub enum Command {
     Say(String),
     ToggleMute,
+    SetMute(vtuber::mute::MuteRoute, bool),
     Interrupt,
     SetVoice(String),
     SetSituation(String),
     EnrollOwnerVoice,
+    MumbleConnect(vtuber::mumble::MumbleSettings, String),
+    MumbleDisconnect,
+    DiscordConnect(vtuber::discord::DiscordSettings, String),
+    DiscordDisconnect,
 }
 
 pub async fn serve(
@@ -24,11 +29,26 @@ pub async fn serve(
     bus: Bus,
     muted: Arc<AtomicBool>,
     brain: Option<Arc<Brain>>,
+    mumble: Option<Arc<vtuber::mumble_control::MumbleController>>,
 ) {
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Command::ToggleMute => {
-                muted.fetch_xor(true, Ordering::Relaxed);
+                let next = !muted.load(Ordering::Relaxed);
+                if let Some(mumble) = &mumble {
+                    if let Err(e) = mumble.set_mute(vtuber::mute::MuteRoute::LocalInput, next).await { eprintln!("mute change failed: {e}"); }
+                } else { muted.store(next, Ordering::Relaxed); }
+            }
+            Command::SetMute(route, value) => {
+                if let Some(mumble) = &mumble {
+                    match mumble.set_mute(route, value).await {
+                        Ok(()) if value && mumble.output_is_active(route) => {
+                            if let Some(brain) = &brain { brain.cancel_active_turn("output_muted"); }
+                        }
+                        Err(e) => eprintln!("mute change failed: {e}"),
+                        _ => {}
+                    }
+                }
             }
             Command::Say(text) => {
                 let text: String = text.trim().chars().take(2000).collect();
@@ -58,6 +78,20 @@ pub async fn serve(
                     }
                 }
             }
+            Command::MumbleConnect(settings, password) => {
+                if let Some(mumble) = &mumble {
+                    let _ = mumble.connect(settings, (!password.is_empty()).then_some(password)).await;
+                }
+            }
+            Command::MumbleDisconnect => {
+                if let Some(mumble) = &mumble { mumble.disconnect().await; }
+            }
+            Command::DiscordConnect(settings, token) => {
+                if let Some(mumble) = &mumble { let _ = mumble.discord_connect(settings, token).await; }
+            }
+            Command::DiscordDisconnect => {
+                if let Some(mumble) = &mumble { mumble.discord_disconnect().await; }
+            }
         }
     }
 }
@@ -78,7 +112,7 @@ mod tests {
         tx.try_send(Command::Say("é".repeat(2001))).unwrap();
         assert!(tx.try_send(Command::ToggleMute).is_err());
         drop(tx);
-        serve(rx, bus, muted.clone(), None).await;
+        serve(rx, bus, muted.clone(), None, None).await;
         assert!(muted.load(Ordering::Relaxed));
         let e = events.try_recv().unwrap();
         assert_eq!(e.kind, TYPED_TEXT);

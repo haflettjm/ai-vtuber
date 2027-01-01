@@ -160,10 +160,17 @@ pub struct TurnFacts<'a> {
     pub draft_chars: usize,
 }
 
+impl TurnRecord {
+    /// The skill that scored highest for this turn, selected or not.
+    pub fn top_candidate(&self) -> Option<&SkillCandidate> {
+        self.skill_candidates.iter().max_by(|a, b| a.similarity.total_cmp(&b.similarity))
+    }
+}
+
 impl<'a> TurnFacts<'a> {
     /// Derives facts from a stored record.
     pub fn from_record(t: &'a TurnRecord) -> Self {
-        let top = t.skill_candidates.iter().max_by(|a, b| a.similarity.total_cmp(&b.similarity));
+        let top = t.top_candidate();
         let draft_chars = t.draft_script.as_ref().map_or(0, |s| s.lines.iter().map(|l| l.text.len()).sum());
         Self {
             trusted: t.trusted,
@@ -382,6 +389,15 @@ impl AuditStore {
             conn.execute(sql, ()).await.map_err(e)?;
         }
         Ok(Self { conn })
+    }
+
+    /// Opens an existing audit database for reading only: nothing is created or changed.
+    pub async fn open_read_only(path: &str) -> Result<Self> {
+        if !std::path::Path::new(path).is_file() {
+            bail!("no database at {path}");
+        }
+        let db = Builder::new_local(path).read_only(true).build().await.map_err(e)?;
+        Ok(Self { conn: db.connect().map_err(e)? })
     }
 
     /// Inserts a turn or updates its evidence by `turn_key`. Recomputes `missing_evidence`.

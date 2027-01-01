@@ -1,0 +1,40 @@
+.topbar { min-height: 44px; margin-bottom: 14px; gap: 10px 16px; }
+.topbar h1 { margin: 0; font-size: clamp(20px, 2.4vw, 25px); }
+.topbar .control { display: inline-flex; align-items: center; gap: 7px; justify-content: center; }
+.topbar .control:focus-visible, .rail .nav-item:focus-visible, .companion-actions button:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.rail .brand-mark { font-size: 18px; font-weight: 650; }
+.nav-glyph { font-family: system-ui, sans-serif; line-height: 1; }
+.stop-glyph { font-size: 11px; }
+.rail a.nav-item { text-decoration: none; }
+.console-link { text-decoration: none; }
+.companion-actions { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; }
+.companion-route { color: var(--fg-2); font-size: 12px; }
+.context-panel .companion-actions .primary-link { width: auto; min-height: 36px; align-items: center; gap: 8px; margin: 0; pointer-events: auto; background: #35261e; padding: 7px 12px; border-radius: 999px; }
+.stage-heading { justify-content: flex-end; padding: 10px 16px; }
+.stage-heading h2 { font-size: 14px; margin: 0 auto 0 0; }
+.session-panel iframe { border-top: 0; }
+@media (min-width: 1001px) {
+  .conversation-layout .context-panel > .companion-actions { position: relative; z-index: 4; background: rgba(13, 13, 15, .88); padding: 8px 10px; border: 1px solid var(--studio-line); border-radius: 14px; }
+}
+@media (max-width: 620px) {
+  .rail nav { display: grid; grid-template-columns: repeat(7, auto); overflow: auto visible; width: 100%; gap: 2px; }
+  .rail .brand-mark { display: none; }
+  .rail nav .nav-item, .rail nav .nav-item.active, .rail nav .nav-item:not(.active) {
+    flex-direction: column; gap: 3px; min-width: 0; min-height: 48px; padding: 4px 2px; border-radius: 10px;
+  }
+  .rail nav .nav-item .nav-label { display: block; width: auto; font-size: clamp(9px, 2.5vw, 10px); }
+  .rail nav .nav-glyph { font-size: 16px; }
+  .topbar { display: flex; flex-wrap: wrap; align-items: center; }
+  .topbar .top-controls { margin: 0; gap: 5px; }
+  .topbar .control { min-width: 44px; min-height: 44px; padding: 8px; }
+  .topbar button.control > span:not([aria-hidden]) { display: none; }
+  .topbar .live-pill { min-height: 40px; }
+  .companion-actions { justify-content: flex-start; gap: 6px 10px; }
+}
+
+@media (max-width: 1000px) {
+  .context-panel .orbit { grid-row: 1; }
+  .context-panel .companion-actions { grid-column: 2; grid-row: 1; }
+}

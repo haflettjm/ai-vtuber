@@ -6,6 +6,27 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use turso::{Builder, Connection, Value};
 
+mod book;
+mod emotes;
+mod facts;
+mod history;
+mod lessons;
+mod story;
+mod tidy;
+mod undo;
+mod who;
+pub mod words;
+pub use facts::{alike, FactChange, Learned, Moment, NewFact, Past, Thread, HERSELF, KINDS};
+pub use history::{HistoryPage, PastTurn};
+pub use lessons::{card, Lesson};
+#[cfg(test)]
+pub(crate) use story::day_start;
+pub use story::{day, older_limit, Compaction, Story};
+pub use tidy::{by_rule, choose, Proposal};
+pub use undo::Undo;
+pub use who::{usable_name, Who, OWNER, WHO_KINDS};
+pub use book::{importance_of, one_line, FactRow, Shelf, DIARY_CHARS, FACT_CHARS};
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct TurnRow {
     pub id: i64,
@@ -84,10 +105,23 @@ pub struct Hit {
     pub speaker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall: Option<f64>,
+    /// Whom or what a fact is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// They said it about themselves.
+    #[serde(default)]
+    pub first_hand: bool,
+    /// Why it came to mind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 pub struct Memory {
     conn: tokio::sync::Mutex<Connection>,
+    /// The id of the next saved turn.
+    next_turn: std::sync::atomic::AtomicI64,
+    /// The owner's last changes, only in RAM.
+    undo: std::sync::Mutex<Vec<Undo>>,
 }
 
 fn vec_lit(v: &[f32]) -> String {
@@ -149,6 +183,8 @@ impl Memory {
                kind TEXT NOT NULL, tier INTEGER NOT NULL, target TEXT NOT NULL, allowed INTEGER NOT NULL, reason TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS speakers (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL,
                trusted INTEGER NOT NULL, samples INTEGER NOT NULL, updated REAL NOT NULL, emb_json TEXT NOT NULL)",
+            lessons::TABLE,
+            emotes::TABLE,
             "CREATE INDEX IF NOT EXISTS turns_session ON turns(session, id)",
             "CREATE INDEX IF NOT EXISTS episodes_session ON episodes(session, id)",
             "CREATE INDEX IF NOT EXISTS action_log_session ON action_log(session, id)",
@@ -159,8 +195,17 @@ impl Memory {
         let _ = conn.execute("ALTER TABLE turns ADD COLUMN interrupted INTEGER DEFAULT 0", ()).await;
         let _ = conn.execute("ALTER TABLE turns ADD COLUMN speaker_name TEXT DEFAULT ''", ()).await;
         let _ = conn.execute("ALTER TABLE turns ADD COLUMN channel TEXT DEFAULT 'mic'", ()).await;
+        let _ = conn.execute("ALTER TABLE speakers ADD COLUMN saved INTEGER DEFAULT 0", ()).await;
+        Self::open_book(&conn).await?;
+        let mut last = conn.query("SELECT COALESCE(MAX(id), 0) FROM turns", ()).await.map_err(e)?;
+        let last = match last.next().await.map_err(e)? {
+            Some(row) => as_i64(&row.get_value(0).map_err(e)?),
+            None => 0,
+        };
         Ok(Self {
             conn: tokio::sync::Mutex::new(conn),
+            next_turn: (last + 1).into(),
+            undo: Default::default(),
         })
     }
 
@@ -181,9 +226,31 @@ impl Memory {
             .await
     }
 
+    /// The id of a turn that is saved later, so an event can already name it.
+    pub fn reserve_turn(&self) -> i64 {
+        self.next_turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn add_turn_meta(
         &self,
+        session: &str,
+        speaker: &str,
+        speaker_name: &str,
+        channel: &str,
+        text: &str,
+        script: Option<&str>,
+        emb: Option<&[f32]>,
+        interrupted: bool,
+    ) -> Result<i64> {
+        self.add_turn_as(self.reserve_turn(), session, speaker, speaker_name, channel, text, script, emb, interrupted).await
+    }
+
+    /// Saves a turn under an id from [`Self::reserve_turn`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_turn_as(
+        &self,
+        id: i64,
         session: &str,
         speaker: &str,
         speaker_name: &str,
@@ -198,15 +265,17 @@ impl Memory {
         let conn = self.conn.lock().await;
         match emb {
             Some(v) => conn.execute(
-                "INSERT INTO turns (session, wall, speaker, speaker_name, channel, text, script, emb, interrupted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, vector32(?8), ?9)",
-                (session, now_wall(), speaker, speaker_name, channel, text, script, vec_lit(v), intr),
+                "INSERT INTO turns (id, session, wall, speaker, speaker_name, channel, text, script, emb, interrupted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, vector32(?9), ?10)",
+                (id, session, now_wall(), speaker, speaker_name, channel, text, script, vec_lit(v), intr),
             ).await.map_err(e)?,
             None => conn.execute(
-                "INSERT INTO turns (session, wall, speaker, speaker_name, channel, text, script, interrupted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                (session, now_wall(), speaker, speaker_name, channel, text, script, intr),
+                "INSERT INTO turns (id, session, wall, speaker, speaker_name, channel, text, script, interrupted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                (id, session, now_wall(), speaker, speaker_name, channel, text, script, intr),
             ).await.map_err(e)?,
         };
-        Ok(conn.last_insert_rowid())
+        // A reply reserved before the conversations were forgotten can come after ids started again.
+        self.next_turn.fetch_max(id + 1, std::sync::atomic::Ordering::Relaxed);
+        Ok(id)
     }
 
     pub async fn set_turn_embedding(&self, id: i64, emb: &[f32]) -> Result<()> {
@@ -215,19 +284,24 @@ impl Memory {
         Ok(())
     }
 
+    /// Reads id, session, wall, speaker, text, interrupted, speaker_name and channel, in that order.
+    fn turn_row(r: &turso::Row) -> Result<TurnRow> {
+        Ok(TurnRow {
+            id: as_i64(&r.get_value(0).map_err(e)?),
+            session: as_text(&r.get_value(1).map_err(e)?),
+            wall: as_f64(&r.get_value(2).map_err(e)?),
+            speaker: as_text(&r.get_value(3).map_err(e)?),
+            text: as_text(&r.get_value(4).map_err(e)?),
+            interrupted: as_i64(&r.get_value(5).map_err(e)?) != 0,
+            speaker_name: as_text(&r.get_value(6).map_err(e)?),
+            channel: as_text(&r.get_value(7).map_err(e)?),
+        })
+    }
+
     async fn turn_rows(mut rows: turso::Rows) -> Result<Vec<TurnRow>> {
         let mut out = vec![];
         while let Some(r) = rows.next().await.map_err(e)? {
-            out.push(TurnRow {
-                id: as_i64(&r.get_value(0).map_err(e)?),
-                session: as_text(&r.get_value(1).map_err(e)?),
-                wall: as_f64(&r.get_value(2).map_err(e)?),
-                speaker: as_text(&r.get_value(3).map_err(e)?),
-                text: as_text(&r.get_value(4).map_err(e)?),
-                interrupted: as_i64(&r.get_value(5).map_err(e)?) != 0,
-                speaker_name: as_text(&r.get_value(6).map_err(e)?),
-                channel: as_text(&r.get_value(7).map_err(e)?),
-            });
+            out.push(Self::turn_row(&r)?);
         }
         Ok(out)
     }
@@ -244,14 +318,18 @@ impl Memory {
         Ok(out)
     }
 
-    /// Turns after `after_id` for `session`, oldest first.
-    pub async fn unsummarized_turns(&self, session: &str, after_id: i64, limit: i64) -> Result<Vec<TurnRow>> {
+    /// The stored script of each of her last `n` replies, by turn id.
+    pub async fn recent_scripts(&self, session: &str, n: i64) -> Result<std::collections::HashMap<i64, String>> {
         let conn = self.conn.lock().await;
-        let rows = conn.query(
-            "SELECT id, session, wall, speaker, text, COALESCE(interrupted, 0), COALESCE(speaker_name, ''), COALESCE(channel, 'mic') FROM turns WHERE session = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
-            (session, after_id, limit),
+        let mut rows = conn.query(
+            "SELECT id, script FROM turns WHERE session = ?1 AND speaker = 'ai' AND script IS NOT NULL ORDER BY id DESC LIMIT ?2",
+            (session, n),
         ).await.map_err(e)?;
-        Self::turn_rows(rows).await
+        let mut out = std::collections::HashMap::new();
+        while let Some(r) = rows.next().await.map_err(e)? {
+            out.insert(as_i64(&r.get_value(0).map_err(e)?), as_text(&r.get_value(1).map_err(e)?));
+        }
+        Ok(out)
     }
 
     /// Past turns from other sessions closest in meaning to `emb`.
@@ -283,6 +361,7 @@ impl Memory {
                 distance: as_f64(&r.get_value(2).map_err(e)?),
                 speaker: with_speaker.then(|| r.get_value(3).map(|v| as_text(&v)).unwrap_or_default()),
                 wall: with_speaker.then(|| r.get_value(4).ok().map(|v| as_f64(&v))).flatten(),
+                about: None, first_hand: false, why: None,
             });
         }
         Ok(out)
@@ -361,11 +440,16 @@ impl Memory {
     /// Most recent `n` episodes (newest first). Empty `session` matches all sessions.
     pub async fn recent_episodes(&self, session: &str, n: i64) -> Result<Vec<EpisodeRow>> {
         let conn = self.conn.lock().await;
-        let mut rows = conn.query(
+        let rows = conn.query(
             "SELECT id, session, wall, start_turn, end_turn, summary, open_threads FROM episodes
              WHERE (?1 = '' OR session = ?1) ORDER BY id DESC LIMIT ?2",
             (session, n),
         ).await.map_err(e)?;
+        Self::episode_rows(rows).await
+    }
+
+    /// Reads id, session, wall, start_turn, end_turn, summary and open_threads, in that order.
+    async fn episode_rows(mut rows: turso::Rows) -> Result<Vec<EpisodeRow>> {
         let mut out = vec![];
         while let Some(r) = rows.next().await.map_err(e)? {
             let threads_str = as_text(&r.get_value(6).map_err(e)?);
@@ -587,7 +671,7 @@ impl Memory {
     pub async fn load_speakers(&self) -> Result<Vec<crate::speaker_id::SpeakerProfile>> {
         let conn = self.conn.lock().await;
         let mut rows = conn
-            .query("SELECT id, name, role, trusted, samples, emb_json FROM speakers ORDER BY id ASC", ())
+            .query("SELECT id, name, role, trusted, samples, emb_json, saved FROM speakers ORDER BY id ASC", ())
             .await
             .map_err(e)?;
         let mut out = vec![];
@@ -600,6 +684,7 @@ impl Memory {
                 role: as_text(&r.get_value(2).map_err(e)?),
                 trusted: as_i64(&r.get_value(3).map_err(e)?) != 0,
                 samples: as_i64(&r.get_value(4).map_err(e)?).max(1) as u32,
+                saved: as_i64(&r.get_value(6).map_err(e)?) != 0,
                 emb,
             });
         }
@@ -611,16 +696,17 @@ impl Memory {
         let trusted = if p.trusted { 1i64 } else { 0i64 };
         let conn = self.conn.lock().await;
         conn.execute(
-            "INSERT INTO speakers (id, name, role, trusted, samples, updated, emb_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO speakers (id, name, role, trusted, samples, updated, emb_json, saved)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                role = excluded.role,
                trusted = excluded.trusted,
                samples = excluded.samples,
                updated = excluded.updated,
-               emb_json = excluded.emb_json",
-            (p.id.as_str(), p.name.as_str(), p.role.as_str(), trusted, p.samples as i64, now_wall(), emb_json),
+               emb_json = excluded.emb_json,
+               saved = excluded.saved",
+            (p.id.as_str(), p.name.as_str(), p.role.as_str(), trusted, p.samples as i64, now_wall(), emb_json, p.saved as i64),
         )
         .await
         .map_err(e)?;
@@ -688,9 +774,7 @@ mod tests {
         let f = FakeEmbed;
         let t1 = m.add_turn_ext("s1", "user", "we built a rust synthesizer", None, None, false).await.unwrap();
         let t2 = m.add_turn_ext("s1", "ai", "halfway through...", None, None, true).await.unwrap();
-        let unsumm = m.unsummarized_turns("s1", 0, 10).await.unwrap();
-        assert_eq!(unsumm.len(), 2);
-        assert_eq!(m.unsummarized_turns("s1", t1, 10).await.unwrap().len(), 1);
+        assert_eq!(m.pending_turns(10).await.unwrap().1.len(), 2);
 
         let ep_id = m.add_episode(
             "s1",
@@ -784,6 +868,37 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "legacy turn");
         m.add_turn_ext("old", "ai", "interrupted reply", None, None, true).await.unwrap();
-        assert_eq!(m.unsummarized_turns("old", 0, 10).await.unwrap().len(), 2);
+        assert_eq!(m.pending_turns(10).await.unwrap().1.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_turn_keeps_its_id_also_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let m = Memory::open(path.to_str().unwrap()).await.unwrap();
+        let reply = m.reserve_turn();
+        assert_eq!(m.add_turn("s", "user", "wait", None, None).await.unwrap(), reply + 1);
+        m.add_turn_as(reply, "s", "ai", "", "mic", "hello", None, None, false).await.unwrap();
+        drop(m);
+        let m = Memory::open(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(m.recent("s", 9).await.unwrap()[0].id, reply);
+        assert_eq!(m.add_turn("s", "ai", "again", None, None).await.unwrap(), reply + 2);
+    }
+
+    #[tokio::test]
+    async fn a_voice_survives_a_restart_and_one_from_an_older_version_is_provisional() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voices.db");
+        let path = path.to_str().unwrap();
+        let conn = Builder::new_local(path).build().await.unwrap().connect().unwrap();
+        conn.execute("CREATE TABLE speakers (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL,
+            trusted INTEGER NOT NULL, samples INTEGER NOT NULL, updated REAL NOT NULL, emb_json TEXT NOT NULL)", ()).await.unwrap();
+        conn.execute("INSERT INTO speakers VALUES ('owner', 'Host', 'owner', 1, 1, 0.0, '[1.0,0.0]')", ()).await.unwrap();
+        drop(conn);
+        let mut p = Memory::open(path).await.unwrap().load_speakers().await.unwrap().remove(0);
+        assert!(!p.saved && p.trusted);
+        (p.saved, p.samples, p.emb) = (true, 5, vec![0.6, 0.8]);
+        Memory::open(path).await.unwrap().upsert_speaker(&p).await.unwrap();
+        assert_eq!(Memory::open(path).await.unwrap().load_speakers().await.unwrap(), vec![p]);
     }
 }

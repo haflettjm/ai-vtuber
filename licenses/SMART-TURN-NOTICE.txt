@@ -1,0 +1,4 @@
+Smart Turn feature extraction is adapted to Rust from Pipecat.
+Copyright (c) 2024-2026, Daily. BSD 2-Clause; see pipecat-BSD-2-Clause.txt.
+Portions derived from Hugging Face Transformers: Copyright 2022 The HuggingFace Inc. team; Copyright 2023 The HuggingFace Inc. team and the librosa & torchaudio authors. Apache-2.0; see Apache-2.0.txt.
+Reference: https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/audio/turn/smart_turn/_whisper_features.py

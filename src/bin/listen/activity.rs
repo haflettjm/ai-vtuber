@@ -8,7 +8,7 @@ const USER_SURFACE: Color32 = Color32::from_rgb(21, 25, 33);
 
 pub(super) fn show(ui: &mut egui::Ui, m: &Model) {
     let mut empty = true;
-    for e in &m.history {
+    for e in &m.session {
         let (name, tag, accent, bg): (&str, String, Color32, Color32) = match e.kind.as_str() {
             events::TYPED_TEXT => ("Host", "typed".to_string(), BLUE, USER_SURFACE),
             events::FINAL_TEXT => {
@@ -118,12 +118,18 @@ pub(super) fn show(ui: &mut egui::Ui, m: &Model) {
                 ui.label(RichText::new(&m.partial).size(15.5).color(WHITE));
             });
     } else if empty {
-        ui.add_space(16.);
-        ui.label(
-            RichText::new("Speak into your mic or type below to start.")
-                .size(14.5)
-                .color(MUTED),
-        );
+        ui.add_space(((ui.available_height() - 108.) * 0.5).max(0.));
+        ui.vertical_centered(|ui| {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(25, 44, 60))
+                .corner_radius(12)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.add(egui::WidgetAtom::new(super::Icon::Wave.draw(BLUE)));
+                });
+            ui.label(RichText::new("Start a conversation").size(18.).strong());
+            ui.colored_label(MUTED, "Speak into your mic or send Nova a message.");
+        });
     }
 }
 

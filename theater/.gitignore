@@ -1,0 +1,65 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+node_modules
+dist
+dist-ssr
+packages/web-runtime/lib/
+packages/web-llm/lib/
+*.local
+public/onnx
+public/*_extracted/
+public/docs/
+# Research weights only. The scripts and NARROW-CN.md stay tracked.
+packages/emage-onnx/research/narrow/*.onnx
+packages/emage-onnx/research/narrow/*.pt
+packages/emage-onnx/research/narrow/*.safetensors
+grok
+.grok
+public/vrm/.vroid
+
+# Local tooling scratch & mkcert dev certificates
+.certs/
+.maker-mcp/
+scratch/
+
+# Tauri updater minisign private key (pubkey lives in src-tauri/tauri.conf.json)
+.tauri/
+src-tauri/target/
+target/
+
+# ponytail: 本地性能基准测试 — 一次性测量,不入仓
+bench/
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.git.bak/
+.vitest/
+.wrangler/
+*.cindy
+packages/cindy-plugin/bridge-port.json
+
+.tanstack/
+tmp/
+
+# Nova: large files the build copies in
+/runtime/

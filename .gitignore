@@ -10,7 +10,10 @@
 # App runtime state
 runs/
 data/
+container-runs/
+container-data/
 models/
+/assets/avatars/
 
 # Build artifacts
 /target
@@ -28,3 +31,9 @@ target/
 .pytest_cache/
 .DS_Store
 *.swp
+/stage/
+__pycache__/
+/desktop-app/
+
+# pnpm keeps a copy of every package here
+/theater/.pnpm-store/

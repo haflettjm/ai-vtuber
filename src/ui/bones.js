@@ -11,7 +11,7 @@ class MotionPreview extends HTMLElement {
       return n;
     };
     node('style', `
-      :host { display:flex; flex-direction:column; height:100%; min-height:0;
+      :host { container-type:inline-size; display:flex; flex-direction:column; height:100%; min-height:0;
         color:#eff3fc; background:#11151c; font:13px/1.4 system-ui,sans-serif }
       :host([hidden]) { display:none }
       div { position:relative; flex:1; min-height:0; overflow:hidden }
@@ -20,6 +20,7 @@ class MotionPreview extends HTMLElement {
       button,select { color:inherit; font:inherit; border:1px solid #404954;
         padding:4px 7px; background:#202630; border-radius:5px; cursor:pointer; min-width:0 }
       select { flex:1 }
+      @container (max-width:245px) { nav { flex-wrap:wrap } select { flex-basis:100% } button { flex:1 } }
       button:hover { background:#384353 }
       :focus-visible { outline:2px solid #ffa570 }
       output { position:absolute; top:7px; left:9px; color:#ffb384; font-size:12px;
@@ -77,8 +78,59 @@ class MotionPreview extends HTMLElement {
     this.gaze = [0,0];
     this.trackers = new Map();
     this.speaking = false;
+    this.listening = false;
+    this.thinking = false;
+    this.weight = 0;
+    this.rms = 0;
+    this.headRpy = [0,0,0];
     this.label = this.demo ? 'Demo' : message;
     this.update();
+  }
+
+  onBusEvent(type, data = {}) {
+    switch (type) {
+      case 'voice_start':
+        this.listening = true; this.thinking = false;
+        if (!this.speaking) this.label = 'Listening';
+        this.update();
+        break;
+      case 'voice_end': case 'voice_discard':
+        this.listening = false;
+        if (!this.speaking && !this.thinking) this.label = 'Idle';
+        this.update();
+        break;
+      case 'user_turn':
+        this.thinking = true; this.listening = false;
+        this.label = 'Thinking';
+        this.update();
+        break;
+      case 'reply':
+        this.thinking = false;
+        this.update();
+        break;
+      case 'speech_start':
+        this.speaking = true; this.listening = false; this.thinking = false;
+        this.time = 0; this.label = 'Speaking';
+        this.update();
+        break;
+      case 'speech_viseme':
+        this.speaking = true;
+        this.weight = data.weight || 0;
+        this.rms = data.rms || 0;
+        if (Array.isArray(data.head) && data.head.length === 3) this.headRpy = data.head;
+        this.label = 'Speaking · ' + (data.viseme || 'neutral');
+        break;
+      case 'speech_end':
+        this.speaking = false; this.weight = 0; this.rms = 0; this.headRpy = [0,0,0];
+        this.label = 'Idle';
+        this.update();
+        break;
+      case 'turn_cancel':
+        this.speaking = false; this.thinking = false; this.weight = 0; this.rms = 0; this.headRpy = [0,0,0];
+        this.label = 'Interrupted';
+        this.update();
+        break;
+    }
   }
 
   accept({cmd, allowed, reason, result}) {
@@ -186,8 +238,10 @@ class MotionPreview extends HTMLElement {
     const hip=[0,.94-bob,0];
     const lean=pose==='bow'?.55+.42*cos(t*2.7):0;
     const neck=offset(hip,0,.56*cos(lean),.56*sin(lean));
-    const pitch=pose==='nod'?.25+.24*cos(5*t):lean;
-    const head=offset(neck,0,.17*cos(pitch),.17*sin(pitch));
+    const pitch = pose==='nod' ? .25+.24*cos(5*t) :
+      pose==='speaking' ? lean + this.headRpy[1] + .08*sin(t*3.1)*(.3+this.weight) :
+      this.thinking ? -.08 : lean;
+    const head = offset(neck, pose==='speaking' ? this.headRpy[0]*.14 : this.thinking ? .04 : 0, .17*cos(pitch), .17*sin(pitch));
     bone(hip,neck,pose==='bow'?orange:pale);
     bone(neck,head,pose==='nod'?orange:pale);
     for(const side of [-1,1]){
@@ -210,9 +264,12 @@ class MotionPreview extends HTMLElement {
       bone(neck,shoulder);
       line(project(shoulder),project(waist),'#425367',1.3);
       const active=side===-1&&(wave||point);
-      const upper=active?(wave?1.36:1.48):.28;
-      const lower=active?(wave?3.1+.44*sin(t*6):1.64):.19;
-      const swing=active?.25:walking?-.48*step*forward:0;
+      const speakArm = pose==='speaking';
+      const amp = Math.min(1, .35 + this.weight*.65);
+      const phase = side===-1 ? t*2.4 : t*2.4 + 2.2;
+      const upper=active?(wave?1.36:1.48):speakArm?(.30+.28*amp*(.5+.5*sin(phase))):.28;
+      const lower=active?(wave?3.1+.44*sin(t*6):1.64):speakArm?(.65+.85*amp*(.5+.5*sin(phase-.4))):.19;
+      const swing=active?.25:walking?-.48*step*forward:speakArm?(.14*amp*cos(phase)):0;
       const arm=(joint,len,a,b)=>offset(joint,side*len*sin(a)*cos(b),-len*cos(a)*cos(b),len*sin(b));
       const elbow=arm(shoulder,.32,upper,swing);
       const wrist=arm(elbow,.285,lower,swing+.16);
@@ -231,7 +288,7 @@ class MotionPreview extends HTMLElement {
     const [gx,gy]=this.gaze;
     const look=offset(head,gx*.09,gy*.08-.07*sin(pitch),.10);
     line(project(offset(look,-.04,0,0)),project(offset(look,.04,0,0)),blue,4);
-    if(this.speaking)dot(project(offset(look,0,-.046,0)),scale*(.012+.01*Math.abs(sin(t*10))),orange);
+    if(this.speaking)dot(project(offset(look,0,-.046,0)),scale*(.012+.015*Math.max(this.weight, Math.abs(sin(t*10)))),orange);
     if(!this.sample)for(const tracker of this.trackers.values()){
       const p=project(tracker.pos);
       c.strokeStyle=blue;c.lineWidth=2;c.strokeRect(p[0]-5,p[1]-5,10,10);

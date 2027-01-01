@@ -1,0 +1,3 @@
+# Generated Three.js bundle includes literal GLSL shader source. Keep upstream spacing.
+src/ui/vendor/avatar.js linguist-generated=true -whitespace
+src/ui/vendor/*.vrm binary

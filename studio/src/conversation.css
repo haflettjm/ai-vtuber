@@ -1,0 +1,89 @@
+.conversation-toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--studio-line);
+}
+
+.conversation-switch {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--studio-line);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, .2);
+}
+
+.conversation-switch .filter {
+  min-height: 36px;
+  padding-inline: 10px;
+  border-radius: 999px;
+}
+
+.conversation-switch .filter[aria-pressed=true] {
+  background: var(--studio-gold-wash, rgba(255, 153, 69, .16));
+  border-color: rgba(255, 153, 69, .38);
+  color: var(--studio-orange-soft, #ffc895);
+}
+
+.conversation-switch .filter span { margin-inline-end: 2px; }
+
+.conversation-source {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 4px 8px;
+  border: 1px solid var(--studio-line);
+  border-radius: 10px;
+  background: #19181a;
+  color: var(--fg, #f7f3ef);
+  font: inherit;
+  font-size: 12px;
+}
+
+.conversation-toolbar :is(button, select):focus-visible,
+.history-toolbar button:focus-visible,
+.conversation-recovery button:focus-visible {
+  outline: 2px solid var(--studio-orange, #ff9945);
+  outline-offset: 2px;
+}
+
+.conversation-panel .chat-welcome p { color: var(--muted, #bcb1a8); }
+
+.conversation-recovery {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px 10px;
+  color: var(--muted, #bcb1a8);
+  font-size: 12px;
+}
+
+.conversation-panel .history-panel { border-top: 0; }
+
+.history-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.history-toolbar p { margin: 0 auto 0 0; }
+.history-toolbar .history-refresh { margin-inline-start: auto; min-width: 40px; padding-inline: 6px; font-size: 17px; }
+
+@media (pointer: coarse) {
+  .conversation-switch .filter, .conversation-source, .history-toolbar button { min-height: 44px; }
+}
+
+@media (max-width: 620px) {
+  .conversation-layout > section.conversation-panel {
+    height: clamp(350px, calc(100dvh - 350px), 620px);
+  }
+}

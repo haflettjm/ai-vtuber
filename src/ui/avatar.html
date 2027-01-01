@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' blob: data:; img-src blob: data:; frame-src 'self'; worker-src 'self'; base-uri 'none'">
+<link rel="icon" href="data:,">
+<title>Avatar studio</title>
+<script src="/feed.js"></script>
+<script>
+  const query = new URLSearchParams(location.search);
+  if (query.get('transparent') !== '1' && query.get('hud') !== '0') document.documentElement.className = 'studio';
+</script>
+<style>
+* { box-sizing:border-box }
+:root { --accent:#ffaf75; --line:#38333b; --panel:#19171c; --muted:#bcb1bd; color:#f6eff7; font:14px/1.45 system-ui,sans-serif }
+body { margin:0; height:100dvh; overflow:hidden }
+body,main { display:grid; grid-template: minmax(0,1fr) / minmax(0,1fr) }
+main { position:relative }
+canvas { width:100%; height:100%; display:block; position:absolute }
+iframe { width:100%; height:100%; border:0; position:absolute }
+#home { color:var(--accent); font-size:13px }
+#talk-log { max-height:190px; overflow:auto; display:grid; gap:7px; margin-bottom:10px }
+#talk-log p { margin:0; overflow-wrap:anywhere } #talk-log b { color:var(--accent) }
+#talk input,#make input,#own-moves input { flex:1; min-width:0; min-height:34px; padding:6px 9px; font:inherit; color:inherit; background:#111317; border:1px solid #373e4a; border-radius:6px }
+#call-state,#make-state,#talk-note { display:block; margin-top:8px }
+#talk-note { color:#ffc185 } #talk-note:empty { display:none }
+#make-state { overflow-wrap:anywhere } #make-state.error { color:#ffc185 }
+#make { display:grid; gap:7px } #make .row { gap:7px } #make .row>* { flex:1 }
+#make .row label { flex:1.7; display:flex; align-items:center; gap:7px; font-size:12px; color:#d7e0ec }
+#own-moves { display:grid; gap:5px; margin-top:10px } #own-moves:empty { display:none }
+#own-moves .row { gap:5px; flex-wrap:wrap } #own-moves .row>:first-child { flex:1; min-width:0; overflow-wrap:anywhere }
+#own-moves .row>:not(:first-child) { min-height:28px; font-size:12px; padding:4px 8px }
+#own-moves .row>select { flex:1 0 100%; font:inherit; font-size:12px; color:inherit; background:#111317; border:1px solid #373e4a; border-radius:6px }
+#own-moves .last { padding-bottom:6px; margin-bottom:3px; border-bottom:1px solid #373e4a }
+#moves,#times { margin-top:6px }
+[hidden],html:not(.studio) .hud { display:none !important }
+.studio { color-scheme:dark }
+.studio body { background:#111014; grid-template:auto minmax(0,1fr) / minmax(0,1fr) clamp(320px,33vw,382px) }
+/* Compact previews keep the live stage mounted while giving it the whole frame. */
+.studio.compact body { grid-template:minmax(0,1fr) / minmax(0,1fr) }
+.studio.compact .hud { display:none !important }
+.studio.compact #empty:not([hidden]) { display:block !important }
+header,aside { background:var(--panel) }
+header,.row,footer { display:flex; align-items:center; gap:12px }
+header { grid-column:1/-1; padding:10px 18px; border-bottom:1px solid var(--line); flex-wrap:wrap }
+h1 { font-size:18px; letter-spacing:-.03em; margin:0 auto 0 0 }
+.glyph { color:var(--accent); font-family:system-ui,sans-serif }
+small,.readout,footer { color:var(--muted); font:12px/1.5 ui-monospace,monospace }
+#connection::before { content:''; display:inline-block; width:7px; height:7px; border-radius:50%; background:#f7bc69; margin-right:8px }
+#connection.live::before { background:#57e6b2 }
+#fps { min-width:7ch; text-align:right }
+.studio main { background:radial-gradient(ellipse at 50% 45%,#28303d,transparent 73%) }
+.studio canvas { cursor:grab }
+.studio canvas:active { cursor:grabbing }
+footer { position:absolute; bottom:0; width:100%; padding:15px 22px; pointer-events:none; background:linear-gradient(transparent,#111317e0 45%); flex-wrap:wrap }
+.studio footer { color:#d7e0ec }
+#phase { color:var(--accent); text-transform:uppercase; letter-spacing:.1em; margin-right:auto }
+#empty { place-self:center; text-align:center; position:relative; pointer-events:none; color:var(--muted); padding:16px }
+#empty b { display:block; color:#eff5fd; font-size:19px; margin-bottom:6px }
+aside { overflow:auto; overscroll-behavior:contain; border-left:1px solid var(--line); padding:0 14px; scrollbar-width:thin }
+.control-head { position:sticky; top:0; z-index:1; margin:0 -14px; padding:9px 14px 7px; background:var(--panel); border-bottom:1px solid var(--line) }
+.control-tabs { display:grid; grid-auto-columns:minmax(0,1fr); grid-auto-flow:column; gap:5px }
+.control-tabs button { display:flex; align-items:center; justify-content:center; gap:5px; padding:4px; border-radius:999px; background:transparent; border-color:transparent; color:var(--muted); font-size:12px; font-weight:650 }
+.control-tabs button[aria-selected=true],.control-tabs button[aria-selected=true]:hover { border-color:#835137; background:#38251e; color:#ffd5b6 }
+.control-tabs .glyph { font-size:15px }
+[role=tabpanel] { padding-block:5px 12px }
+section { padding:13px 0 }
+section+section { border-top:1px solid var(--line) }
+#source-sec[hidden] + #avatar-sec { border-top:0 }
+h2 { font:600 11px/1.4 system-ui,sans-serif; letter-spacing:.13em; text-transform:uppercase; color:var(--muted); margin:0 0 10px }
+.grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px }
+#expressions { grid-template-columns:repeat(2,minmax(0,1fr)) }
+button { font:500 13px system-ui,sans-serif; color:inherit; border:1px solid #443942; border-radius:9px; min-height:36px; background:#242027; cursor:pointer; padding:6px; overflow-wrap:anywhere }
+button:hover:not(:disabled) { border-color:#887581; background:#332b34 }
+button:disabled { opacity:.55; cursor:default }
+button:focus-visible,aside:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
+button[aria-pressed=true] { background:#38251e; border-color:#835137; color:#ffd5b6 }
+#open { font-weight:650; flex:1 }
+#status { display:block; margin:6px 3px 0; overflow-wrap:anywhere; max-height:5em; overflow:auto; color:var(--muted); font-size:12px }
+#status:empty { display:none }
+#status.error { color:#ffc185 }
+#meter { flex:1; height:10px; background:#303641; mask:repeating-linear-gradient(to right,black 0 6px,transparent 6px 8px) }
+#level { height:100%; background:var(--accent); transform:scaleX(0); transform-origin:left }
+#viseme { min-width:4ch; text-align:right; color:#e1ebf6 }
+.tune-presets { grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:10px }
+.tune-presets button { min-height:28px; font-size:12px; padding:4px }
+.sliders { display:grid; gap:9px }
+.slider-row { display:grid; grid-template-columns:1fr auto; gap:4px 8px; align-items:center }
+.slider-row span { font-size:12px; color:#d7e0ec }
+.slider-row output { font:12px/1 ui-monospace,monospace; color:var(--accent); min-width:4.5ch; text-align:right }
+.slider-row input[type=range] { grid-column:1/-1; width:100%; accent-color:var(--accent); margin:0; cursor:pointer }
+.avatar-grid { grid-template-columns:repeat(3,minmax(0,1fr)) }
+.wardrobe-tabs { grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:10px }
+.wardrobe-tabs button { min-height:28px; font-size:12px; padding:4px }
+.wardrobe-group { margin-bottom:10px }
+.wardrobe-group > span { display:block; font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.08em; margin-bottom:5px }
+.wardrobe-pills { display:flex; flex-wrap:wrap; gap:5px }
+.wardrobe-pills button { min-height:28px; font-size:12px; padding:4px 8px; flex:0 1 auto }
+.toggle-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px; margin-top:8px }
+.toggle-grid button { min-height:29px; font-size:12px; padding:4px 6px }
+#outfit-presets { grid-template-columns:repeat(3,minmax(0,1fr)); margin-bottom:10px }
+#outfit-presets button { min-height:28px; font-size:12px; padding:4px }
+@media(max-width:720px) {
+ .studio body { grid-template:auto minmax(0,1fr) min(47dvh,372px) / minmax(0,1fr) }
+ aside { border:0; border-top:1px solid var(--line) }
+ header,footer { padding:10px 14px; gap:7px }
+ .control-tabs button { min-height:40px }
+ #hint { display:none }
+ #expressions,#gestures { grid-template-columns:repeat(auto-fit,minmax(78px,1fr)) }
+}
+</style>
+</head>
+<body>
+<header class="hud">
+  <span class="glyph" aria-hidden="true">◇</span>
+  <h1>Avatar studio</h1><a id="home" href="/"><span aria-hidden="true">← </span>Console</a><small id="connection">Connecting</small><small id="fps">0 FPS</small>
+</header>
+<main>
+  <canvas aria-label="Avatar preview"></canvas>
+  <div id="empty" class="hud"><b>Loading avatar</b>Drop a .vrm here or open a local file</div>
+  <footer class="hud"><span id="phase">Idle</span><span id="hint">Drag to orbit · Scroll to zoom</span></footer>
+</main>
+<aside class="hud" aria-label="Preview controls" tabindex="0">
+  <div class="control-head">
+    <div class="control-tabs" role="tablist" aria-label="Avatar controls">
+      <button type="button" id="tab-outfit" role="tab" aria-controls="panel-outfit" aria-selected="true"><span class="glyph" aria-hidden="true">◇</span>Outfit</button>
+      <button type="button" id="tab-scene" role="tab" aria-controls="panel-scene" aria-selected="false" tabindex="-1"><span class="glyph" aria-hidden="true">▣</span>Stage</button>
+      <button type="button" id="tab-moves" role="tab" aria-controls="panel-moves" aria-selected="false" tabindex="-1"><span class="glyph" aria-hidden="true">▷</span>Moves</button>
+      <button type="button" id="tab-chat" role="tab" aria-controls="panel-chat" aria-selected="false" tabindex="-1" hidden><span class="glyph" aria-hidden="true">⋯</span>Chat</button>
+    </div>
+    <output id="status" aria-live="polite">Loading</output>
+  </div>
+  <div id="panel-outfit" role="tabpanel" aria-labelledby="tab-outfit">
+    <section id="source-sec">
+      <div class="row"><button id="open"><span aria-hidden="true">↥ </span>Open VRM or VRMA</button><button id="stop" hidden>Stop clip</button></div>
+      <input id="file" type="file" accept=".vrm,.vrma" hidden>
+    </section>
+    <section id="avatar-sec" hidden><h2>Avatar</h2><div id="avatar-list" class="grid avatar-grid"></div></section>
+    <section id="wardrobe-sec" hidden>
+      <h2>Wardrobe</h2>
+      <div id="outfit-presets" class="grid"></div>
+      <div id="wardrobe-tabs" class="grid wardrobe-tabs"></div>
+      <div id="wardrobe-controls"></div>
+    </section>
+  </div>
+  <div id="panel-scene" role="tabpanel" aria-labelledby="tab-scene" hidden>
+    <section id="stage-sec" hidden>
+      <h2>Scene</h2>
+      <div id="scenes" class="grid"></div>
+      <div id="times-row" hidden><div id="times" class="grid"></div></div>
+      <div class="sliders" style="margin-top:12px">
+        <label class="slider-row"><span>Light</span><input id="look-light" type="range" min="0.2" max="2" step="0.05" value="1"></label>
+        <label class="slider-row"><span>Wind</span><input id="look-wind" type="range" min="0" max="3" step="0.1" value="0"></label>
+      </div>
+      <div class="toggle-grid"><button id="look-gaze">Look at viewer</button><button id="look-turn">Turn body</button></div>
+    </section>
+    <section><h2>Camera</h2><div id="cameras" class="grid"></div><div id="moves" class="grid"></div></section>
+    <section id="call-sec" hidden><h2>Mumble video</h2><div class="row"><button id="call-camera" disabled style="flex:1">Start video</button></div><small id="call-state" role="status"></small></section>
+    <section><h2>Voice</h2><div class="row readout">Lip sync <div id="meter"><div id="level"></div></div><span id="viseme">Off</span></div></section>
+  </div>
+  <div id="panel-moves" role="tabpanel" aria-labelledby="tab-moves" hidden>
+    <section><h2>Expression</h2><div id="expressions" class="grid"></div></section>
+    <section id="make-sec" hidden>
+      <h2>Make a move</h2>
+      <form id="make">
+        <input id="make-about" aria-label="Describe the move" placeholder="e.g. A happy jump" maxlength="200" autocomplete="off">
+        <div class="row">
+          <label>Seconds<input id="make-seconds" type="number" min="1.5" max="15" step="0.5" placeholder="Auto"></label>
+          <button id="make-loop" type="button" aria-pressed="false" title="She repeats it for a while">Loop</button>
+          <button id="make-go">Make</button>
+        </div>
+      </form>
+      <small id="make-state" role="status"></small>
+      <div id="own-moves"></div>
+    </section>
+    <section id="emotes-sec" hidden><h2>Emotes</h2><div id="emotes" class="grid"></div></section>
+    <section><h2>Gesture</h2><div id="gestures" class="grid"></div></section>
+    <section id="tuning-sec">
+      <h2>Motion tuning</h2>
+      <div id="tune-presets" class="grid tune-presets"></div>
+      <div class="sliders">
+        <label class="slider-row"><span>Spring stiffness</span><output id="val-spring">1.00x</output><input id="tune-spring" type="range" min="0.4" max="2.2" step="0.05" value="1"></label>
+        <label class="slider-row"><span>Talk hands</span><output id="val-talk">1.00x</output><input id="tune-talk" type="range" min="0" max="2.0" step="0.05" value="1"></label>
+        <label class="slider-row"><span>Gestures</span><output id="val-gesture">1.00x</output><input id="tune-gesture" type="range" min="0.2" max="1.8" step="0.05" value="1"></label>
+        <label class="slider-row"><span>Idle sway</span><output id="val-sway">1.00x</output><input id="tune-sway" type="range" min="0" max="1.8" step="0.05" value="1"></label>
+      </div>
+      <small id="telemetry-line" class="readout" style="display:block;margin-top:8px">Waiting for timings</small>
+    </section>
+  </div>
+  <div id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" hidden>
+    <section id="talk-sec" hidden>
+      <div id="talk-log" role="log" aria-label="Conversation"></div>
+      <form id="talk" class="row"><input id="talk-text" aria-label="Message to Nova" placeholder="Type to Nova" maxlength="2000" autocomplete="off"><button><span aria-hidden="true">↑ </span>Send</button></form>
+      <small id="talk-note" role="alert"></small>
+    </section>
+  </div>
+</aside>
+<script>
+  const tabs = document.querySelector('.control-tabs');
+  const currentTabs = () => [...tabs.querySelectorAll('[role=tab]:not([hidden])')];
+  function selectAvatarTab(selected) {
+    for (const tab of currentTabs()) {
+      const active = tab === selected;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).hidden = !active;
+    }
+    tabs.closest('aside').scrollTop = 0;
+  }
+  tabs.addEventListener('click', event => {
+    const tab = event.target.closest('[role=tab]');
+    if (tab) selectAvatarTab(tab);
+  });
+  tabs.addEventListener('keydown', event => {
+    const available = currentTabs();
+    const position = available.indexOf(event.target);
+    if (position < 0) return;
+    const last = available.length - 1;
+    const next = { ArrowLeft: position === 0 ? last : position - 1, ArrowRight: position === last ? 0 : position + 1, Home: 0, End: last }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    selectAvatarTab(available[next]);
+    available[next].focus();
+  });
+
+  // Nothing on this page works without its script, so say so when it does not arrive.
+  function noScript() {
+    document.querySelector('#empty').replaceChildren(Object.assign(document.createElement('b'), { textContent: 'Could not reach Nova' }), 'Start her, then reload this page.');
+    document.querySelector('#status').textContent = '';
+    document.querySelector('#connection').textContent = 'Not connected';
+  }
+</script>
+<script type="module" src="/avatar.js?v=11" onerror="noScript()"></script>
+</body>
+</html>

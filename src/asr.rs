@@ -45,6 +45,7 @@ pub struct WhisperEngine {
     threads: i32,
     initial_prompt: String,
     normalize_audio: bool,
+    model_path: String,
 }
 
 /// Scales quiet speech clips up to a clean peak before Whisper while leaving silence and loud speech untouched.
@@ -71,6 +72,7 @@ impl WhisperEngine {
             threads: cfg.threads,
             initial_prompt: cfg.initial_prompt.clone(),
             normalize_audio: cfg.normalize_audio,
+            model_path: cfg.model_path.clone(),
         })
     }
 }
@@ -109,7 +111,9 @@ impl Engine for WhisperEngine {
         // Cap output length by audio length: stops repetition loops ("Dawwwwwwk…").
         let secs = pcm.len() as f64 / RATE;
         p.set_max_tokens((secs * 6.0 + 10.0) as i32);
-        self.state.full(p, pcm).map_err(|e| anyhow!("whisper: {e}"))?;
+        let ran = self.state.full(p, pcm);
+        crate::usage::Call::heard(&self.model_path, secs, ran.is_ok());
+        ran.map_err(|e| anyhow!("whisper: {e}"))?;
         let (mut text, mut no_speech, mut psum, mut pn) = (String::new(), 0f32, 0f32, 0u32);
         for seg in self.state.as_iter() {
             text.push_str(&seg.to_str_lossy().map_err(|e| anyhow!("{e}"))?);
@@ -146,7 +150,9 @@ impl WhisperEngine {
         p.set_print_timestamps(false);
         p.set_suppress_blank(true);
         p.set_suppress_nst(true);
-        self.state.full(p, audio).map_err(|e| anyhow!("whisper: {e}"))?;
+        let ran = self.state.full(p, audio);
+        crate::usage::Call::heard(&self.model_path, audio.len() as f64 / RATE, ran.is_ok());
+        ran.map_err(|e| anyhow!("whisper: {e}"))?;
         let mut text = String::new();
         for seg in self.state.as_iter() {
             text.push_str(&seg.to_str_lossy().map_err(|e| anyhow!("{e}"))?);
@@ -171,6 +177,9 @@ pub fn clean(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Average word probability above which a clip is good enough to learn a voice from.
+const CLEAR_WORDS: f32 = 0.7;
+
 struct Job {
     audio: Vec<f32>,
     beam: i32,
@@ -184,6 +193,41 @@ struct Timing {
     asr_s: f64,
 }
 
+pub(crate) fn remote_speaker(service: &str, voices: Option<&crate::call_voices::CallVoices>, since: Option<std::time::Instant>) -> crate::speaker_id::SpeakerTag {
+    let tag = match service {
+        "discord" => crate::speaker_id::SpeakerTag::discord_guest(),
+        _ => crate::speaker_id::SpeakerTag::mumble_guest(),
+    };
+    match (voices, since) {
+        (Some(voices), Some(since)) => voices.name_speaker(tag, since),
+        _ => tag,
+    }
+}
+
+/// A way for a page to have one recorded sentence written down by the same Whisper that hears
+/// the microphone. Empty until a session runs.
+#[derive(Clone, Default)]
+pub struct Ear(Arc<Mutex<Option<(std::sync::mpsc::Sender<Job>, i32)>>>);
+
+/// Whisper reads 30 seconds at a time.
+pub const EAR_MAX_S: f64 = 30.0;
+
+impl Ear {
+    pub fn ready(&self) -> bool { self.0.lock().unwrap().is_some() }
+
+    /// Text of 16 kHz mono audio, empty when nobody spoke in it.
+    pub async fn write_down(&self, audio: Vec<f32>) -> Result<String> {
+        let secs = audio.len() as f64 / RATE;
+        if secs > EAR_MAX_S { return Err(anyhow!("the recording is longer than {EAR_MAX_S} seconds")); }
+        // Whisper invents words for silence, so silence never reaches it.
+        let level = audio.chunks(1600).map(|c| (c.iter().map(|x| x * x).sum::<f32>() / c.len() as f32).sqrt()).fold(0.0f32, f32::max);
+        if secs < MIN_AUDIO_S || level < 0.004 { return Ok(String::new()); }
+        let Some((jobs, beam)) = self.0.lock().unwrap().clone() else { return Err(anyhow!("speech recognition is not running")) };
+        let (result, _) = Transcriber::submit(&jobs, audio, beam).await.map_err(|_| anyhow!("speech recognition stopped"))?;
+        Ok(result?.text)
+    }
+}
+
 /// Owns the Whisper worker thread and the partial/final logic.
 pub struct Transcriber {
     jobs: std::sync::mpsc::Sender<Job>,
@@ -194,6 +238,10 @@ pub struct Transcriber {
     final_beam: i32,
     bus: Bus,
     speaker_registry: Option<Arc<crate::speaker_id::SpeakerRegistry>>,
+    call_voices: Option<Arc<crate::call_voices::CallVoices>>,
+    /// When the current utterance began, to find who was talking during it.
+    voice_started: Option<std::time::Instant>,
+    input_gate: Option<crate::mute::MuteGate>,
 }
 
 impl Transcriber {
@@ -226,12 +274,25 @@ impl Transcriber {
             final_beam: cfg.final_beam_size,
             bus,
             speaker_registry: None,
+            call_voices: None,
+            voice_started: None,
+            input_gate: None,
         }
     }
 
     pub fn set_speaker_registry(&mut self, reg: Arc<crate::speaker_id::SpeakerRegistry>) {
         self.speaker_registry = Some(reg);
     }
+
+    pub fn set_call_voices(&mut self, voices: Arc<crate::call_voices::CallVoices>) {
+        self.call_voices = Some(voices);
+    }
+
+    pub fn lend(&self, ear: &Ear) { *ear.0.lock().unwrap() = Some((self.jobs.clone(), self.final_beam)); }
+
+    pub fn set_input_gate(&mut self, gate: crate::mute::MuteGate) { self.input_gate = Some(gate); }
+
+    fn generation(&self) -> Option<u64> { self.input_gate.as_ref().map(|g| g.snapshot().generation) }
 
     fn submit(jobs: &std::sync::mpsc::Sender<Job>, audio: Vec<f32>, beam: i32) -> oneshot::Receiver<(Result<Transcript>, Timing)> {
         let (reply, rx) = oneshot::channel();
@@ -241,7 +302,24 @@ impl Transcriber {
 
     /// Starts publishing partial text for utterance `uid`. `audio` is the growing utterance.
     pub fn voice_start(&mut self, uid: u64, audio: Arc<Mutex<Vec<f32>>>) {
+        self.voice_start_remote(uid, audio, false)
+    }
+
+    pub fn voice_start_remote(&mut self, uid: u64, audio: Arc<Mutex<Vec<f32>>>, remote: bool) {
+        self.voice_start_service(uid, audio, remote.then(|| "mumble".to_string()))
+    }
+
+    pub fn voice_start_service(&mut self, uid: u64, audio: Arc<Mutex<Vec<f32>>>, service: Option<String>) {
+        self.voice_start_guarded(uid, audio, service, self.generation());
+    }
+
+    pub fn voice_start_guarded(&mut self, uid: u64, audio: Arc<Mutex<Vec<f32>>>, service: Option<String>, generation: Option<u64>) {
         self.stop_partials();
+        // Speech is noticed a little after it starts.
+        let started = std::time::Instant::now().checked_sub(Duration::from_millis(500));
+        self.voice_started = started;
+        let voices = self.call_voices.clone();
+        let gate = self.input_gate.clone();
         let (jobs, busy, finished, bus, interval) =
             (self.jobs.clone(), self.busy.clone(), self.finished_uid.clone(), self.bus.clone(), self.interval);
         self.partial = Some(tokio::spawn(async move {
@@ -250,6 +328,7 @@ impl Transcriber {
             tick.tick().await;
             loop {
                 tick.tick().await;
+                if !gate_permits(gate.as_ref(), generation) { return; }
                 if busy.load(Ordering::SeqCst) {
                     continue; // skip a tick rather than queue up stale work
                 }
@@ -259,16 +338,22 @@ impl Transcriber {
                 }
                 let audio_s = snapshot.len() as f64 / RATE;
                 let Ok((result, t)) = Self::submit(&jobs, snapshot, 1).await else { return };
+                if !gate_permits(gate.as_ref(), generation) { return; }
                 match result.map(|t| t.text) {
                     Ok(text) if !text.is_empty() && text != last && finished.load(Ordering::SeqCst) < uid => {
                         last = text.clone();
-                        bus.publish(Event::new(PARTIAL_TEXT, json!({
+                        let mut payload = json!({
                             "utterance_id": uid, "text": text,
                             "audio_s": round3(audio_s), "asr_s": round3(t.asr_s),
-                        })));
+                        });
+                        if let Some(service) = service.as_deref() {
+                            payload["speaker"] = json!(remote_speaker(service, voices.as_deref(), started));
+                        }
+                        if let Some(generation) = generation { payload["mute_generation"] = json!(generation); }
+                        publish_guarded(&bus, gate.as_ref(), generation, Event::new(PARTIAL_TEXT, payload));
                     }
                     Ok(_) => {}
-                    Err(e) => bus.publish(Event::new(ERROR, json!({"where": "asr.partial", "message": e.to_string()}))),
+                    Err(e) => publish_guarded(&bus, gate.as_ref(), generation, Event::new(ERROR, json!({"where": "asr.partial", "message": e.to_string()}))),
                 }
             }
         }));
@@ -276,6 +361,18 @@ impl Transcriber {
 
     /// Stops partials and transcribes the full utterance. Returns when FINAL_TEXT is published.
     pub fn voice_end(&mut self, uid: u64, audio: Vec<f32>) -> JoinHandle<()> {
+        self.voice_end_remote(uid, audio, false)
+    }
+
+    pub fn voice_end_remote(&mut self, uid: u64, audio: Vec<f32>, remote: bool) -> JoinHandle<()> {
+        self.voice_end_service(uid, audio, remote.then(|| "mumble".to_string()))
+    }
+
+    pub fn voice_end_service(&mut self, uid: u64, audio: Vec<f32>, service: Option<String>) -> JoinHandle<()> {
+        self.voice_end_guarded(uid, audio, service, self.generation())
+    }
+
+    pub fn voice_end_guarded(&mut self, uid: u64, audio: Vec<f32>, service: Option<String>, generation: Option<u64>) -> JoinHandle<()> {
         self.stop_partials();
         self.finished_uid.fetch_max(uid, Ordering::SeqCst);
         let (jobs, bus, beam, reg) = (
@@ -284,14 +381,25 @@ impl Transcriber {
             self.final_beam,
             self.speaker_registry.clone(),
         );
+        let gate = self.input_gate.clone();
+        // Look now: by the time the text is ready someone else may be talking.
+        let started = self.voice_started.take();
+        let caller = service.as_deref().map(|s| remote_speaker(s, self.call_voices.as_deref(), started));
         tokio::spawn(async move {
+            if !gate_permits(gate.as_ref(), generation) { return; }
             let audio_s = audio.len() as f64 / RATE;
             if audio_s < MIN_AUDIO_S {
-                bus.publish(Event::new(VOICE_DISCARD, json!({"utterance_id": uid, "reason": "short"})));
+                let mut payload = json!({"utterance_id": uid, "reason": "short"});
+                if let Some(generation) = generation { payload["mute_generation"] = json!(generation); }
+                publish_guarded(&bus, gate.as_ref(), generation, Event::new(VOICE_DISCARD, payload));
                 return;
             }
             let pcm_for_id = reg.as_ref().map(|_| audio.clone());
+            let learner = reg.clone();
             let id_fut = async move {
+                if let Some(caller) = caller {
+                    return Some((caller, None));
+                }
                 if let (Some(r), Some(pcm)) = (reg, pcm_for_id) {
                     tokio::task::spawn_blocking(move || r.identify_mic(&pcm))
                         .await
@@ -301,6 +409,7 @@ impl Transcriber {
                 }
             };
             let (asr_res, spk_res) = tokio::join!(Self::submit(&jobs, audio, beam), id_fut);
+            if !gate_permits(gate.as_ref(), generation) { return; }
             let Ok((result, t)) = asr_res else { return };
             match result {
                 Ok(tr) if !tr.text.is_empty() => {
@@ -314,16 +423,23 @@ impl Transcriber {
                         "rtf": round3(t.asr_s / audio_s),
                         "beam": beam,
                     });
-                    if let Some((tag, auto_enrolled)) = spk_res {
+                    if let Some((tag, heard)) = spk_res {
                         payload["speaker"] = json!(tag);
-                        if let Some(prof) = auto_enrolled {
-                            payload["auto_enrolled"] = json!(prof);
+                        let learned = heard.zip(learner).and_then(|(h, r)| r.learn(h, tr.avg_token_prob >= CLEAR_WORDS));
+                        if let Some(prof) = learned {
+                            // The voiceprint itself stays out of the event log.
+                            payload["auto_enrolled"] = json!({"id": prof.id, "samples": prof.samples});
                         }
                     }
-                    bus.publish(Event::new(FINAL_TEXT, payload));
+                    if let Some(generation) = generation { payload["mute_generation"] = json!(generation); }
+                    publish_guarded(&bus, gate.as_ref(), generation, Event::new(FINAL_TEXT, payload));
                 }
-                Ok(_) => bus.publish(Event::new(VOICE_DISCARD, json!({"utterance_id": uid, "reason": "empty"}))),
-                Err(e) => bus.publish(Event::new(ERROR, json!({"where": "asr.final", "message": e.to_string()}))),
+                Ok(_) => {
+                    let mut payload = json!({"utterance_id": uid, "reason": "empty"});
+                    if let Some(generation) = generation { payload["mute_generation"] = json!(generation); }
+                    publish_guarded(&bus, gate.as_ref(), generation, Event::new(VOICE_DISCARD, payload));
+                },
+                Err(e) => publish_guarded(&bus, gate.as_ref(), generation, Event::new(ERROR, json!({"where": "asr.final", "message": e.to_string()}))),
             }
         })
     }
@@ -338,6 +454,22 @@ impl Transcriber {
         if let Some(h) = self.partial.take() {
             h.abort();
         }
+    }
+}
+
+fn gate_permits(gate: Option<&crate::mute::MuteGate>, generation: Option<u64>) -> bool {
+    match (gate, generation) {
+        (Some(gate), Some(generation)) => gate.permits(generation),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn publish_guarded(bus: &Bus, gate: Option<&crate::mute::MuteGate>, generation: Option<u64>, event: Event) {
+    match (gate, generation) {
+        (Some(gate), Some(generation)) => { gate.if_permitted(generation, || bus.publish(event)); }
+        (None, None) => bus.publish(event),
+        _ => {}
     }
 }
 
@@ -378,6 +510,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_final_is_invalidated_by_rapid_mute_unmute() {
+        struct Delayed {
+            started: Option<std::sync::mpsc::Sender<()>>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+        impl Engine for Delayed {
+            fn transcribe(&mut self, _: &[f32], _: i32) -> Result<Transcript> {
+                if let Some(started) = self.started.take() {
+                    started.send(()).unwrap();
+                    self.resume.recv().unwrap();
+                }
+                Ok(Transcript::text("speech"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::mute::MuteStore::open(dir.path().join("mutes.json")).unwrap();
+        let gate = store.input_gate(crate::mute::MuteRoute::MumbleInput).unwrap();
+        let bus = Bus::new();
+        let mut rx = bus.subscribe();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let mut transcriber = Transcriber::new(Delayed { started: Some(started_tx), resume: resume_rx }, &cfg(), bus);
+        transcriber.set_input_gate(gate.clone());
+        let stale = transcriber.voice_end_guarded(1, vec![0.1; 16_000], Some("mumble".into()), Some(0));
+        tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(move || started_rx.recv())).await.unwrap().unwrap().unwrap();
+        store.set(crate::mute::MuteRoute::MumbleInput, true).unwrap();
+        store.set(crate::mute::MuteRoute::MumbleInput, false).unwrap();
+        resume_tx.send(()).unwrap();
+        stale.await.unwrap();
+        assert!(drain(&mut rx).iter().all(|e| e.kind != FINAL_TEXT));
+        transcriber.voice_end_guarded(2, vec![0.1; 16_000], Some("mumble".into()), Some(2)).await.unwrap();
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, FINAL_TEXT);
+        assert_eq!(events[0].data["mute_generation"], 2);
+        assert_eq!(events[0].data["speaker"]["channel"], "mumble");
+    }
+
+    #[tokio::test]
     async fn partials_then_one_final() {
         let bus = Bus::new();
         let mut rx = bus.subscribe();
@@ -399,6 +570,18 @@ mod tests {
         let fin = ev.last().unwrap();
         assert_eq!(fin.data["audio_s"], 2.0);
         assert!(fin.data["rtf"].as_f64().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_page_can_have_a_sentence_written_down() {
+        let ear = Ear::default();
+        assert!(ear.write_down(vec![0.2; 16000]).await.is_err());
+        let t = Transcriber::new(Fake, &cfg(), Bus::new());
+        t.lend(&ear);
+        assert!(ear.ready());
+        assert!(!ear.write_down(vec![0.2; 16000]).await.unwrap().is_empty());
+        assert_eq!(ear.write_down(vec![0.0; 16000]).await.unwrap(), "", "silence is not sent to Whisper");
+        assert!(ear.write_down(vec![0.2; 16000 * 31]).await.is_err());
     }
 
     #[tokio::test]

@@ -92,6 +92,19 @@ pub struct UiConfig {
     pub port: u16,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmartTurnConfig {
+    pub enabled: bool,
+    pub model_path: String,
+}
+
+impl Default for SmartTurnConfig {
+    fn default() -> Self {
+        Self { enabled: true, model_path: "models/smart-turn-v3.2-cpu.onnx".into() }
+    }
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self { port: 8765 }
@@ -123,9 +136,14 @@ impl Default for AuditConfig {
 pub struct Config {
     pub audio: AudioConfig,
     pub vad: VadConfig,
+    pub smart_turn: SmartTurnConfig,
+    pub reactions: crate::reactions::ReactionConfig,
+    pub emotes: crate::emotes::EmoteConfig,
     pub asr: AsrConfig,
     pub ui: UiConfig,
     pub llm: crate::llm::LlmConfig,
+    /// More models to choose from on the console.
+    pub brains: Vec<crate::llm::brains::BrainChoice>,
     pub brain: crate::brain::BrainConfig,
     pub mood: crate::persona::MoodConfig,
     pub computer: crate::computer::ComputerConfig,
@@ -136,6 +154,9 @@ pub struct Config {
     pub audit: AuditConfig,
     pub identity: crate::speaker_id::IdentityConfig,
     pub situation: crate::situation::SituationConfig,
+    /// Read leniently: a mistake here switches learning off, it does not keep Nova from starting.
+    #[serde(deserialize_with = "crate::evolve::lenient")]
+    pub evolve: crate::evolve::EvolveConfig,
 }
 
 pub fn load(path: &Path) -> Result<Config> {

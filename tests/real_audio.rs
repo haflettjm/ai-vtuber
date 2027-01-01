@@ -51,6 +51,8 @@ async fn silero_finds_exactly_one_utterance() {
             Some(Segment::Start) => kinds.push("start"),
             Some(Segment::End(_)) => kinds.push("end"),
             Some(Segment::Discard { .. }) => kinds.push("discard"),
+            // Only asks whether the turn is over; the end comes on its own.
+            Some(Segment::Pause { .. }) => {}
             None => {}
         }
     }

@@ -15,6 +15,8 @@ pub const VOICE_START: &str = "voice_start";
 pub const VOICE_END: &str = "voice_end";
 /// A clip that looked like speech but was noise (not transcribed).
 pub const VOICE_DISCARD: &str = "voice_discard";
+/// Laughter or cheering heard in the input: {kind, strength, speaker}.
+pub const REACTION: &str = "reaction";
 pub const PARTIAL_TEXT: &str = "partial_text";
 pub const FINAL_TEXT: &str = "final_text";
 pub const ERROR: &str = "error";
@@ -34,6 +36,8 @@ pub const LLM_ERROR: &str = "llm_error";
 pub const TURN_CANCEL: &str = "turn_cancel";
 pub const SPEECH_START: &str = "speech_start";
 pub const SPEECH_END: &str = "speech_end";
+/// Current playback mouth pose: {viseme, weight, rms}, including a final neutral frame.
+pub const SPEECH_VISEME: &str = "speech_viseme";
 pub const SPEECH_FILLER: &str = "speech_filler";
 pub const ECHO_DROPPED: &str = "echo_dropped";
 pub const EPISODE_SUMMARY: &str = "episode_summary";
@@ -41,8 +45,16 @@ pub const GOAL_UPDATE: &str = "goal_update";
 pub const OPINION_UPDATE: &str = "opinion_update";
 pub const COMPUTER_ACTION: &str = "computer_action";
 pub const AVATAR_STATE: &str = "avatar_state";
+/// A move of her own begins with what she says: {emote, thought_of_s}.
+pub const BODY_MOVE: &str = "body_move";
+pub const AVATAR_TUNING: &str = "avatar_tuning";
+pub const AVATAR_TELEMETRY: &str = "avatar_telemetry";
+pub const AVATAR_CHANGED: &str = "avatar_changed";
+pub const AVATAR_OPTIONS: &str = "avatar_options";
 pub const OPERATOR_DECISION: &str = "operator_decision";
 pub const SITUATION_CHANGE: &str = "situation_change";
+/// She was wrong about her own state and someone said so: {turn_id, thought, was, speaker}.
+pub const SELF_WRONG: &str = "self_wrong";
 pub const CHAT_MESSAGE: &str = "chat_message";
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);

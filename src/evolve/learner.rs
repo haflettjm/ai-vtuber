@@ -1,0 +1,486 @@
+//! Runs `run` inside Nova: when the owner clicks Learn now, or by itself while nobody talks with
+//! her. One run at a time. It gives way at once when someone speaks, and it only stages.
+
+use super::friction::{self, Mined};
+use super::motion;
+use super::run::{self, Evolver, Lessons, Report};
+use super::settings::{Reviewer, Settings};
+use super::store::{read, write_whole, Store};
+use super::replay::Spent;
+use crate::config::Config;
+use crate::embed::Embed;
+use crate::events::{Event, CHAT_MESSAGE, FINAL_TEXT, PARTIAL_TEXT, SPEECH_START, TYPED_TEXT, USER_TURN, VOICE_START};
+use crate::harness::CancelToken;
+use crate::memory::Memory;
+use anyhow::{bail, Result};
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::broadcast::{error::RecvError, Receiver};
+
+/// Replies per run, worst first.
+const LIMIT: usize = 3;
+const TICK: Duration = Duration::from_millis(100);
+/// A run that was told to stop is dropped after this long, whatever it is doing.
+const LAST_WORD: Duration = Duration::from_millis(500);
+const SAVE_EVERY: Duration = Duration::from_secs(5);
+const DAY: f64 = 24.0 * 3600.0;
+const FILE: &str = "learning-runs.json";
+
+type Ask = Box<dyn Fn() -> bool + Send + Sync>;
+/// What the owner thinks of her moves, and whether a stage is open to try others on.
+type Moves = Box<dyn Fn() -> (Vec<crate::moves::Judged>, bool) + Send + Sync>;
+type Make = Box<dyn Fn(Config) -> BoxFuture<'static, Result<Evolver>> + Send + Sync>;
+
+/// What is going on around her right now.
+pub struct Around {
+    /// Someone speaks, or she makes or speaks a reply.
+    pub busy: Ask,
+    pub in_call: Ask,
+    /// Someone here said they are under 18.
+    pub someone_young: Ask,
+}
+
+/// How long it has to be quiet, and how often she learns by herself.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// Before any run starts or goes on.
+    settle: Duration,
+    idle_after: Duration,
+    /// Instead of `idle_after` when nobody spoke since Nova started: the last session is over.
+    after_session: Duration,
+    every: f64,
+}
+
+impl Pace {
+    fn from_config(cfg: &Config) -> Self {
+        // A silly number in the config must not stop her from starting.
+        let least = |x: f64, or: f64| if x.is_finite() && (0.0..1e6).contains(&x) { x } else { or };
+        let settle = Duration::from_secs(60);
+        let idle_after = Duration::from_secs_f64(60.0 * least(cfg.evolve.idle_after_min, 20.0)).max(settle);
+        Self { settle, idle_after, after_session: idle_after.min(Duration::from_secs(180)), every: 3600.0 * least(cfg.evolve.idle_every_h, 6.0) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    Done,
+    /// By the owner.
+    Stopped,
+    /// Someone began to talk, so a run of her own ended.
+    Talk,
+    /// The tokens for today are used up.
+    Limit,
+    Failed,
+    /// Written at the start: Nova closed before the run ended.
+    #[default]
+    CutOff,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastRun {
+    /// Unix time.
+    pub started: f64,
+    pub ended: f64,
+    pub idle: bool,
+    pub how: End,
+    pub error: String,
+    pub looked_at: usize,
+    /// Body moves that were tried again.
+    pub moves: usize,
+    pub staged: usize,
+    pub notes: Vec<String>,
+    pub spent: Spent,
+}
+
+/// What has to outlive a restart.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Book {
+    last: Option<LastRun>,
+    /// Start and tokens of the runs of her own in the last day.
+    idle_runs: Vec<(f64, u64)>,
+    /// The newest friction that a finished run knew of.
+    upto: f64,
+    /// The newest opinion on a move that a finished run knew of, in milliseconds.
+    moves_upto: u64,
+    /// When the newest remark on an emote was made that a finished run knew of (Unix time).
+    emotes_upto: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase { Resting, Waiting, Running }
+
+struct Now {
+    phase: Phase,
+    idle: bool,
+    line: String,
+    started: f64,
+    staged: usize,
+    spent: Arc<Mutex<Spent>>,
+    /// Ends the run for good.
+    stop: CancelToken,
+    /// Interrupts what it does at the moment.
+    pause: CancelToken,
+}
+
+#[derive(Default)]
+struct Passed { report: Report, newest: f64, moves: Option<motion::Outcome>, moves_upto: u64, emotes: Option<motion::Outcome>, emotes_upto: f64 }
+
+struct Quiet {
+    /// Any sound or reply.
+    sound: Instant,
+    /// Someone said or typed something.
+    talk: Option<Instant>,
+    began: Instant,
+    /// Whether the logs were searched since the last talk.
+    searched: bool,
+}
+
+pub struct Learner {
+    cfg: Config,
+    runs: PathBuf,
+    around: Around,
+    pace: Pace,
+    make: Make,
+    moves: Moves,
+    /// How people take her emotes. Without a brain there is none.
+    emotes: std::sync::OnceLock<Arc<crate::emotes::Emotes>>,
+    settings: Mutex<(Settings, Option<String>)>,
+    now: Mutex<Now>,
+    quiet: Mutex<Quiet>,
+    book: Mutex<Book>,
+}
+
+fn unix_now() -> f64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
+
+/// The parts of Nova that a run works with. Without them the page still shows what is there.
+pub type Parts = Option<(Arc<dyn Embed>, Arc<Memory>)>;
+
+impl Learner {
+    pub fn new(cfg: &Config, runs: impl Into<PathBuf>, around: Around, parts: Parts) -> Arc<Self> {
+        let make: Make = Box::new(move |cfg| {
+            let parts = parts.clone();
+            Box::pin(async move {
+                let Some((embedder, memory)) = parts else { bail!("Nova's brain is off, so she cannot learn.") };
+                Evolver::from_config(&cfg, embedder, Lessons::Shared(memory)).await
+            })
+        });
+        Self::with(cfg, runs.into(), around, Pace::from_config(cfg), make, Box::new(|| (crate::moves::judged(), crate::stage::watched())))
+    }
+
+    fn with(cfg: &Config, runs: PathBuf, around: Around, pace: Pace, make: Make, moves: Moves) -> Arc<Self> {
+        let mut cfg = cfg.clone();
+        // In here nothing is applied without a click.
+        cfg.evolve.auto_apply = false;
+        let settings = Settings::load(&cfg);
+        if let Some(why) = &settings.1 { eprintln!("{why}"); }
+        let book = read(&Path::new(&cfg.evolve.dir).join(FILE)).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let at = Instant::now();
+        Arc::new(Self {
+            cfg, runs, around, pace, make, moves,
+            emotes: Default::default(),
+            settings: Mutex::new(settings),
+            now: Mutex::new(Now { phase: Phase::Resting, idle: false, line: String::new(), started: 0.0, staged: 0, spent: Arc::default(), stop: CancelToken::new(), pause: CancelToken::new() }),
+            quiet: Mutex::new(Quiet { sound: at, talk: None, began: at, searched: false }),
+            book: Mutex::new(book),
+        })
+    }
+
+    /// Lets her learn from how people take her emotes, too.
+    pub fn hear(&self, brain: &crate::brain::Brain) { let _ = self.emotes.set(brain.emotes()); }
+
+    pub fn store(&self) -> Store { Store::new(&self.cfg) }
+
+    pub fn config(&self) -> &Config { &self.cfg }
+
+    pub fn settings(&self) -> Settings { self.settings.lock().unwrap().0.clone() }
+
+    /// Keeps the choice of the owner. A run with a reviewer that is no longer chosen ends.
+    pub fn choose(&self, s: Settings) -> Result<Settings> {
+        let s = s.save(&self.cfg)?;
+        let was = std::mem::replace(&mut *self.settings.lock().unwrap(), (s.clone(), None)).0;
+        let same = (was.reviewer, &was.address, &was.model) == (s.reviewer, &s.address, &s.model);
+        let idle = self.now.lock().unwrap().idle;
+        if !same || (idle && !s.idle) { self.stop(); }
+        self.quiet.lock().unwrap().searched = false;
+        Ok(s)
+    }
+
+    pub fn status(&self) -> Value {
+        let (settings, warning) = self.settings.lock().unwrap().clone();
+        let (last, today) = {
+            let b = self.book.lock().unwrap();
+            (b.last.clone(), used_today(&b))
+        };
+        let n = self.now.lock().unwrap();
+        let spent = *n.spent.lock().unwrap();
+        json!({
+            "on": settings.reviewer != Reviewer::Off, "warning": warning, "phase": n.phase, "idle_run": n.idle, "line": n.line,
+            "started": n.started, "staged": n.staged, "tokens": spent.tokens(), "calls": spent.calls,
+            "last": last.filter(|_| n.phase == Phase::Resting),
+            "idle_tokens_today": today, "idle_tokens_most": self.cfg.evolve.idle_daily_tokens,
+        })
+    }
+
+    /// Learn now. A second click while a run is on does nothing.
+    pub fn start(self: &Arc<Self>) -> Result<()> { self.begin(false, None) }
+
+    /// Ends the run that is on, if any.
+    pub fn stop(&self) {
+        let n = self.now.lock().unwrap();
+        n.stop.cancel();
+        n.pause.cancel();
+    }
+
+    fn begin(self: &Arc<Self>, idle: bool, mined: Option<Mined>) -> Result<()> {
+        if self.settings().reviewer == Reviewer::Off { bail!("Choose first which model reviews her past replies. You find that under Settings."); }
+        let stop = CancelToken::new();
+        {
+            let mut n = self.now.lock().unwrap();
+            if n.phase != Phase::Resting { return Ok(()); }
+            *n = Now {
+                phase: Phase::Waiting, idle, line: String::new(), started: unix_now(), staged: 0, spent: Arc::default(),
+                stop: stop.clone(), pause: CancelToken::new(),
+            };
+        }
+        tokio::spawn(self.clone().work(idle, mined, stop));
+        Ok(())
+    }
+
+    /// Nobody speaks and nothing is said, for `settle`.
+    fn is_quiet(&self) -> bool { !(self.around.busy)() && self.quiet.lock().unwrap().sound.elapsed() >= self.pace.settle }
+
+    /// Whether a run of her own may go on right now.
+    fn may_idle(&self) -> bool { self.is_quiet() && !(self.around.in_call)() && !(self.around.someone_young)() }
+
+    async fn work(self: Arc<Self>, idle: bool, mut mined: Option<Mined>, stop: CancelToken) {
+        let started = self.now.lock().unwrap().started;
+        let spent = self.now.lock().unwrap().spent.clone();
+        let mut last = LastRun { started, idle, ..Default::default() };
+        if idle { self.book.lock().unwrap().idle_runs.push((started, 0)); }
+        self.save(&last);
+        let quiet = || if idle { self.may_idle() } else { self.is_quiet() };
+        let (how, error) = loop {
+            while !quiet() && !stop.is_cancelled() {
+                if idle { break; }
+                self.now.lock().unwrap().phase = Phase::Waiting;
+                tokio::select! { _ = tokio::time::sleep(TICK) => {} _ = stop.cancelled() => {} }
+            }
+            if stop.is_cancelled() { break (End::Stopped, String::new()); }
+            let pause = CancelToken::new();
+            {
+                let mut n = self.now.lock().unwrap();
+                n.pause = pause.clone();
+                n.phase = Phase::Running;
+                n.line = "Looking for replies that went wrong".into();
+            }
+            // Someone may have spoken, or clicked Stop, before `pause` was in place.
+            if !quiet() || stop.is_cancelled() { pause.cancel(); }
+            let result = {
+                let pass = self.pass(idle, LIMIT.saturating_sub(last.looked_at), mined.take(), &spent, &pause);
+                tokio::pin!(pass);
+                let late = async { pause.cancelled().await; tokio::time::sleep(LAST_WORD).await };
+                tokio::pin!(late);
+                loop {
+                    tokio::select! {
+                        r = &mut pass => break Some(r),
+                        _ = &mut late => break None,
+                        _ = tokio::time::sleep(SAVE_EVERY) => { last.spent = *spent.lock().unwrap(); self.save(&last); }
+                    }
+                }
+            };
+            last.staged = self.now.lock().unwrap().staged;
+            let Passed { report, newest, moves, moves_upto, emotes, emotes_upto } = match result {
+                Some(Ok(r)) => r,
+                Some(Err(e)) if !pause.is_cancelled() => break (End::Failed, format!("{e:#}")),
+                _ => Passed { report: Report { cancelled: true, ..Default::default() }, ..Default::default() },
+            };
+            last.looked_at += report.outcomes.len();
+            last.staged += report.staged().count();
+            last.notes.extend(report.outcomes.iter().map(|o| o.note.clone()));
+            if let Some(m) = moves {
+                last.moves += m.looked_at;
+                last.staged += m.staged.is_some() as usize;
+                last.notes.push(m.note);
+            }
+            if let Some(m) = emotes {
+                last.staged += m.staged.is_some() as usize;
+                last.notes.push(m.note);
+            }
+            if emotes_upto > 0.0 {
+                let mut b = self.book.lock().unwrap();
+                b.emotes_upto = b.emotes_upto.max(emotes_upto);
+            }
+            if moves_upto > 0 {
+                let mut b = self.book.lock().unwrap();
+                b.moves_upto = b.moves_upto.max(moves_upto);
+            }
+            self.now.lock().unwrap().staged = last.staged;
+            if stop.is_cancelled() { break (End::Stopped, String::new()); }
+            if let Some(o) = report.outcomes.last().filter(|_| !report.cancelled && !report.out_of_tokens && report.outcomes.iter().all(|o| o.failed)) {
+                break (End::Failed, o.note.clone());
+            }
+            // Asked to stop just as it finished: it is finished.
+            if report.cancelled {
+                if idle { break (End::Talk, String::new()); }
+                if last.looked_at < LIMIT || self.new_moves().is_some() || self.new_emotes().is_some() { continue; }
+            }
+            let mut b = self.book.lock().unwrap();
+            b.upto = b.upto.max(newest);
+            break (if report.out_of_tokens { End::Limit } else { End::Done }, String::new());
+        };
+        (last.how, last.error, last.ended, last.spent) = (how, error, unix_now(), *spent.lock().unwrap());
+        self.save(&last);
+        let mut n = self.now.lock().unwrap();
+        n.phase = Phase::Resting;
+        n.line.clear();
+    }
+
+    /// One go at it: first what she said, then how she moved.
+    async fn pass(&self, idle: bool, limit: usize, mined: Option<Mined>, spent: &Arc<Mutex<Spent>>, pause: &CancelToken) -> Result<Passed> {
+        let mined = match mined { Some(m) => m, None => self.mine().await? };
+        let newest = mined.entries.iter().map(|e| e.wall).fold(0.0, f64::max);
+        let mut cfg = self.cfg.clone();
+        cfg.evolve = self.settings().apply(&cfg);
+        let evolver = (self.make)(cfg).await?;
+        let left = self.cfg.evolve.idle_daily_tokens.saturating_sub(used_today(&self.book.lock().unwrap())).max(1);
+        let opts = run::Options { limit, max_tokens: if idle { left } else { 0 }, spent: spent.clone(), again: false, about_moves: self.about_moves() };
+        let tell = |line: &str| self.now.lock().unwrap().line = line.into();
+        let report = if limit > 0 { evolver.run(mined, &opts, pause, &tell).await? } else { Report::default() };
+        let mut done = Passed { report, newest, ..Default::default() };
+        if let Some(findings) = self.new_emotes().filter(|_| !done.report.cancelled && !done.report.out_of_tokens) {
+            match evolver.improve_emotes(&findings, &opts, pause, &tell).await {
+                Ok(m) => (done.emotes, done.emotes_upto) = (Some(m), findings.iter().map(|f| f.newest).fold(0.0, f64::max)),
+                Err(_) if pause.is_cancelled() => done.report.cancelled = true,
+                Err(e) => {
+                    let tokens = spent.lock().unwrap().tokens();
+                    done.report.out_of_tokens = opts.max_tokens > 0 && tokens >= opts.max_tokens;
+                    done.emotes = Some(motion::Outcome { note: format!("Emotes: it did not work: {e:#}"), failed: true, ..Default::default() });
+                }
+            }
+        }
+        let Some((judged, stage)) = self.new_moves().filter(|_| !done.report.cancelled && !done.report.out_of_tokens) else { return Ok(done) };
+        if !stage {
+            // Without a stage nothing can be animated, so they wait for the next run.
+            if !idle { done.moves = Some(motion::Outcome { note: "Moves: there are moves you liked or did not like, but she can only try out others while her stage is open. Open it, then let her learn again.".into(), ..Default::default() }); }
+            return Ok(done);
+        }
+        match evolver.improve_motion(&judged, &opts, pause, &tell).await {
+            Ok(m) => (done.moves, done.moves_upto) = (Some(m), judged.iter().map(|j| j.newest()).max().unwrap_or(0)),
+            Err(_) if pause.is_cancelled() => done.report.cancelled = true,
+            Err(e) => {
+                let tokens = spent.lock().unwrap().tokens();
+                done.report.out_of_tokens = opts.max_tokens > 0 && tokens >= opts.max_tokens;
+                done.moves = Some(motion::Outcome { note: format!("Moves: it did not work: {e:#}"), failed: true, ..Default::default() });
+            }
+        }
+        Ok(done)
+    }
+
+    /// Opinions on her moves that no run knew of, with all older ones, and whether a stage is open.
+    fn new_moves(&self) -> Option<(Vec<crate::moves::Judged>, bool)> {
+        let (judged, stage) = (self.moves)();
+        motion::has_new(&judged, self.book.lock().unwrap().moves_upto).then_some((judged, stage))
+    }
+
+    /// What the owner said about her gestures and faces, when some of it is new.
+    fn new_emotes(&self) -> Option<Vec<crate::emotes::Finding>> {
+        let all: Vec<_> = self.emotes.get()?.findings().into_iter().filter(|f| f.cue().is_some()).collect();
+        let upto = self.book.lock().unwrap().emotes_upto;
+        all.iter().any(|f| f.newest > upto).then_some(all)
+    }
+
+    fn about_moves(&self) -> Vec<String> {
+        self.emotes.get().map_or(vec![], |e| e.findings().iter().filter(|f| f.cue().is_none()).take(4).map(|f| f.sentence()).collect())
+    }
+
+    /// Reads the session logs. That can take a while, so it is done on the side.
+    async fn mine(&self) -> Result<Mined> {
+        let (runs, mood, voice_match) = (self.runs.clone(), self.cfg.mood.clone(), self.cfg.identity.match_threshold);
+        let on = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || on.block_on(friction::mine(&runs, None, &friction::Options { min_strength: 0.0, mood, voice_match }))).await?
+    }
+
+    fn save(&self, last: &LastRun) {
+        let mut b = self.book.lock().unwrap();
+        if last.idle && let Some(r) = b.idle_runs.last_mut() { r.1 = last.spent.tokens(); }
+        b.idle_runs.retain(|r| unix_now() - r.0 < DAY.max(self.pace.every));
+        b.last = Some(last.clone());
+        let dir = Path::new(&self.cfg.evolve.dir);
+        let written = std::fs::create_dir_all(dir).map_err(Into::into).and_then(|_| write_whole(&dir.join(FILE), &serde_json::to_string(&*b)?, 0o600));
+        if let Err(e) = written { eprintln!("Could not note down the learning run: {e:#}"); }
+    }
+
+    /// Follows what happens around her, for as long as the session lasts.
+    pub async fn watch(self: Arc<Self>, mut events: Receiver<Event>) {
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let (sound, talk) = tokio::select! {
+                _ = tick.tick() => ((self.around.busy)(), false),
+                e = events.recv() => match e {
+                    Ok(e) => match e.kind.as_str() {
+                        // A cough stops a run too, but only words count as talk.
+                        VOICE_START | PARTIAL_TEXT | SPEECH_START => (true, false),
+                        FINAL_TEXT | TYPED_TEXT | USER_TURN | CHAT_MESSAGE => (true, true),
+                        _ => continue,
+                    },
+                    Err(RecvError::Lagged(_)) => (true, false),
+                    Err(RecvError::Closed) => return self.stop(),
+                }
+            };
+            {
+                let mut q = self.quiet.lock().unwrap();
+                if sound { q.sound = Instant::now(); }
+                if talk { q.talk = Some(Instant::now()); q.searched = false; }
+            }
+            {
+                let n = self.now.lock().unwrap();
+                if n.phase != Phase::Resting && (sound || (n.idle && !self.may_idle())) { n.pause.cancel(); }
+            }
+            if !sound && self.is_due() { self.clone().look(); }
+        }
+    }
+
+    /// Whether it is time to look for new friction. It costs no tokens to be asked.
+    fn is_due(&self) -> bool {
+        if !self.settings().idle || self.now.lock().unwrap().phase != Phase::Resting { return false; }
+        {
+            let q = self.quiet.lock().unwrap();
+            let long_enough = q.talk.map_or(q.began.elapsed() >= self.pace.after_session, |t| t.elapsed() >= self.pace.idle_after);
+            if q.searched || !long_enough { return false; }
+        }
+        let b = self.book.lock().unwrap();
+        let most = self.cfg.evolve.idle_daily_tokens;
+        // With little left it would only begin something it cannot finish.
+        b.idle_runs.iter().all(|r| unix_now() - r.0 >= self.pace.every) && most > 0 && used_today(&b) < most - most / 5 && { drop(b); self.may_idle() }
+    }
+
+    fn look(self: Arc<Self>) {
+        self.quiet.lock().unwrap().searched = true;
+        tokio::spawn(async move {
+            let found = self.mine().await;
+            let upto = self.book.lock().unwrap().upto;
+            match found {
+                Ok(m) if (run::has_new_friction(&m, &self.store().seen(), upto) || self.new_moves().is_some_and(|(_, stage)| stage) || self.new_emotes().is_some()) && self.may_idle() && self.settings().idle => {
+                    if let Err(e) = self.begin(true, Some(m)) { eprintln!("Could not start to learn: {e:#}"); }
+                }
+                // Someone came back in the meantime: look again after the talk.
+                Ok(_) => if !self.may_idle() { self.quiet.lock().unwrap().searched = false; },
+                Err(e) => eprintln!("Could not look for replies that went wrong: {e:#}"),
+            }
+        });
+    }
+}
+
+fn used_today(b: &Book) -> u64 { b.idle_runs.iter().filter(|r| unix_now() - r.0 < DAY).map(|r| r.1).sum() }
+
+#[cfg(test)]
+mod tests;

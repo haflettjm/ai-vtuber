@@ -1,0 +1,266 @@
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { UIMessage } from 'ai';
+import { IconMicrophone, IconMicrophoneOff, IconVolume, IconVolumeOff } from '@tabler/icons-react';
+import { ConversationView } from './ConversationView';
+import { PerformanceView, type PerformanceEntry } from './PerformanceView';
+import { createStudioEvents } from '../../src/ui/studio-events.js';
+import { createHistory } from '../../src/ui/history.js';
+import { pages } from '../../src/ui/nav.js';
+import './styles.css';
+import './shell.css';
+
+type View = 'conversation' | 'performance' | 'avatar' | 'controls';
+type Route = 'local' | 'mumble' | 'discord';
+type Mutes = Partial<Record<`${Route}_input` | `${Route}_output` | 'deafened', boolean>>;
+type Past = { busy: boolean; failed: string; more: boolean };
+type Message = { key: number; role: 'user' | 'assistant' | 'system'; eventType: string; source: string; author: string | null; text: string; stage?: string | null; wall: number | null };
+const filters = [['all', 'All'], ['mic', 'Local mic'], ['typed', 'Typed'], ['mumble', 'Mumble'], ['discord', 'Discord'], ['chat', 'TikTok and chat'], ['unknown', 'Other']] as const;
+const names: Record<View, string> = { conversation: 'Conversation', performance: 'Performance', avatar: 'Avatar studio', controls: 'Session controls' };
+
+async function post(path: string, body?: unknown) {
+  const result = await fetch(path, { method: 'POST', headers: { 'x-vtuber': '1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }).catch(() => { throw new Error('Could not reach Nova.'); });
+  if (!result.ok) {
+    const why = String((await result.json().catch(() => null))?.error || `Nova refused that (${result.status})`);
+    throw new Error(why[0].toUpperCase() + why.slice(1) + (/[.!?]$/.test(why) ? '' : '.'));
+  }
+  return result;
+}
+
+const navGlyphs: Record<View, string> = { conversation: '✉︎', performance: '∿', avatar: '✦', controls: '⚙︎' };
+const navLabels: Record<View, string> = { conversation: 'Conversation', performance: 'Performance', avatar: 'Avatar', controls: 'Session' };
+const hashes: Record<View, string> = { conversation: 'conversation', performance: 'performance', avatar: 'avatar', controls: 'session' };
+/** The view that the address asks for, so that other pages can link to it. */
+const viewFromHash = () => (Object.keys(hashes) as View[]).find(id => `#${hashes[id]}` === location.hash) ?? 'conversation';
+const places: Record<Route, string> = { local: 'Local mic', mumble: 'Mumble call', discord: 'Discord call' };
+const sourceName = (source: string) => filters.find(([id]) => id === source)?.[1] ?? 'Other';
+/** The time, with the day when it was not today. */
+function when(wall: number | null) {
+  if (!wall) return '';
+  const at = new Date(wall * 1000), today = at.toDateString() === new Date().toDateString();
+  return at.toLocaleString([], { ...(today ? {} : { day: 'numeric', month: 'short' }), hour: '2-digit', minute: '2-digit' });
+}
+/** The same words as in the console, with the technical part after them. */
+function problem({ text, stage, eventType }: Message) {
+  const what = eventType === 'error' ? 'Something went wrong.' : /tcp connect|Connection refused/.test(text) ? 'Nova cannot answer: her AI model is switched off.'
+    : stage === 'speaker' ? 'Nova could not think of a reply.' : 'Nova had a problem in the background.';
+  return `**Problem:** ${what}\n\n\`${text.replaceAll('`', "'")}\``;
+}
+/** What is wrong with her brain or her voice, or nothing. */
+function trouble(status: { ok?: boolean; brain?: string; voice?: string }) {
+  if (status.ok === false) return `Nova cannot reply. ${(status.brain ?? '').replace(/^brain( off)?: /, '')}`;
+  if (!status.voice?.startsWith('voice off')) return '';
+  const why = status.voice.replace(/^voice off:? ?/, '');
+  return `Nova cannot speak, only write. ${why === '(disabled)' ? 'Her voice is turned off in config.toml.' : why}`;
+}
+function App() {
+  const events = useMemo(() => createStudioEvents(), []);
+  const [view, setView] = useState<View>(viewFromHash);
+  const [avatarLoaded, setAvatarLoaded] = useState(false);
+  const [avatarReady, setAvatarReady] = useState(false);
+  const [avatarSlow, setAvatarSlow] = useState(false);
+  const [avatarEpoch, setAvatarEpoch] = useState(0);
+  const [profileRect, setProfileRect] = useState<{left: number; top: number; width: number; height: number} | null>(null);
+  const [filter, setFilter] = useState('all');
+  const [logFilter, setLogFilter] = useState<'all' | 'avatar' | 'voice'>('all');
+  const [performanceTab, setPerformanceTab] = useState<'events' | 'usage'>('events');
+  const [version, setVersion] = useState(0);
+  const [connected, setConnected] = useState(false);
+  const [activity, setActivity] = useState('Connecting');
+  const activityState = useRef({ listening: false, thinking: false, speaking: false });
+  const avatarFrame = useRef<HTMLIFrameElement>(null);
+  const profileSlot = useRef<HTMLDivElement>(null);
+  const [mutes, setMutes] = useState<Mutes>({});
+  const [route, setRoute] = useState<Route>('local');
+  const [routeKnown, setRouteKnown] = useState(false);
+  const [error, setError] = useState('');
+  const [wrong, setWrong] = useState(''); // What she cannot do now, from /status.
+  const [lost, setLost] = useState(false);
+  const [thinking, setThinking] = useState(false);
+  const [past, setPast] = useState<Past>({ busy: true, failed: '', more: false });
+  const history = useMemo(() => createHistory(events.past(() => setVersion(v => v + 1), setPast)), [events]);
+  const changing = useRef(false);
+  const [soundBusy, setSoundBusy] = useState(false);
+
+  async function refreshMutes() {
+    try { const r = await fetch('/mutes'); if (!r.ok) throw new Error('Mute state unavailable'); const now = await r.json(); if (!changing.current) setMutes(now); }
+    catch { setMutes({}); }
+    // The buttons are for the source in use, as in the console: a call turns the local mic off.
+    try {
+      const [mumble, discord] = await Promise.all(['mumble', 'discord'].map(async id => { const r = await fetch(`/integrations/${id}`); return r.ok ? String((await r.json()).state) : 'none'; }));
+      if (mumble === 'connected' || mumble === 'waiting') setRoute('mumble');
+      else if (discord === 'connected') setRoute('discord');
+      else if (mumble !== 'restarting' && discord !== 'restarting') setRoute('local');
+      setRouteKnown(true);
+    } catch { /* Keep the last one until Nova answers. */ }
+  }
+  async function refreshStatus() {
+    try { const r = await fetch('/status'); if (r.ok) setWrong(trouble(await r.json())); } catch { /* The lost connection has its own message. */ }
+  }
+  useEffect(() => {
+    void refreshMutes(); void refreshStatus(); void history.sync();
+    const timer = window.setInterval(() => void refreshMutes(), 3000);
+    const slowTimer = window.setInterval(() => void refreshStatus(), 10000);
+    const onFocus = () => void refreshMutes();
+    window.addEventListener('focus', onFocus);
+    const stream = new EventSource('/events');
+    stream.onopen = () => { activityState.current = { listening: false, thinking: false, speaking: false }; setConnected(true); setLost(false); setError(''); setThinking(false); setActivity('Idle'); void refreshMutes(); void refreshStatus(); void history.sync(); };
+    stream.onerror = () => { activityState.current = { listening: false, thinking: false, speaking: false }; setConnected(false); setLost(true); setThinking(false); setActivity('Disconnected'); };
+    stream.onmessage = ({ data }) => {
+      try {
+        const event = JSON.parse(data);
+        const result = events.ingest(event);
+        if (result.message || result.log) setVersion(v => v + 1);
+        if (['reply', 'speech_end', 'turn_cancel', 'llm_error'].includes(event.type) && !event.data?.filler) history.soon(); // Turns are saved around now.
+        const state = activityState.current;
+        if (event.type === 'voice_start') state.listening = true;
+        if (['voice_end', 'voice_discard', 'final_text'].includes(event.type)) state.listening = false;
+        if (event.type === 'user_turn') state.thinking = true;
+        if (event.type === 'speech_start') { state.speaking = true; if (!event.data?.filler) state.thinking = false; } // Some lines come without a reply event.
+        if (event.type === 'speech_end') state.speaking = false;
+        if (event.type === 'reply') state.thinking = false;
+        if (['turn_cancel', 'error', 'llm_error'].includes(event.type)) { state.thinking = false; state.speaking = false; }
+        setActivity(state.speaking ? 'Speaking' : state.thinking ? 'Thinking' : state.listening ? 'Listening' : 'Idle');
+        setThinking(state.thinking);
+      } catch { /* Ignore malformed events without interrupting the stream. */ }
+    };
+    return () => { stream.close(); window.clearInterval(timer); window.clearInterval(slowTimer); window.removeEventListener('focus', onFocus); };
+  }, [events, history]);
+  useEffect(() => { void refreshMutes(); }, [view]);
+  useEffect(() => {
+    const follow = () => setView(viewFromHash());
+    window.addEventListener('hashchange', follow);
+    return () => window.removeEventListener('hashchange', follow);
+  }, []);
+  const open = (next: View) => { setView(next); if (viewFromHash() !== next) location.hash = hashes[next]; };
+  useLayoutEffect(() => {
+    if (view !== 'conversation' || !profileSlot.current) { setProfileRect(null); return; }
+    const slot = profileSlot.current;
+    const measure = () => {
+      const r = slot.getBoundingClientRect();
+      setProfileRect(old => old && old.left === r.left && old.top === r.top && old.width === r.width && old.height === r.height ? old : { left: r.left, top: r.top, width: r.width, height: r.height });
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(slot);
+    const header = document.querySelector('.topbar');
+    if (header) observer.observe(header);
+    window.addEventListener('resize', measure); window.addEventListener('scroll', measure, true); measure();
+    return () => { observer.disconnect(); window.removeEventListener('resize', measure); window.removeEventListener('scroll', measure, true); };
+  }, [view, error, wrong, lost]);
+  const profileMode = view === 'conversation';
+  const stageVisible = view === 'avatar' || view === 'performance' || (profileMode && !!profileRect);
+  useEffect(() => { if (stageVisible) setAvatarLoaded(true); }, [stageVisible]);
+  useEffect(() => {
+    avatarFrame.current?.contentWindow?.postMessage({ type: 'nova-stage-visibility', active: stageVisible, compact: view !== 'avatar' }, location.origin);
+  }, [view, stageVisible, avatarLoaded]);
+  useEffect(() => {
+    if (!avatarLoaded || !stageVisible || avatarReady) return;
+    let elapsed = 0;
+    const check = () => {
+      try {
+        const outer = avatarFrame.current?.contentDocument;
+        const nested = outer?.querySelector<HTMLIFrameElement>('iframe[title="Nova on her stage"]');
+        const stage = nested?.contentWindow;
+        const nova = (stage as (Window & { nova?: { vrmEngine?: { currentVRM?: unknown } } }) | null)?.nova;
+        const fallback = nested?.contentDocument;
+        const old = nested ? fallback : outer;
+        const empty = old?.querySelector<HTMLElement>('#empty');
+        const canvas = old?.querySelector<HTMLCanvasElement>('canvas');
+        if (nova?.vrmEngine?.currentVRM || (empty?.hidden && canvas && !canvas.hidden)) {
+          setAvatarReady(true); setAvatarSlow(false); return;
+        }
+      } catch { /* The frame may be navigating; retry on the next poll. */ }
+      elapsed += 500;
+      if (elapsed >= 30000) setAvatarSlow(true);
+    };
+    check();
+    const timer = window.setInterval(check, 500);
+    return () => window.clearInterval(timer);
+  }, [avatarLoaded, stageVisible, avatarReady, avatarEpoch]);
+  function retryAvatar() {
+    setAvatarReady(false); setAvatarSlow(false); setAvatarEpoch(n => n + 1);
+    try { avatarFrame.current?.contentWindow?.location.reload(); } catch { setAvatarSlow(true); }
+  }
+  const known = routeKnown && mutes.deafened !== undefined;
+  const hears = !(mutes.deafened || mutes[`${route}_input`]);
+  const speaks = !(mutes.local_output || mutes[`${route}_output`]); // local_output is her voice everywhere.
+  /** Mutes the source in use. Turning a side on again lifts everything that kept it off. */
+  async function toggle(side: 'input' | 'output', on: boolean) {
+    if (changing.current) return;
+    changing.current = true;
+    setSoundBusy(true);
+    const own = `${route}_${side}` as keyof Mutes, all: keyof Mutes = side === 'input' ? 'deafened' : 'local_output';
+    try {
+      let now = mutes;
+      for (const key of on ? [...new Set([all, own])].filter(k => mutes[k]) : [own]) now = await (await post('/mutes', { route: key, muted: !on })).json();
+      setMutes(now); setError('');
+    } catch (reason) { setMutes({}); setError(`Could not change the mute. ${(reason as Error).message}`); }
+    finally { changing.current = false; setSoundBusy(false); }
+  }
+  async function interrupt() {
+    try { await post('/interrupt'); setError(''); } catch (reason) { setError(`Could not interrupt. ${(reason as Error).message}`); }
+  }
+  async function send({ content }: { content: string }) {
+    if (!content.trim()) return;
+    if (content.trim().length > 2000) { setError('Not sent. It is longer than 2000 characters.'); throw new Error('too long'); }
+    try { await post('/say', { text: content }); setError(''); }
+    catch (err) { setError(`Not sent. ${(err as Error).message}`); throw err; }
+  }
+  const messages = useMemo<UIMessage[]>(() => (events.messages(filter) as Message[]).map(message => ({
+    id: `m${message.key}`, role: message.role === 'system' ? 'assistant' : message.role,
+    parts: [{ type: 'text', text: message.role === 'system' ? problem(message)
+      : message.role === 'user' ? `${[message.source === 'typed' ? 'You' : message.author || 'Someone', sourceName(message.source), when(message.wall)].filter(Boolean).join(' · ')}\n${message.text}` : message.text }],
+  })), [events, filter, version]);
+  const entries = useMemo(() => events.logs() as PerformanceEntry[], [events, version]);
+  const status = thinking ? 'submitted' : 'ready';
+
+  return <div className="app-shell">
+    <aside className="rail">
+      <div className="brand-mark" aria-label="Nova" role="img">N</div>
+      <nav aria-label="Studio views">{(Object.keys(names) as View[]).map(item => <button key={item} type="button" className={view === item ? 'nav-item active' : 'nav-item'} aria-current={view === item ? 'page' : undefined} aria-label={names[item]} title={names[item]} onClick={() => open(item)}>
+        <span className="nav-glyph" aria-hidden="true">{navGlyphs[item]}</span><span className="nav-label">{navLabels[item]}</span>
+      </button>)}
+        {pages.map(page => <a key={page.id} className="nav-item" href={page.href} aria-label={page.about} title={page.about} {...(page.away && { target: '_blank', rel: 'noopener' })}>
+          <span className="nav-glyph" aria-hidden="true">{page.glyph}</span><span className="nav-label">{page.name}</span>
+        </a>)}</nav>
+    </aside>
+    <main className="workspace" data-view={view}>
+      <header className="topbar">
+        <h1>{names[view]}</h1>
+        <div className="top-controls">
+          <span className="live-pill"><span className={connected ? 'status-orb online' : 'status-orb'} />{activity}</span>
+          {view !== 'controls' && <>
+            <button className={hears ? 'control' : 'control muted'} disabled={!known || soundBusy} aria-pressed={known && !hears} aria-label="Hearing mute" title={`Hearing ${!known ? 'unknown' : hears ? 'on' : 'off'} · ${places[route]}`} onClick={() => void toggle('input', !hears)}>
+              {hears ? <IconMicrophone className="ui-icon" aria-hidden="true" size={17} /> : <IconMicrophoneOff className="ui-icon" aria-hidden="true" size={17} />}<span>Hearing</span>
+            </button>
+            <button className={speaks ? 'control' : 'control muted'} disabled={!known || soundBusy} aria-pressed={known && !speaks} aria-label="Mute Nova’s voice" title={`Voice ${!known ? 'unknown' : speaks ? 'on' : 'off'}`} onClick={() => void toggle('output', !speaks)}>
+              {speaks ? <IconVolume className="ui-icon" aria-hidden="true" size={17} /> : <IconVolumeOff className="ui-icon" aria-hidden="true" size={17} />}<span>Voice</span>
+            </button>
+            <button className="control interrupt" aria-label="Stop Nova" title="Interrupt Nova" onClick={() => void interrupt()}><span className="stop-glyph" aria-hidden="true">■</span><span>Stop</span></button>
+          </>}
+          {view === 'controls' && <a className="control console-link" href="/console" target="_blank" rel="noreferrer">Console <span aria-hidden="true">↗</span></a>}
+        </div>
+      </header>
+      <div className="notices" role="alert">
+        {/* The console in Session controls shows the same notices, with buttons. */}
+        {view !== 'controls' && (lost ? <div className="error-banner">Connection lost. Reconnecting…</div> : wrong && <div className="error-banner">{wrong}</div>)}
+        {error && <div className="error-banner">{error}<button type="button" className="control" aria-label="Dismiss error" onClick={() => setError('')}>×</button></div>}
+      </div>
+      <div className="conversation-layout" hidden={view !== 'conversation'}>
+        <ConversationView sources={filters} source={filter} onSource={setFilter} messages={messages} status={status} busy={past.busy} failed={past.failed} connected={!lost} onRetry={() => void history.retry()} onSend={send} onStop={() => void interrupt()} />
+        <aside className="context-panel">
+          <div ref={profileSlot} className="orbit" role="img" aria-label="Live selected avatar preview" />
+          <div className="companion-actions">
+            <span className="companion-route">{routeKnown ? places[route] : 'Checking input'}</span>
+            <button type="button" className="primary-link" onClick={() => open('avatar')}>Avatar <span aria-hidden="true">↗</span></button>
+          </div>
+        </aside>
+      </div>
+      {view === 'performance' && <PerformanceView entries={entries} tab={performanceTab} onTabChange={setPerformanceTab} filter={logFilter} onFilterChange={setLogFilter} />}
+      <section key="avatar-stage" className={profileMode ? 'embedded-panel avatar-stage avatar-profile' : view === 'performance' ? 'embedded-panel avatar-stage avatar-mini' : 'embedded-panel avatar-stage'} hidden={!stageVisible} style={profileMode && profileRect ? { left: profileRect.left, top: profileRect.top, width: profileRect.width, height: profileRect.height } : undefined}>{!avatarReady && <div role="status" aria-live="polite" style={{position:"absolute",top:12,left:"50%",transform:"translateX(-50%)",width:"max-content",maxWidth:"calc(100% - 12px)",zIndex:6,padding:"8px 12px",borderRadius:10,background:"rgba(13,13,15,.92)",color:"#f8fafc",fontSize:12,pointerEvents:"auto"}}>{avatarSlow ? <>The avatar is taking long to load. <button type="button" onClick={retryAvatar} style={{textDecoration:"underline",marginLeft:4}}>Try again</button></> : "Loading avatar"}</div>}<div className="panel-heading stage-heading">{view === 'performance' ? <h2>Live avatar</h2> : <a className="external-link" href="/avatar" target="_blank" rel="noreferrer">Open avatar <span aria-hidden="true">↗</span></a>}</div>{avatarLoaded && <iframe ref={avatarFrame} title="Nova avatar studio" aria-hidden={profileMode || undefined} tabIndex={view === 'avatar' ? 0 : -1} src="/avatar?cam=half" onLoad={() => { setAvatarReady(false); setAvatarSlow(false); setAvatarEpoch(n => n + 1); avatarFrame.current?.contentWindow?.postMessage({ type: 'nova-stage-visibility', active: stageVisible, compact: view !== 'avatar' }, location.origin); }} />}</section>
+      {view === 'controls' && <section key="controls" className="embedded-panel session-panel" aria-label="Session settings"><iframe title="Nova session controls" src="/console?embed=studio" /></section>}
+    </main>
+  </div>;
+}
+
+createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>);

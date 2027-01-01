@@ -1,0 +1,22 @@
+[package]
+name = "project-nova-desktop"
+version = "0.1.0"
+description = "Nova on your desktop"
+license = "MIT"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.11.3", features = ["custom-protocol", "tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+gtk = "0.18"
+webkit2gtk = { version = "2.0", features = ["v2_24"] }
+
+[profile.release]
+strip = true
+lto = "thin"
