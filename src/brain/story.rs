@@ -2,15 +2,18 @@
 use super::*;
 use crate::story::Job;
 
-/// How long nobody may have talked before an entry is written, and before work that can wait.
+/// This long it must be quiet before an entry is written, and before work that can wait.
 const PAUSE: Duration = Duration::from_millis(1500);
 const QUIET: Duration = Duration::from_secs(10);
+/// How often it looks whether someone talks.
 const CHECK: Duration = Duration::from_millis(250);
 /// The diary and the story are looked at this often when nothing happens.
 const LOOK: Duration = Duration::from_secs(10);
+/// The wait after the first failure. It doubles with each further one, up to the longest.
 const RETRY: Duration = Duration::from_secs(60);
 const RETRY_MAX: Duration = Duration::from_secs(3600);
 
+/// `failures` in a row, 1 or more.
 fn retry_after(failures: u32) -> Duration {
     RETRY.saturating_mul(1 << failures.saturating_sub(1).min(6)).min(RETRY_MAX)
 }
@@ -21,6 +24,7 @@ impl Brain {
         self.active_turn.lock().unwrap().is_some() && !self.speaking_audio.load(Ordering::Relaxed)
     }
 
+    /// A person speaks, or a turn of hers is on.
     fn someone_talks(&self) -> bool { *self.mic_busy.borrow() || self.is_turn_active() }
 
     /// How many turns to send as history: also those without a diary entry yet, or they would be

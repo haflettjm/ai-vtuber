@@ -1,3 +1,5 @@
+//! Tests for one whole round of learning.
+
 use super::*;
 use crate::embed::FakeEmbed;
 use crate::evolve::friction::{Entry, Kind, Who};

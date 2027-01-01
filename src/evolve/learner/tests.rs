@@ -1,3 +1,5 @@
+//! Tests for the learner that runs in the background.
+
 use super::*;
 use crate::embed::FakeEmbed;
 use crate::events::Bus;

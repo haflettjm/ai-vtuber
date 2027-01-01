@@ -1,7 +1,8 @@
-//! Hears laughter, cheering and sighs in the call audio with CED-tiny, a small AudioSet tagger
-//! (https://huggingface.co/mispeech/ced-tiny, Apache-2.0). It runs on its own thread behind a
-//! short queue, so speech to text never waits for it. It listens to the whole input, not to
-//! utterances: laughter often has no words and never becomes one.
+//! Hears laughter and cheering in the live audio with CED-tiny, a small AudioSet tagger
+//! (<https://huggingface.co/mispeech/ced-tiny>, Apache-2.0). Sighs are scored too, but not
+//! reported. It runs on its own thread behind a short queue, so speech to text never waits for it.
+//! It listens to the whole input, not to utterances: laughter often has no words and never becomes
+//! one.
 use crate::events::{Bus, Event, REACTION};
 use crate::mute::MuteGate;
 use crate::speaker_id::SpeakerTag;
@@ -28,10 +29,13 @@ const HER_LINE: Duration = Duration::from_secs(5);
 /// Older reactions are no longer worth a mention.
 const FRESH: Duration = Duration::from_secs(30);
 
+/// The `[reactions]` section of config.toml.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReactionConfig {
+    /// Off: nothing is loaded.
     pub enabled: bool,
+    /// The CED-tiny model in ONNX format. Without the file reactions are off.
     pub model_path: String,
     /// How sure the model must be (0..1) before a sound counts.
     pub min_score: f32,
@@ -56,11 +60,13 @@ pub struct Scores {
     pub sigh: f32,
 }
 
+/// The sound model, on the CPU.
 pub struct Tagger {
     session: Session,
 }
 
 impl Tagger {
+    /// Fails when the file is missing or is not an ONNX model.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let session = Session::builder()?
@@ -197,6 +203,7 @@ struct Room {
 pub struct Audience(Mutex<Room>);
 
 impl Audience {
+    /// Her voice began to play. Forgets the reactions to the line before.
     pub fn nova_started(&self) {
         *self.0.lock().unwrap() = Room { speaking: true, ..Default::default() };
     }
@@ -208,6 +215,7 @@ impl Audience {
         room.stopped = heard.then_some(now);
     }
 
+    /// Someone spoke words. A laugh after that is no longer about her line.
     pub fn someone_talked(&self) {
         let mut room = self.0.lock().unwrap();
         room.talked_over |= !room.speaking;

@@ -1,5 +1,6 @@
 //! Which model reviews her past replies, and whether she learns by herself. The owner picks it on
-//! the /learning page and it is kept with the proposals. Until then [evolve] in the config counts.
+//! the /learning page and it is kept with the proposals. Until then `[evolve]` in the config
+//! counts.
 
 use super::store::{read, write_whole};
 use super::{helper_config, place, EvolveConfig};
@@ -11,31 +12,36 @@ use std::path::{Path, PathBuf};
 
 const FILE: &str = "learning-settings.json";
 
+/// Who reviews her replies. With `Off` she does not learn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reviewer {
     #[default]
     Off,
-    /// The one she talks with, from [llm].
+    /// The one she talks with, from `[llm]`.
     Service,
     /// A model on this computer.
     Local,
 }
 
+/// What the owner chose on the page.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub reviewer: Reviewer,
     /// Address and name of the model on this computer. Kept while another reviewer is chosen.
     #[serde(default)]
     pub address: String,
+    /// As the server names it.
     #[serde(default)]
     pub model: String,
+    /// Learn by herself while nobody talks with her.
     #[serde(default)]
     pub idle: bool,
 }
 
 fn path(cfg: &Config) -> PathBuf { Path::new(&cfg.evolve.dir).join(FILE) }
 
+/// The same host and port. False when one of them cannot be read.
 fn same_place(a: &str, b: &str) -> bool { matches!((place(a), place(b)), (Ok(a), Ok(b)) if a == b) }
 
 /// "127.0.0.1:8080" is enough; the rest is always the same.
@@ -46,6 +52,7 @@ fn full_address(typed: &str) -> String {
 }
 
 impl Settings {
+    /// What the config says, as if the owner had chosen it.
     fn from_config(cfg: &Config) -> Self {
         let e = &cfg.evolve;
         if e.model.trim().is_empty() { return Self { address: e.base_url.clone(), ..Default::default() }; }
@@ -63,7 +70,8 @@ impl Settings {
         }
     }
 
-    /// Checks the choice and keeps it. Nothing is asked of the model.
+    /// Checks the choice, tidies the address and keeps it in a file that only this user can read.
+    /// Nothing is asked of the model. The error is meant for the page.
     pub fn save(mut self, cfg: &Config) -> Result<Self> {
         self.model = self.model.trim().into();
         self.address = if self.address.trim().is_empty() { String::new() } else { full_address(&self.address) };
@@ -81,7 +89,7 @@ impl Settings {
         Ok(self)
     }
 
-    /// [evolve] with the choice in it.
+    /// `[evolve]` with the choice in it.
     pub fn apply(&self, cfg: &Config) -> EvolveConfig {
         let was = &cfg.evolve;
         let (base_url, model) = match self.reviewer {

@@ -13,14 +13,20 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The file beside the memory database that holds the key of the chosen model.
 const FILE: &str = "brain-choice";
+/// The key of the model in `[llm]`.
 const FIRST: &str = "main";
+/// How long the server of a model has to answer before the switch is refused.
 const PATIENCE: Duration = Duration::from_secs(8);
+/// The choices of the running program, for the console and for new moves.
 static NOW: Mutex<Option<Arc<Brains>>> = Mutex::new(None);
 
+/// One model that can be chosen: an entry of `[[brains]]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BrainChoice {
+    /// The name used in files and requests. `main` is taken by `[llm]`.
     pub key: String,
     /// Name on the console.
     pub label: String,
@@ -31,12 +37,15 @@ pub struct BrainChoice {
     pub llm: LlmConfig,
 }
 
+/// All models and which one is in use.
 pub struct Brains {
     list: Vec<BrainChoice>,
+    /// The place in `list` of the model in use.
     at: AtomicUsize,
     file: PathBuf,
 }
 
+/// The host name alone, without any user name or key in the address.
 fn host(url: &str) -> String { reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default() }
 
 impl Brains {
@@ -63,10 +72,13 @@ impl Brains {
     /// Makes these the choices the console shows.
     pub fn share(self: &Arc<Self>) { *NOW.lock().unwrap() = Some(self.clone()); }
 
+    /// The choices of the running program. `None` in tools and tests, where nothing is shared.
     pub fn shared() -> Option<Arc<Self>> { NOW.lock().unwrap().clone() }
 
+    /// Every choice. The first is the one from `[llm]`.
     pub fn list(&self) -> &[BrainChoice] { &self.list }
 
+    /// The model in use.
     pub fn now(&self) -> &BrainChoice { &self.list[self.at.load(Relaxed)] }
 
     /// One client per model, each with the settings of `job`. Calls go to the chosen one.
@@ -94,6 +106,7 @@ impl Brains {
 /// The settings of the model she talks with now.
 pub fn talking(first: &LlmConfig) -> LlmConfig { Brains::shared().map_or_else(|| first.clone(), |b| b.now().llm.clone()) }
 
+/// The `Llm` that [`Brains::client`] hands out. It picks the model at the start of every call.
 /// Every method of `Llm` must be passed on here, also those with a default.
 struct Switched { brains: Arc<Brains>, each: Vec<Arc<dyn Llm>> }
 

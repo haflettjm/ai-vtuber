@@ -1,5 +1,6 @@
 //! Re-runs saved utterance WAVs through Silero and Whisper at several input gains.
-//! Used to tune `audio.gain` from real recordings.
+//! Shows what more input gain would do for a quiet recording. It can also enroll the owner's voice
+//! from files and time the speaker and face models.
 //!
 //!     cargo run --release --bin probe -- runs/<session>/*.wav --gains 1,2,4,8
 

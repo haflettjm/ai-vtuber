@@ -4,6 +4,7 @@
 use super::*;
 use crate::talk::{self, Guest, Pace, Store, Topic};
 
+/// The key in the database under which what she keeps of this is saved.
 const STATE: &str = "talk";
 /// Published when she left out something she had said before. Data: `text`, `proactive`.
 pub const REPEAT_CUT: &str = "repeat_cut";
@@ -12,11 +13,14 @@ pub const REPLY_LATE: &str = "reply_late";
 /// Someone else talked this recently: no time for questions about a person.
 const MID_TALK: Duration = Duration::from_secs(20);
 
+/// The part that lives only as long as this session.
 #[derive(Default)]
 struct Live {
     /// Loaded on first use.
     store: Option<Store>,
+    /// How often she brought something up without an answer.
     unanswered: u32,
+    /// Someone asked her to be quiet until then.
     hush_until: Option<Instant>,
     /// What was said around her, with who said it. Only for the last minutes.
     heard: VecDeque<(Instant, String, String)>,
@@ -28,20 +32,26 @@ struct Live {
     /// When the reply in progress was started, and how long it waited for silence.
     started: Option<Instant>,
     floor_wait: Duration,
+    /// What was said while a reply waited that was dropped for it.
     late: Option<String>,
 }
 
+/// What she knows of the flow of the talk. One in each brain.
 #[derive(Default)]
 pub(super) struct Talk {
     live: Mutex<Live>,
+    /// Lets only one task read the saved part.
     loading: tokio::sync::Mutex<()>,
 }
 
 /// What she says on her own.
+// `Resume`: what she was cut off in. `Intent`: something the thinker put on the board. `Topic`: one
+// of her own topics.
 pub(super) enum OwnIdea { Resume(InterruptedSpeech), Intent(String), Topic(Topic) }
 
 impl Talk {
-    /// A line of a person in the room, meant for her or not.
+    /// A line of a person in the room, meant for her or not. `hush` is how long she keeps quiet
+    /// when the line asks for it.
     pub(super) fn heard(&self, name: &str, text: &str, hush: Duration) {
         let mut s = self.live.lock().unwrap();
         match talk::wants_quiet(text) {
@@ -54,6 +64,7 @@ impl Talk {
         while s.heard.len() > 200 || s.heard.front().is_some_and(|h| h.0.elapsed() > Duration::from_secs(900)) { s.heard.pop_front(); }
     }
 
+    /// Who was heard in this time, by name in lower case.
     fn voices(&self, within: Duration) -> std::collections::HashSet<String> {
         self.live.lock().unwrap().heard.iter().filter(|h| h.0.elapsed() < within).map(|h| h.1.to_lowercase()).collect()
     }
@@ -61,13 +72,16 @@ impl Talk {
     /// Someone talks with her, so what she brought up was not ignored.
     pub(super) fn answered(&self) { self.live.lock().unwrap().unanswered = 0; }
 
+    /// A new reply starts.
     pub(super) fn begin(&self, resuming: bool) {
         let mut s = self.live.lock().unwrap();
         (s.answering, s.resuming, s.started, s.floor_wait, s.late) = (None, resuming, Some(Instant::now()), Duration::ZERO, None);
     }
 
+    /// See [`Self::begin`].
     pub(super) fn resuming(&self) -> bool { self.live.lock().unwrap().resuming }
 
+    /// Seconds that the reply in progress has waited for silence.
     pub(super) fn floor_wait_s(&self) -> f64 { self.live.lock().unwrap().floor_wait.as_secs_f64() }
 
     /// What people said while the last reply waited, when that reply was dropped for it.
@@ -83,8 +97,10 @@ impl Talk {
 impl Brain {
     fn talk_cfg(&self) -> &talk::TalkConfig { &self.cfg.talk }
 
+    /// Seconds until a topic may come up again.
     fn topic_rest_s(&self) -> f64 { self.cfg.talk.topic_rest_days.max(0.0) * 86_400.0 }
 
+    /// Reads the saved part, once. After an error the next call tries again.
     async fn load_talk(&self) {
         let _one = self.talk.loading.lock().await;
         if self.talk.live.lock().unwrap().store.is_some() { return; }
@@ -107,6 +123,7 @@ impl Brain {
         if let Err(e) = self.mem.set_state(STATE, &json).await { self.error("talk", &e); }
     }
 
+    /// How long she keeps quiet when someone asks for it.
     pub(super) fn hush(&self) -> Duration { Duration::from_secs_f64(self.talk_cfg().hush_min.max(0.0) * 60.0) }
 
     // ---------- a reply ----------
@@ -141,6 +158,7 @@ impl Brain {
         if out.is_empty() { out } else { format!("\n## Your own last lines\n{out}") }
     }
 
+    /// Several people talked in the last minute or so.
     fn crowded(&self) -> bool {
         let c = self.talk_cfg();
         self.talk.voices(Duration::from_secs_f64(c.busy_window_s.max(0.0))).len() >= c.busy_voices.max(1)
@@ -202,6 +220,7 @@ impl Brain {
         true
     }
 
+    /// Tells the log what was left out.
     pub(super) fn publish_cut(&self, cut: &[String], proactive: bool) {
         if !cut.is_empty() { self.bus.publish(Event::new(REPEAT_CUT, json!({ "text": cut.join(" "), "proactive": proactive }))); }
     }
@@ -325,6 +344,7 @@ impl Brain {
             && self.talk.live.lock().unwrap().store.as_ref().is_some_and(|s| s.topics.is_empty())
     }
 
+    /// Takes new topics from the thinker.
     pub(super) async fn stock_topics(&self, new: Vec<Topic>) {
         if new.is_empty() || self.young.here(wall()) { return; }
         let rest = self.topic_rest_s();
@@ -377,6 +397,7 @@ pub(super) fn late_prompt(since: &str) -> String {
     format!("(Your answer took a while, and the talk went on:\n{since}\nJoin in where it is now. Pick up the older question only if it still matters.)")
 }
 
+/// Added to the instructions of the thinker when she has few topics left.
 pub(super) const TOPICS_ASK: &str = "\n- topics: 3 things she could bring up some other time when it is quiet, as `{\"kind\":\"take|debate|question|callback\",\"what\":\"...\",\"who\":\"\"}`. \
 What she thinks and why, or what she wonders, in 8 to 30 words, not the line itself. Take them from her interests, her opinions and what people here told her; no two alike. \
 who is one person's name when it is only for them. She has no internet: no news, nothing she would have read or seen. No private people as the subject, nothing private or sensitive. Put them in the JSON as \"topics\":[].";

@@ -8,19 +8,29 @@ const MIN_LAG: usize = 36; // ~444 Hz ceiling
 const MAX_LAG: usize = 213; // ~75 Hz floor
 const VOICING_THRESHOLD: f32 = 0.6;
 
+/// How a clip was spoken, apart from the words.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProsodyStats {
+    /// Loudness in dBFS, from -96 to 0.
     pub rms_db: f32,
+    /// Middle pitch in hertz, 75 to 450. None without a clear voice.
     pub f0_hz: Option<f32>,
+    /// Distance between low and high pitch, in semitones.
     pub pitch_span_st: f32,
+    /// Share of quiet frames, 0 to 1.
     pub pause_ratio: f32,
+    /// Words per minute, counted over the whole clip.
     pub wpm: f32,
+    /// "quiet", "normal" or "loud".
     pub energy_label: &'static str,
+    /// "flat", "normal" or "expressive".
     pub pitch_label: &'static str,
+    /// "slow", "normal" or "fast".
     pub rate_label: &'static str,
 }
 
 impl ProsodyStats {
+    /// The same as a short tag for a prompt.
     pub fn header_tag(&self) -> String {
         format!(
             "<user_tone energy={} pitch={} rate={}/>",
@@ -29,6 +39,7 @@ impl ProsodyStats {
     }
 }
 
+/// Measures a clip of 16 kHz mono audio. `word_count` comes from the transcript.
 pub fn analyze(samples_16k: &[f32], word_count: usize) -> ProsodyStats {
     let rms_db = frame_rms_db(samples_16k);
     let wpm = compute_wpm(samples_16k.len(), word_count);
@@ -83,6 +94,7 @@ fn frame_rms_db(samples: &[f32]) -> f32 {
     (20.0 * rms.log10()).max(MIN_DB)
 }
 
+// Pitch from the delay at which the sound repeats itself.
 fn estimate_frame_f0(frame: &[f32]) -> Option<f32> {
     if frame.len() <= MAX_LAG {
         return None;

@@ -18,9 +18,11 @@ use serde_json::{json, Map, Value};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
+// Everything for the open stage pages. A page that falls 1024 messages behind misses some.
 static TAP: LazyLock<broadcast::Sender<Arc<str>>> = LazyLock::new(|| broadcast::channel(1024).0);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// Sends a message to every open stage page. `t` in it says what it is.
 pub(crate) fn send(message: Value) {
     // Nobody listening is normal: the stage page is not open.
     let _ = TAP.send(message.to_string().into());
@@ -34,12 +36,14 @@ pub(crate) fn watched() -> bool { TAP.receiver_count() > 0 }
 
 /// One spoken line. Dropping it before `finish` tells the stage that the line was cut off.
 pub(crate) struct Line {
+    /// The id in the messages about this line.
     pub id: u64,
     started: bool,
     finished: bool,
 }
 
 impl Line {
+    /// A new id; nothing is sent yet.
     pub fn new() -> Self {
         Self { id: NEXT.fetch_add(1, Ordering::Relaxed), started: false, finished: false }
     }
@@ -52,6 +56,7 @@ impl Line {
         }
     }
 
+    /// The line was spoken to its end, so dropping it sends nothing.
     pub fn finish(&mut self) {
         self.finished = true;
     }
@@ -65,6 +70,8 @@ impl Drop for Line {
     }
 }
 
+/// A piece of sound for a line: 16 bit little endian mono at `rate` samples per second. Does
+/// nothing while no page is open.
 pub(crate) fn pcm(id: u64, rate: u32, sound: &[u8]) {
     if !sound.is_empty() && TAP.receiver_count() > 0 {
         send(json!({ "t": "pcm", "id": id, "rate": rate, "pcm": encode(sound) }));
@@ -93,6 +100,7 @@ fn setting_ok(key: &str, v: &Value) -> bool {
     }
 }
 
+/// A request from the avatar controls on the console.
 #[derive(serde::Deserialize)]
 pub(crate) struct Control {
     /// Settings that stay: scene, time, shot, light, wind, gaze and turn.
@@ -103,6 +111,7 @@ pub(crate) struct Control {
     act: Map<String, Value>,
 }
 
+/// The settings of the stage that are in use.
 pub(crate) fn look() -> Value {
     Value::Object(LOOK.lock().unwrap().clone())
 }
@@ -130,10 +139,12 @@ pub(crate) fn control(c: Control) -> Result<Value, String> {
     Ok(now)
 }
 
+/// All sound of this line has been sent. It may still be playing.
 pub(crate) fn end(id: u64) {
     send(json!({ "t": "end", "id": id }));
 }
 
+/// The messages for one page, as server-sent events.
 pub(crate) async fn voice() -> Sse<impl Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
     let lines = BroadcastStream::new(TAP.subscribe())
         .filter_map(|m| async move { m.ok().map(|m| Ok(SseEvent::default().data(&*m))) });
@@ -190,6 +201,7 @@ fn kind(path: &Path) -> &'static str {
     }
 }
 
+// The file for an address, or None when it could lead out of the stage's folder.
 fn locate(root: &Path, url_path: &str) -> Option<PathBuf> {
     let relative = Path::new(url_path.trim_start_matches('/'));
     // Plain names only: no parent folders, no absolute paths, nothing percent-encoded.
@@ -200,7 +212,6 @@ fn locate(root: &Path, url_path: &str) -> Option<PathBuf> {
     Some(if path.is_dir() { path.join("index.html") } else { path })
 }
 
-/// Any address that is not one of Nova's own is a file of the stage.
 /// Sends a file in pieces, or only says that the browser's own copy is still right. The models are
 /// up to 150 MB, and every open page asks for them.
 pub(crate) async fn send_file(path: &std::path::Path, asked: &HeaderMap, mut headers: HeaderMap) -> std::io::Result<Response> {
@@ -223,6 +234,7 @@ pub(crate) async fn send_file(path: &std::path::Path, asked: &HeaderMap, mut hea
     Ok((headers, axum::body::Body::from_stream(pieces)).into_response())
 }
 
+/// Any address that is not one of Nova's own is a file of the stage.
 pub(crate) async fn file(uri: Uri, asked: HeaderMap) -> Response {
     let Some(path) = locate(&root(), uri.path()) else { return StatusCode::NOT_FOUND.into_response() };
     let mut headers = HeaderMap::new();

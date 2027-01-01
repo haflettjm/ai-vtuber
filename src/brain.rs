@@ -1,11 +1,34 @@
 //! The brain: two agents sharing one mind.
 //!
-//! - **Speaker** (fast): one LLM call per turn writes the emotion-tagged script, steered by the
+//! * **Speaker** (fast): one LLM call per turn writes the emotion-tagged script, steered by the
 //!   board (goal, plan, notes) the thinker keeps up to date.
-//! - **Thinker** (slow, background): after each exchange, and when it goes quiet, reflects on the
-//!   conversation, updates the board, saves lasting facts, nudges mood, and may decide to speak.
+//! * **Thinker** (slow, background): after each exchange, reflects on the conversation, updates the
+//!   board, saves lasting facts, nudges mood, and queues things to bring up later.
 //!
-//! Shared brain: Turso memory (turns, facts) + mood + persona + board (all in `self_state`).
+//! Shared brain: Turso memory (turns, facts) + mood + persona + board (mood and board are in
+//! `self_state`).
+//!
+//! The main parts of this file, from top to bottom:
+//! * [`BrainConfig`], the [`Board`] and the shape of a thought.
+//! * [`Brain`] and its `with_*` methods, which plug in voice, avatar, computer, mutes and so on.
+//! * [`Brain::run`], the main loop. It collects what people say into a turn, decides when it is her
+//!   turn, and stops her when someone cuts in. Each turn runs as its own task.
+//! * `turn` and `speak`: one reply. `speak` gathers memories, skills and the scene into the prompt.
+//! * `speak_voiced`: the same with her voice on. Without the review queue it says the first clause
+//!   while the rest is still being written.
+//! * `speak_with_voice` and `play_voice_segment`: sound, with the face and gestures in time.
+//! * `finalize_voiced_turn`: stores what was really heard.
+//! * `think` and `think_once`: the thinker.
+//! * Free functions: history and prompt text, expressions and gestures that fit a line, and the two
+//!   system prompts.
+//!
+//! Submodules: [`facts`] what she remembers and tidies up, [`talk`] repeats, topics and when she
+//! speaks up by herself, `story` the diary in the background, `senses` pictures and who may make
+//! sound, and [`rehearse`] the prompt without a conversation, to try skills.
+//!
+//! How a reply is stopped: every turn has its own [`CancelToken`], kept in `active_turn`. Muting
+//! her voice stops only the sound, and the text is still shown and stored.
+//!
 //! Spec: .internal/specs/2026-12-13-thinker-speaker-design.md
 
 use crate::audit::{turn_key, utterance_id, ReviewQueue, SkillCandidate, Status, TurnRecord};
@@ -38,12 +61,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
+/// The `[brain]` part of the config.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BrainConfig {
+    /// False: she only listens and writes down what is said.
     pub enabled: bool,
+    /// Path of the database with everything she remembers.
     pub memory_db: String,
+    /// The file with her character. It is read for every reply, so an edit works at once.
     pub persona_path: String,
+    /// The skills that come with Nova.
     pub skills_dir: String,
     /// Skills she learned, in her data. A file here takes the place of the one with its name in `skills_dir`.
     pub own_skills_dir: String,
@@ -51,11 +79,15 @@ pub struct BrainConfig {
     pub turn_gap_ms: u64,
     /// Recent turns of this session sent as chat history.
     pub recent_turns: i64,
+    /// The most facts in one prompt.
     pub k_facts: i64,
+    /// The most lines of people from earlier sessions in one prompt.
     pub k_past_turns: i64,
     /// Memories farther than this (cosine distance) are not relevant enough to include.
     pub max_memory_distance: f64,
+    /// The most skills in one prompt, apart from those that are always on.
     pub max_skills: usize,
+    /// Cosine similarity, up to 1, that a skill needs to be used.
     pub min_skill_similarity: f32,
     /// A new fact this close to an old one replaces it instead of adding a duplicate.
     pub fact_merge_distance: f64,
@@ -108,6 +140,7 @@ impl Default for BrainConfig {
 }
 
 impl BrainConfig {
+    /// Both folders with skills.
     pub fn skill_folders(&self) -> crate::persona::SkillFolders { crate::persona::SkillFolders::new(&self.skills_dir, &self.own_skills_dir) }
 }
 
@@ -115,6 +148,7 @@ impl BrainConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Intention {
+    /// What to say or do, not the words themselves.
     pub what: String,
     /// "soon", "lull", or "weave"
     pub urgency: String,
@@ -122,9 +156,12 @@ pub struct Intention {
     pub age: u32,
 }
 
+/// What she was saying when she was cut off, so that she can pick it up once.
 #[derive(Debug, Clone)]
 pub(super) struct InterruptedSpeech {
+    /// What people heard of it.
     spoken: String,
+    /// What they did not hear.
     remainder: String,
     at: Instant,
 }
@@ -137,7 +174,9 @@ pub struct Board {
     pub session: String,
     /// What the AI wants out of this conversation right now.
     pub goal: String,
+    /// Why she wants it, in a short phrase.
     pub why: String,
+    /// Where the talk could go, at most 3 steps.
     pub plan: Vec<String>,
     /// Guidance for the speaker's next few turns.
     pub notes: Vec<String>,
@@ -147,6 +186,7 @@ pub struct Board {
     pub queue: Vec<Intention>,
 }
 
+/// A side she took, as the thinker writes it.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct OpinionUpdate {
@@ -157,6 +197,7 @@ struct OpinionUpdate {
     reason: String,
 }
 
+/// A goal that lasts longer than this talk, as the thinker writes it.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct GoalUpdate {
@@ -216,12 +257,15 @@ struct Thought {
     avatar: Vec<AvatarCmd>,
 }
 
+/// When the thinker runs. Only one reason is left.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Trigger {
     AfterExchange,
 }
 
+/// What a reply is for.
 enum Input {
+    // What someone said to her.
     User(String),
     /// Unaddressed side-talk with a comedic opening; Nova chimes in with a brief quip.
     ChimeIn(String),
@@ -231,12 +275,14 @@ enum Input {
     Late(String, String),
 }
 
+/// One thought at a time. A wish for another one during a thought waits here.
 #[derive(Default)]
 struct ThinkState {
     running: bool,
     pending_after_exchange: bool,
 }
 
+/// The words she is saying or has just said, to know them when the microphone picks them up.
 #[derive(Default)]
 struct EchoWindow {
     text: String,
@@ -257,6 +303,8 @@ fn after_clause(reply: &str, first: &script::EarlyClause) -> Option<(String, Vec
     (!rest.is_empty()).then(|| script::clean_tags(rest))
 }
 
+/// Everything that makes one Nova for one session. Shared as an `Arc` by the main loop, the tasks
+/// that it starts, and the pages.
 pub struct Brain {
     cfg: BrainConfig,
     mood_cfg: MoodConfig,
@@ -272,39 +320,59 @@ pub struct Brain {
     think_state: Mutex<ThinkState>,
     /// True until both voice activity and the pending mic turn are resolved.
     mic_busy: tokio::sync::watch::Sender<bool>,
+    /// Rings when a turn is over, so that the main loop can start the next one.
     turn_done: tokio::sync::Notify,
+    /// She has the floor: from just before the first sound until the end of the last one.
     speaking_audio: Arc<AtomicBool>,
+    /// Her voice is lowered, while it is not clear whether someone wants to cut in.
     ducked: Arc<AtomicBool>,
     echo_window: Mutex<EchoWindow>,
+    /// When something was last said or heard. Silence is counted from here.
     last_activity: Mutex<Instant>,
+    /// When she last spoke on her own.
     last_proactive: Mutex<Option<Instant>>,
     last_filler: Mutex<Option<Instant>>,
     filler_idx: AtomicUsize,
+    /// Finished replies in this session.
     exchanges: std::sync::atomic::AtomicU64,
     /// The speaker rings this after a reply; the main loop then starts the thinker.
     think_bell: tokio::sync::Notify,
+    /// The cut that is happening now lets her pick up the line later. Read once, at the end of the
+    /// turn.
     resume_on_cancel: AtomicBool,
     interrupted_speech: Mutex<Option<InterruptedSpeech>>,
     mic_muted: AtomicBool,
     last_user_words: AtomicUsize,
     last_user_at: Mutex<Option<Instant>>,
+    /// The last two lines to her came within 15 seconds.
     fast_cadence: AtomicBool,
     kill: KillSwitch,
+    /// Cancelled with every turn and set back at the start of the next reply.
     cancel: CancelToken,
+    /// Stops a thought when someone says something or a reply starts.
     think_cancel: CancelToken,
+    /// The reply that is being made or spoken.
     active_turn: Mutex<Option<CancelToken>>,
+    /// When she last answered someone.
     last_nova_spoke: Mutex<Option<Instant>>,
     last_chime_in: Mutex<Option<Instant>>,
+    /// Runs the actions on the computer that the thinker asks for.
     runner: ActionRunner,
     summarizer: Summarizer,
     avatar: AvatarRig,
+    /// `None`: she answers in text only.
     voice: Option<(Arc<dyn TtsEngine>, VoiceConfig)>,
+    /// Decides whether and when to answer. `None`: always after the usual gap.
     operator: Option<Arc<Operator>>,
+    /// With a queue, replies can be held until the owner lets them go. They are then not streamed.
     audit: Option<Arc<ReviewQueue>>,
     audit_seq: AtomicU64,
     speaker_registry: Option<Arc<SpeakerRegistry>>,
+    /// The mute of the microphone.
     input_gate: Option<crate::mute::MuteGate>,
+    /// The mute of her voice.
     output_gate: Option<crate::mute::MuteGate>,
+    /// While this is on she hears nothing and starts nothing by herself.
     deafen_gate: Option<crate::mute::MuteGate>,
     call_voices: Option<Arc<crate::call_voices::CallVoices>>,
     callers: Callers,
@@ -312,6 +380,7 @@ pub struct Brain {
     situation_mode: Mutex<String>,
     situation: Mutex<SituationSnapshot>,
     last_chat_at: Mutex<Option<Instant>>,
+    /// The last expression and gesture, so that she does not repeat them.
     last_choreo: Mutex<(String, String)>,
     audience: crate::reactions::Audience,
     young: crate::age::Young,
@@ -323,19 +392,25 @@ pub struct Brain {
     sight: Mutex<senses::Sight>,
     /// Her Whisper, for a page that records a sentence.
     pub ear: crate::asr::Ear,
+    /// The pages that are open now.
     pub pages: Arc<crate::warm::Pages>,
 }
 
+// Said while a reply takes long.
 const FILLERS: [&str; 4] = [
     "Hold up, give me a sec.",
     "Wait, let me think.",
     "Uh, hang on a sec.",
     "Hold on, my brain is buffering.",
 ];
+/// Said when the model gave no answer in time.
 pub(crate) const TIMEOUT_RECOVERY: &str = "Brain lagged out for a second. Say that again?";
+/// The text of an utterance is waited for this long after the sound ended.
 const PENDING_ASR_CAP: Duration = Duration::from_secs(2);
+/// Her own words can come back through the microphone until this long after she stopped.
 const ECHO_TAIL: Duration = Duration::from_secs(3);
 
+/// Lower case words without tags and punctuation at the ends.
 pub(crate) fn norm_words(s: &str) -> Vec<String> {
     plain_text_str(s)
         .split_whitespace()
@@ -363,6 +438,8 @@ pub fn echo_overlap(heard: &str, spoken: &str) -> f64 {
     dp[s.len()] as f64 / h.len() as f64
 }
 
+/// How much of `heard` is her own line, when that is enough to call it an echo. Fewer than three
+/// words are never one.
 fn check_self_echo(heard: &str, spoken: &str) -> Option<f64> {
     if norm_words(heard).len() < 3 {
         return None;
@@ -371,6 +448,7 @@ fn check_self_echo(heard: &str, spoken: &str) -> Option<f64> {
     (overlap > 0.60).then_some(overlap)
 }
 
+/// Whether words during her speech are meant to stop her. Used only without an operator.
 fn is_barge_in(text: &str) -> bool {
     let words: Vec<String> = text
         .split_whitespace()
@@ -386,10 +464,12 @@ fn is_barge_in(text: &str) -> bool {
     matches!(words[0].as_str(), "wait" | "stop" | "no")
 }
 
+/// Seconds since 1970.
 fn wall() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+/// Milliseconds since `t`, with one decimal.
 fn ms(t: Instant) -> f64 {
     (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
 }
@@ -399,6 +479,9 @@ fn round3(x: f64) -> f64 {
 }
 
 impl Brain {
+    /// A brain without voice, avatar or computer: those only pretend until a `with_*` method sets
+    /// them. The thinker's model also writes the diary. The `with_*` methods must be called before
+    /// the `Arc` is cloned; afterwards they change nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: BrainConfig,
@@ -500,6 +583,7 @@ impl Brain {
         })
     }
 
+    /// Lets the thinker use a computer, within the limits of `cfg`. `kill` stops it at once.
     pub fn with_computer(
         mut self: Arc<Self>,
         cfg: ComputerConfig,
@@ -513,6 +597,7 @@ impl Brain {
         self
     }
 
+    /// Gives her a body.
     pub fn with_avatar(mut self: Arc<Self>, rig: AvatarRig) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) {
             b.avatar = rig;
@@ -520,10 +605,12 @@ impl Brain {
         self
     }
 
+    /// Her avatar, for the control page.
     pub fn avatar_rig(&self) -> &AvatarRig {
         &self.avatar
     }
 
+    /// Gives her a voice. Replies are then streamed and spoken.
     pub fn with_voice(mut self: Arc<Self>, voice: Arc<dyn TtsEngine>, cfg: VoiceConfig) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) {
             voice.set_duck_flag(b.ducked.clone());
@@ -532,6 +619,8 @@ impl Brain {
         self
     }
 
+    /// Adds the model that decides whether a line was meant for her and whether to stop for it.
+    /// Nothing changes when it is off in `cfg`.
     pub fn with_operator(mut self: Arc<Self>, cfg: OperatorConfig) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) {
             b.operator = cfg.enabled.then(|| Arc::new(Operator::from_config(cfg)));
@@ -539,6 +628,8 @@ impl Brain {
         self
     }
 
+    /// Puts every reply through the review queue. Replies are then no longer streamed, so she
+    /// starts to speak later.
     pub fn with_audit(mut self: Arc<Self>, queue: Arc<ReviewQueue>) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) {
             b.audit = Some(queue);
@@ -546,6 +637,7 @@ impl Brain {
         self
     }
 
+    /// Lets her tell voices apart.
     pub fn with_speaker_registry(mut self: Arc<Self>, reg: Arc<SpeakerRegistry>) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) {
             b.speaker_registry = Some(reg);
@@ -553,21 +645,25 @@ impl Brain {
         self
     }
 
+    /// The mute of the microphone. What was heard before a change of it is dropped.
     pub fn with_input_gate(mut self: Arc<Self>, gate: crate::mute::MuteGate) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) { b.input_gate = Some(gate); }
         self
     }
 
+    /// The mute of her voice. It stops the sound, not the reply.
     pub fn with_output_gate(mut self: Arc<Self>, gate: crate::mute::MuteGate) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) { b.output_gate = Some(gate); }
         self
     }
 
+    /// Her Whisper, so that a page can have a sentence written down.
     pub fn with_ear(mut self: Arc<Self>, ear: crate::asr::Ear) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) { b.ear = ear; }
         self
     }
 
+    /// The people in a voice call and their names.
     pub fn with_call_voices(mut self: Arc<Self>, voices: Arc<crate::call_voices::CallVoices>) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) { b.call_voices = Some(voices); }
         self
@@ -578,8 +674,10 @@ impl Brain {
         self.call_voices.iter().flat_map(|v| v.people()).map(|p| p.name).collect()
     }
 
+    /// What she knows of her own live state.
     pub(crate) fn awareness(&self) -> &crate::awareness::Awareness { &self.aware }
 
+    /// Her live state as it is now.
     pub(crate) fn look(&self, calls: &crate::mumble_control::MumbleController) -> crate::awareness::Facts {
         crate::awareness::look(calls, self.call_voices.as_deref(), self.voice.is_some())
     }
@@ -620,6 +718,7 @@ impl Brain {
         block
     }
 
+    /// The switch that deafens her.
     pub fn with_deafen_gate(mut self: Arc<Self>, gate: crate::mute::MuteGate) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) { b.deafen_gate = Some(gate); }
         self
@@ -633,6 +732,7 @@ impl Brain {
         }
     }
 
+    /// Taken before a turn is prepared, for [`Self::may_reply_unheard`].
     fn deafen_generation(&self) -> Option<u64> {
         self.deafen_gate.as_ref().map(|g| g.snapshot().generation)
     }
@@ -646,6 +746,7 @@ impl Brain {
     /// How people take her emotes, and what she makes of it.
     pub(crate) fn emotes(&self) -> Arc<crate::emotes::Emotes> { self.emotes.clone() }
 
+    /// The voice similarity that counts as the same person.
     fn voice_match(&self) -> f32 {
         self.speaker_registry.as_ref().map_or_else(|| crate::speaker_id::IdentityConfig::default().match_threshold, |r| r.config().match_threshold)
     }
@@ -665,6 +766,7 @@ impl Brain {
         self.emotes.said(text, &json!(tag), self.voice_match(), self.current_echo_text().as_deref(), t);
     }
 
+    /// Counts the responses to her last lines. `listening`: someone is still speaking.
     async fn settle_emotes(&self, listening: bool) {
         self.guard_emotes().await;
         let hears = !self.mic_muted.load(Ordering::Relaxed) && !self.deafened();
@@ -697,10 +799,12 @@ impl Brain {
         self.speaker.warm(vec![Msg::system(speaker_static_system(&persona)), Msg::user("hi")]).await
     }
 
+    /// She hears nothing and says nothing by herself.
     pub(crate) fn deafened(&self) -> bool {
         self.deafen_gate.as_ref().is_some_and(|g| g.snapshot().muted)
     }
 
+    /// What she takes the scene to be: a call, a stream or a direct talk.
     pub fn with_situation(mut self: Arc<Self>, cfg: SituationConfig) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) {
             *b.situation_mode.lock().unwrap() = cfg.mode.clone();
@@ -709,14 +813,18 @@ impl Brain {
         self
     }
 
+    /// The voices she knows, when she can tell them apart.
     pub fn speaker_registry(&self) -> Option<Arc<SpeakerRegistry>> {
         self.speaker_registry.clone()
     }
 
+    /// The scene as it was found last.
     pub fn current_situation(&self) -> SituationSnapshot {
         self.situation.lock().unwrap().clone()
     }
 
+    /// Fixes the scene, or lets her find out by herself with "auto". Any unknown word counts as
+    /// "auto". Returns the new scene.
     pub fn set_situation_mode(&self, mode: &str) -> SituationSnapshot {
         let norm = match mode.trim().to_ascii_lowercase().as_str() {
             "direct" | "direct_chat" => "direct",
@@ -738,6 +846,8 @@ impl Brain {
         snap
     }
 
+    /// Learns the voice that spoke last under this name, and saves it. Fails when voices are not
+    /// told apart or nobody has spoken yet.
     pub async fn enroll_last_speaker(&self, name: &str, role: &str) -> Result<SpeakerProfile> {
         let reg = self
             .speaker_registry
@@ -748,6 +858,7 @@ impl Brain {
         Ok(prof)
     }
 
+    /// "Host" when no name is known.
     fn owner_name(&self) -> String {
         self.speaker_registry
             .as_ref()
@@ -755,6 +866,7 @@ impl Brain {
             .unwrap_or_else(|| "Host".into())
     }
 
+    /// Who speaks into the microphone when the voice is not known.
     fn default_mic_speaker(&self) -> SpeakerTag {
         if self.speaker_registry.as_ref().is_some_and(|r| r.config().untrusted_mic) {
             SpeakerTag::guest_mic()
@@ -768,14 +880,17 @@ impl Brain {
         self.voice.as_ref().map(|(tts, _)| tts.clone())
     }
 
+    /// The review queue, when it is on.
     pub fn audit_queue(&self) -> Option<Arc<ReviewQueue>> {
         self.audit.clone()
     }
 
+    /// Stops what she does on the computer and with the avatar. It stays on until it is reset.
     pub fn kill_switch(&self) -> KillSwitch {
         self.kill.clone()
     }
 
+    /// What she may do on the computer.
     pub fn policy(&self) -> Policy {
         self.runner.policy.clone()
     }
@@ -785,6 +900,7 @@ impl Brain {
         turn_key(&self.session, seq)
     }
 
+    /// Writes down that something was heard and not answered, and why.
     fn spawn_audit_drop(&self, source: &str, uids: Vec<u64>, text: &str, reason: &str) {
         let Some(q) = self.audit.clone() else { return };
         let key = self.next_turn_key();
@@ -828,10 +944,13 @@ impl Brain {
         let _ = q.store().set_status(key, to, why, now).await;
     }
 
+    /// The token that every cancelled turn also cancels.
     pub fn cancel_token(&self) -> CancelToken {
         self.cancel.clone()
     }
 
+    /// Stops the reply that is being made or spoken. `reason` goes to the log. It does nothing to
+    /// one that starts later.
     pub fn cancel_active_turn(&self, reason: &str) {
         self.cancel_turn_by(reason, None, None);
     }
@@ -856,10 +975,12 @@ impl Brain {
         }
     }
 
+    /// Something was said or heard, so the silence starts again.
     fn touch(&self) {
         *self.last_activity.lock().unwrap() = Instant::now();
     }
 
+    /// A reply is being made or spoken.
     pub fn is_turn_active(&self) -> bool {
         self.speaking_audio.load(Ordering::Relaxed) || self.active_turn.lock().unwrap().is_some()
     }
@@ -868,6 +989,7 @@ impl Brain {
         *self.active_turn.lock().unwrap() = Some(tok.clone());
     }
 
+    /// Ends a turn. A newer turn that took its place stays.
     fn clear_active_turn(&self, tok: &CancelToken) {
         for gate in [&self.input_gate, &self.deafen_gate].into_iter().flatten() { gate.unregister_turn(tok); }
         let mut g = self.active_turn.lock().unwrap();
@@ -877,8 +999,9 @@ impl Brain {
         }
     }
 
-    // A reply can finish generating seconds after we decided it was our turn.
-    // Keep it silent through VAD and ASR, including filler and timeout recovery.
+    /// A reply can finish generating seconds after we decided it was our turn. Keep it silent
+    /// through VAD and ASR, including filler and timeout recovery. False when the turn was
+    /// cancelled.
     async fn wait_for_floor(&self, cancel: &CancelToken) -> bool {
         let mut busy = self.mic_busy.subscribe();
         tokio::select! {
@@ -888,10 +1011,12 @@ impl Brain {
         }
     }
 
+    /// The next line of a list, in turn.
     fn next_of(&self, lines: &[&'static str]) -> &'static str {
         lines[self.filler_idx.fetch_add(1, Ordering::Relaxed) % lines.len()]
     }
 
+    /// Her own words, as long as the microphone may still pick them up.
     fn current_echo_text(&self) -> Option<String> {
         let g = self.echo_window.lock().unwrap();
         if g.text.is_empty() {
@@ -903,13 +1028,18 @@ impl Brain {
         None
     }
 
-    /// Runs until SESSION_END. Pass a receiver subscribed before the session starts.
+    /// The main loop. Runs until SESSION_END. Pass a receiver subscribed before the session starts.
+    /// It never waits for a model that writes a reply: turns and questions to the operator run as
+    /// tasks, and answers of the operator come back with a number. An answer with an old number is
+    /// ignored.
     pub async fn run(self: Arc<Self>, mut rx: broadcast::Receiver<Event>) {
         enum OpOutcome {
             Turn { seq: u64, action: TurnAction },
             Overlap { seq: u64, uid: Option<u64>, text: String, who: Option<SpeakerTag>, answer: bool, action: OverlapAction },
         }
 
+        // What outlives a restart: whether someone under 18 was here, and how people take her
+        // emotes.
         match self.mem.get_state(crate::age::STATE).await {
             Ok(at) => if let Some(at) = at.and_then(|s| s.parse().ok()) { self.young.restore(at); },
             Err(e) => self.error("safe mode", &e),
@@ -918,6 +1048,8 @@ impl Brain {
         self.guard_emotes().await;
         let mut trips = self.kill.trips();
         let gap = Duration::from_millis(self.cfg.turn_gap_ms);
+        // The turn that is being collected: its pieces, who speaks, and when to answer
+        // (`deadline`).
         let mut parts: Vec<String> = vec![];
         // Typed input must survive input-mute changes even if it was queued
         // behind mic text or an active turn.
@@ -948,6 +1080,7 @@ impl Brain {
             q.push_back(line);
         };
 
+        // Looks at the computer now and then to tell a call from a stream.
         let sit_stop = CancelToken::new();
         let sit_task = {
             let b = self.clone();
@@ -984,6 +1117,7 @@ impl Brain {
 
         let story_task = tokio::spawn(self.clone().keep_story());
         loop {
+            // First: a change of the microphone mute. What was heard before it no longer counts.
             if let Some(gate) = &self.input_gate {
                 let current = gate.snapshot();
                 if gate_generation != Some(current.generation) {
@@ -1003,6 +1137,7 @@ impl Brain {
                 }
                 self.mic_muted.store(current.muted, Ordering::Relaxed);
             }
+            // Is anyone speaking, or is their text still on its way?
             pending_asr.retain(|_, t| t.elapsed() < PENDING_ASR_CAP);
             let listening = speaking || !pending_asr.is_empty();
             let busy = listening || (turn_source == "mic" && !parts.is_empty());
@@ -1019,6 +1154,7 @@ impl Brain {
                     turn_source == "mic" && !tok.is_cancelled() && !self.speaking_audio.load(Ordering::Relaxed)
                 })
             });
+            // Then wait for the first thing that happens.
             let ev = tokio::select! {
                 _ = async {
                     match gate_rx.as_mut() {
@@ -1033,6 +1169,7 @@ impl Brain {
                 }
                 r = rx.recv() => r,
                 _ = self.turn_done.notified(), if active.is_some() => continue,
+                // The operator has decided, about a turn or about words during her speech.
                 Some(op_res) = op_rx.recv() => {
                     match op_res {
                         OpOutcome::Turn { seq, action } if seq == op_seq && !parts.is_empty() => {
@@ -1116,6 +1253,7 @@ impl Brain {
                     }
                     continue;
                 }
+                // The gap is over and nobody speaks: answer what was collected.
                 _ = async { tokio::time::sleep_until(ready.unwrap()).await }, if ready.is_some() => {
                     if turn_source == "mic" && self.input_gate.as_ref().is_some_and(|g| {
                         let current = g.snapshot(); current.muted || Some(current.generation) != gate_generation
@@ -1165,6 +1303,8 @@ impl Brain {
                     tokio::spawn(self.clone().think(Trigger::AfterExchange));
                     continue;
                 }
+                // Every 100 ms: count responses to her emotes, and see whether she wants to speak
+                // by herself.
                 _ = tick.tick() => {
                     self.settle_emotes(listening).await;
                     if parts.is_empty() && pending_asr.is_empty() {
@@ -1191,6 +1331,8 @@ impl Brain {
                     continue;
                 }
             };
+            // The rest are events from the session. After a gap in them nothing is certain about
+            // who speaks.
             let e = match ev {
                 Ok(e) => e,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -1201,6 +1343,7 @@ impl Brain {
                 }
                 Err(_) => break,
             };
+            // Sound that was recorded under another state of the mute is not for her.
             if let Some(gate) = &self.input_gate {
                 if matches!(e.kind.as_str(), VOICE_START | VOICE_END | VOICE_DISCARD | PARTIAL_TEXT | FINAL_TEXT | REACTION | MIC | "smart_turn") {
                     let state = gate.snapshot();
@@ -1211,6 +1354,7 @@ impl Brain {
                     }
                 }
             }
+            // Voices first, then text, chat, and what she herself does.
             match e.kind.as_str() {
                 VOICE_START => {
                     speaking = true;
@@ -1574,6 +1718,7 @@ impl Brain {
         self.finish_diary().await;
     }
 
+    /// Something to say by herself, when nobody speaks and no thought is running.
     async fn pop_due_initiative(&self) -> Option<talk::OwnIdea> {
         if self.mic_muted.load(Ordering::Relaxed)
             || self.deafened()
@@ -1586,11 +1731,13 @@ impl Brain {
         self.own_idea().await
     }
 
+    /// Prints an error and puts it on the bus, where the page shows it.
     fn error(&self, stage: &str, err: &anyhow::Error) {
         eprintln!("brain {stage}: {err:#}");
         self.bus.publish(Event::new(LLM_ERROR, json!({"stage": stage, "error": format!("{err:#}")})));
     }
 
+    /// The vector of a text. Made on another thread, as it takes a while.
     async fn embed(&self, text: &str) -> Result<Vec<f32>> {
         let e = self.embedder.clone();
         let t = text.to_string();
@@ -1604,6 +1751,9 @@ impl Brain {
             .map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0)
     }
 
+    /// Answers one turn of a person. `parts` are its pieces, `uids` the utterances they came from,
+    /// and `generation` the state of the microphone mute when it was heard: after a change it is
+    /// dropped.
     async fn turn(
         self: Arc<Self>,
         parts: Vec<String>,
@@ -1650,6 +1800,7 @@ impl Brain {
         }
     }
 
+    /// The board of this session, or an empty one.
     async fn board(&self) -> Board {
         match self.mem.get_state("board").await {
             Ok(Some(j)) => serde_json::from_str::<Board>(&j)
@@ -1660,6 +1811,7 @@ impl Brain {
         }
     }
 
+    /// Her mood now: the saved one, calmed down by the time that has passed.
     async fn mood(&self) -> Result<Mood> {
         let now = wall();
         let mut m = match self.mem.get_state("mood").await? {
@@ -1674,6 +1826,7 @@ impl Brain {
         Ok(m)
     }
 
+    /// What goes into both prompts besides facts: opinions, story, diary and goals that fit `emb`.
     async fn gather_context(&self, emb: &[f32], mood: &Mood) -> Result<PromptContext> {
         let max_d = self.cfg.max_memory_distance;
         // Sides she took in talk between adults stay there.
@@ -1698,6 +1851,9 @@ impl Brain {
 
     // ---------------- speaker ----------------
 
+    /// Asks for a whole reply, twice if the first one is unusable. Returns the script, what was
+    /// repaired in it, the tokens (prompt, completion) and the seconds. When cancelled it returns
+    /// what there is.
     async fn call_speaker(
         &self,
         msgs: Vec<Msg>,
@@ -1763,6 +1919,8 @@ impl Brain {
         playback
     }
 
+    /// Cleans one line and starts its expression. Returns the line with its cues, for the voice.
+    /// Without a voice the cues are acted out here.
     async fn perform_line(&self, line: &mut script::Line, set_expression: bool, trusted: bool) -> script::Line {
         crate::moves::wish_from(&line.text);
         let (text, cues) = script::performance(&line.text);
@@ -1822,6 +1980,7 @@ impl Brain {
         playback
     }
 
+    /// Takes the floor and tells everyone that she starts to speak.
     async fn open_speech_session(&self, planned_text: String, filler: bool, lines_count: usize, mood: &Mood, cancel: &CancelToken) {
         self.take_floor(cancel).await;
         {
@@ -1837,6 +1996,7 @@ impl Brain {
         self.avatar.start_speech(cancel).await;
     }
 
+    /// Gives the floor back. `spoken_text` is what was heard, if it is known.
     async fn close_speech_session(&self, spoken_text: Option<&str>, cancel: &CancelToken) {
         self.avatar.end_speech(cancel).await;
         self.speaking_audio.store(false, Ordering::Relaxed);
@@ -1851,6 +2011,8 @@ impl Brain {
         }
     }
 
+    /// Plays lines and moves her face and body in time with the sound. A mute stops the sound only,
+    /// and then the outcome says `muted`.
     async fn play_voice_segment(
         &self,
         voice: &dyn TtsEngine,
@@ -1917,6 +2079,9 @@ impl Brain {
         }
     }
 
+    /// Waits for silence and says these lines, from taking the floor to giving it back. `filler`:
+    /// these are no reply. With `emit_end` false the caller tells that she stopped, once the turn
+    /// is stored.
     async fn speak_with_voice(
         &self,
         voice: &dyn TtsEngine,
@@ -1957,12 +2122,14 @@ impl Brain {
         ));
     }
 
+    /// One reply from start to end: gather, ask, say, store. Replies wait for each other here.
     async fn speak(self: Arc<Self>, input: Input, meta: AuditMeta, cancel: CancelToken) -> Result<()> {
         let _one_at_a_time = self.speaking.lock().await;
         if cancel.is_cancelled() {
             return Ok(());
         }
         self.cancel.reset();
+        // 1. What is this about, and did she have an unfinished line?
         let start = Instant::now();
         let is_addressed_user = matches!(input, Input::User(_) | Input::Late(..));
         let (query, proactive, pending_resume) = match &input {
@@ -1990,6 +2157,7 @@ impl Brain {
         };
         self.talk.begin(pending_resume.is_some() || matches!(input, Input::Initiative(talk::OwnIdea::Resume(_))));
 
+        // 2. Remember: facts, lines of earlier talks, the history, her mood and the board.
         let t = Instant::now();
         let emb = self.embed(&query).await?;
         let embed_ms = ms(t);
@@ -2033,6 +2201,7 @@ impl Brain {
                 .await?;
         }
 
+        // 3. Choose the skills that fit.
         let (chosen, skill_candidates): (Vec<(String, String)>, Vec<SkillCandidate>) = {
             let mut skills = self.skills.lock().unwrap();
             if let Err(e) = skills.refresh(self.embedder.as_ref()) {
@@ -2057,6 +2226,7 @@ impl Brain {
             (chosen, candidates)
         };
 
+        // 4. The scene and the person.
         self.guard_emotes().await;
         let moment = crate::emotes::Moment::of(if proactive { "" } else { &query }, &chosen.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), &mood.label, mood.energy);
         self.emotes.begin(moment, crate::events::now());
@@ -2069,8 +2239,8 @@ impl Brain {
                 Err(e) => self.error("callers", &e),
             }
         }
-        // The story goes before the history: it seldom changes, so a server can reuse that part.
-        // Talks between adults are not for someone under 18.
+        // 5. The prompt. The story goes before the history: it seldom changes, so a server can
+        //   reuse that part. Talks between adults are not for someone under 18.
         let story = if self.young.here(wall()) { String::new() } else { ctx.story.prompt() };
         let mut msgs = vec![Msg::system(speaker_static_system(&persona) + &story)];
         let scripts = self.mem.recent_scripts(&self.session, turns).await?;
@@ -2119,6 +2289,7 @@ impl Brain {
             last.pictures = pictures;
         }
 
+        // 6. Ask the model. With a voice the rest happens in `speak_voiced`.
         let before = self.said_before(&query).await;
         let voice_pair = self.voice.clone();
         if let Some((voice, vcfg)) = voice_pair {
@@ -2190,6 +2361,7 @@ impl Brain {
             return Ok(());
         };
 
+        // 7. Store it, show it and tell the thinker.
         let spoken = plain_text(&script);
         let ai_emb = self.embed(&spoken).await?;
         if cancel.is_cancelled() || self.cancel.is_cancelled() {
@@ -2221,6 +2393,8 @@ impl Brain {
         Ok(())
     }
 
+    /// Puts a reply into the review queue. `None`: it is held, so nothing is said now.
+    /// `Some(None)`: there is no queue. `Some(Some(key))`: it may be said at once.
     #[allow(clippy::too_many_arguments)]
     async fn audit_push_or_dispatch(
         &self,
@@ -2277,7 +2451,8 @@ impl Brain {
         let _ = q.store().set_status(key, Status::Dispatched, "dispatched", wall()).await;
     }
 
-    /// Speaks and records a script previously released from `ReviewQueue`.
+    /// Speaks and records a script previously released from `ReviewQueue`. `key` is the one of its
+    /// turn. The thinker is not started for it.
     pub async fn speak_released(&self, key: &str, mut script: Script) -> Result<()> {
         let _one_at_a_time = self.speaking.lock().await;
         let mood = self.mood().await?;
@@ -2327,6 +2502,9 @@ impl Brain {
         Ok(())
     }
 
+    /// The second half of [`Self::speak`] when she has a voice. Says a filler when the reply takes
+    /// long, and [`TIMEOUT_RECOVERY`] when it does not come. `before` are lines she may not say
+    /// again.
     #[allow(clippy::too_many_arguments)]
     async fn speak_voiced(
         self: &Arc<Self>,
@@ -2386,6 +2564,7 @@ impl Brain {
             }))
         };
 
+        // Way 1, without a review queue: stream the reply and speak its first clause early.
         if self.audit.is_none() {
             let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let spk = self.speaker.clone();
@@ -2445,6 +2624,8 @@ impl Brain {
                 }
             }
 
+            // The stream stopped for one of four reasons: cancelled, too late, a first clause, or
+            // its end.
             if cancelled || cancel.is_cancelled() || self.cancel.is_cancelled() {
                 llm_task.abort();
                 if let Some(h) = filler_task.take() {
@@ -2468,6 +2649,7 @@ impl Brain {
 
             if !wished { crate::moves::improvise(&streamed_raw); }
 
+            // There is a first clause. Say it, and fetch the rest while it plays.
             if let Some(ec) = early {
                 if let Some(h) = filler_task.take() {
                     let _ = h.await;
@@ -2532,6 +2714,7 @@ impl Brain {
                     }
                 };
 
+                // The rest of the reply, unless she was cut off.
                 let full_reply = if (seg1.interrupted && !seg1.muted) || cancel.is_cancelled() || self.cancel.is_cancelled() {
                     llm_task.abort();
                     None
@@ -2569,6 +2752,7 @@ impl Brain {
                     spoken_parts.push(seg1.spoken_text.clone());
                 }
 
+                // Say the rest right after the first clause, or only show it when she was cut off.
                 if let Some(mut line2) = line2_opt {
                     if (!seg1.interrupted || seg1.muted) && !cancel.is_cancelled() && !self.cancel.is_cancelled() {
                         let playback = self.perform_line(&mut line2, false, meta.speaker.trusted).await;
@@ -2617,6 +2801,7 @@ impl Brain {
                 return self.finalize_voiced_turn(&final_script, &outcome, proactive, turn_id, None, &cancel).await;
             }
 
+            // No first clause was found, so wait for the whole reply and say it in one go.
             if llm_done.is_none() {
                 llm_done = tokio::select! {
                     r = &mut llm_task => Some(r.map_err(|e| anyhow::anyhow!("llm stream task: {e}")).and_then(|x| x)),
@@ -2691,6 +2876,7 @@ impl Brain {
             return self.finalize_voiced_turn(&script, &outcome, proactive, turn_id, None, &cancel).await;
         }
 
+        // Way 2, with a review queue: the whole reply is needed before anyone can look at it.
         let speaker_fut = self.call_speaker(msgs, &cancel);
         tokio::pin!(speaker_fut);
 
@@ -2792,6 +2978,8 @@ impl Brain {
         self.finalize_voiced_turn(&script, &outcome, proactive, turn_id, audit_key.as_deref(), &cancel).await
     }
 
+    /// The end of a spoken turn: keeps an unfinished line for later, stores what was heard, and
+    /// starts the thinker.
     async fn finalize_voiced_turn(
         &self,
         script: &Script,
@@ -2844,6 +3032,7 @@ impl Brain {
         Ok(())
     }
 
+    /// Shows a reply on the page and in the log, with all that went into it.
     #[allow(clippy::too_many_arguments)]
     fn publish_reply(
         &self,
@@ -2892,6 +3081,7 @@ impl Brain {
         ));
     }
 
+    /// Starts the silence again. `count_exchange`: something was really said.
     fn finish_turn(&self, proactive: bool, count_exchange: bool) {
         if count_exchange {
             self.exchanges.fetch_add(1, Ordering::Relaxed);
@@ -2952,6 +3142,9 @@ impl Brain {
         }
     }
 
+    /// One thought: reads the last turns, asks the thinker and stores what comes out of it. A new
+    /// line from someone, or a reply that starts, stops it, and then it starts over with the newer
+    /// talk.
     async fn think_once(self: Arc<Self>, _trigger: Trigger) -> Result<()> {
         self.think_cancel.reset();
         let t = Instant::now();
@@ -2959,6 +3152,7 @@ impl Brain {
         if recent.is_empty() {
             return Ok(());
         }
+        // What she learned about herself from her live state goes straight into the facts.
         for (fact, from) in self.aware.learned() {
             if self.young.here(wall()) { continue; }
             let emb = self.embed(&fact).await?;
@@ -2975,6 +3169,7 @@ impl Brain {
         let tail_emb = self.embed(&tail).await?;
         let ctx = self.gather_context(&tail_emb, &mood).await?;
 
+        // The prompt.
         let mut convo = String::new();
         for r in &recent {
             convo.push_str(&format!("{}: {}\n", if r.speaker == "ai" { "You" } else { "Them" }, format_turn_text(r)));
@@ -3006,6 +3201,8 @@ impl Brain {
         let thought: Thought = serde_json::from_str(&extract_json(&r.text).unwrap_or(r.text.clone()))
             .map_err(|e| anyhow::anyhow!("thinker returned unreadable JSON: {e}"))?;
 
+        // Store it: first the board and the queue, then mood, the person, facts, opinions and
+        // goals.
         let mut nb = board.clone();
         nb.session = self.session.clone();
         if !thought.goal.trim().is_empty() {
@@ -3120,14 +3317,17 @@ impl Brain {
     }
 }
 
+/// Where a turn came from, for the review queue and the log.
 #[derive(Clone)]
 struct AuditMeta {
+    // "mic", "typed", "stream_chat" or "proactive".
     key: String,
     source: &'static str,
     uids: Vec<u64>,
     speaker: SpeakerTag,
 }
 
+/// What both prompts take from her memory, besides facts.
 struct PromptContext {
     opinions: Vec<OpinionHit>,
     story: Story,
@@ -3137,6 +3337,7 @@ struct PromptContext {
     delivery_hint: &'static str,
 }
 
+/// The opinions, diary entries and goals as parts of a prompt.
 fn append_cognitive_context(s: &mut String, ctx: &PromptContext) {
     if !ctx.opinions.is_empty() {
         s.push_str("\n## Your opinions\n");
@@ -3172,6 +3373,7 @@ fn unspoken_tail(planned_plain: &str, spoken_plain: &str) -> String {
         .to_string()
 }
 
+/// They want to leave the subject, so an unfinished line is dropped.
 fn has_hard_topic_stop(text: &str) -> bool {
     let lower = text.to_lowercase();
     if lower.contains("never mind") || lower.contains("new topic") {
@@ -3182,6 +3384,8 @@ fn has_hard_topic_stop(text: &str) -> bool {
         .any(|w| matches!(w.as_str(), "stop" | "shut" | "nevermind" | "anyway" | "forget" | "switch"))
 }
 
+/// How long it must be quiet before she speaks up, in seconds. Shorter for something that cannot
+/// wait and in a quick exchange, longer when they say little or she is tired.
 fn dynamic_wait_s(idle_s: f64, urgency: &str, fast_cadence: bool, last_words: usize, energy: f32) -> f64 {
     let base = if urgency == "soon" { idle_s * 0.65 } else { idle_s };
     if fast_cadence && energy >= 0.50 {
@@ -3244,6 +3448,7 @@ pub fn plain_text(s: &Script) -> String {
     plain_text_str(&joined)
 }
 
+/// How long ago, in words.
 fn format_age(secs: f64) -> String {
     if secs < 60.0 {
         "just now".into()
@@ -3256,6 +3461,7 @@ fn format_age(secs: f64) -> String {
     }
 }
 
+/// The expression for a line: the one that was written, or one that its words suggest.
 fn infer_line_expression(emotion: &str, text: &str) -> String {
     let trimmed = emotion.trim().to_ascii_lowercase();
     if !trimmed.is_empty() && trimmed != "neutral" {
@@ -3350,6 +3556,7 @@ fn choreograph(text: &str, emotion: &str, last: &mut String, choose: &dyn Fn(&'s
     out
 }
 
+/// A gesture that fits the words, or the emotion. `None` for a single word.
 fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
     let words: Vec<&str> = plain.split_whitespace().collect();
     if words.len() < 2 {
@@ -3434,6 +3641,7 @@ fn with_mood_line(said: &str, script: Option<&Script>) -> String {
     format!("MOOD: {face} | {happy} | {energy} | {word}\n{said}")
 }
 
+/// The part of her prompt that is the same in every turn, so that a server can keep it ready.
 fn speaker_static_system(persona: &str) -> String {
     let audio_tags = AUDIO_TAGS.iter().map(|t| format!("[{t}]")).collect::<Vec<_>>().join(", ");
     format!(
@@ -3458,6 +3666,7 @@ fn speaker_static_system(persona: &str) -> String {
     )
 }
 
+/// The part of her prompt that is made anew for every turn.
 #[allow(clippy::too_many_arguments)]
 fn speaker_turn_context(
     mood: &Mood,
@@ -3517,6 +3726,7 @@ fn speaker_turn_context(
     s
 }
 
+/// The instructions of the thinker. `topics`: she also needs new topics of her own.
 fn thinker_system(persona: &str, ctx: &PromptContext, situation_block: &str, topics: bool) -> String {
     let mut s = format!(
         "You are the inner voice of the character below: the slower, thoughtful part of her mind. Another \

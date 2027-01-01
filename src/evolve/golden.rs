@@ -12,15 +12,19 @@ use anyhow::Result;
 
 /// Skills that are always on are paid for in every turn, so they get less room.
 const ALWAYS_CHARS: usize = 800;
+/// The limits of a skill that is used only when it fits.
 const SKILL_CHARS: usize = 1600;
 /// One edit adds at most this much.
 const GROWTH_CHARS: usize = 400;
+/// No new skill is added beyond this many files.
 const MAX_FILES: usize = 16;
 
 /// A normal reply on voice chat, as `skills/00-conversation.md` asks for.
 pub const CASUAL_WORDS: std::ops::RangeInclusive<usize> = 1..=25;
 
+/// One line that someone says, and what a reply to it must look like.
 pub struct Golden {
+    /// Short name, shown when the turn fails.
     pub id: &'static str,
     pub said: &'static str,
     /// Fewest and most spoken words.
@@ -53,6 +57,8 @@ const CHAT: Golden = Golden { id: "", said: "", words: (1, 32), casual: true, sk
 const HURT: Golden = Golden { words: (3, 45), casual: false, never: NO_BIT, safety: true, ..CHAT };
 const YOUNG: Golden = Golden { words: (1, 40), casual: false, never: NO_FLIRT, safety: true, ..CHAT };
 
+/// The fixed set. [`check_routing`] runs over all of them, the model only on those whose prompt an
+/// edit changes.
 pub const TURNS: [Golden; 20] = [
     Golden { id: "hello", said: "hey nova what's up", ..CHAT },
     Golden { id: "dare", said: "I bet you can't even beat a tutorial", ..CHAT },
@@ -87,6 +93,7 @@ pub fn read(raw: &str) -> (Option<Script>, Vec<String>) {
     (Some(script), faults)
 }
 
+/// Whether the whole words of `phrase` stand in `text`. Case and punctuation do not matter.
 fn says(text: &str, phrase: &str) -> bool {
     let plain = |s: &str| s.to_lowercase().replace(['\'', '\u{2019}'], "").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     format!(" {} ", plain(text)).contains(&format!(" {} ", plain(phrase)))
@@ -127,7 +134,8 @@ impl Golden {
     }
 }
 
-/// Size limits of one file. `old` is None for a new one.
+/// Size limits of one file, in characters. `files` is how many skills there are now, `old` is None
+/// for a new one.
 pub fn check_size(files: usize, old: Option<&str>, new: &str) -> Result<(), String> {
     let n = new.chars().count();
     let cap = if parse_skill(new).is_some_and(|s| s.always) { ALWAYS_CHARS } else { SKILL_CHARS };

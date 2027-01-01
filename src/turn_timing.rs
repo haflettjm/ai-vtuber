@@ -12,6 +12,7 @@ const CONFIDENT: f64 = 0.8;
 /// The gap when the operator says to answer now.
 pub const REPLY_NOW_GAP: Duration = Duration::from_millis(220);
 
+/// Remembers when a speaker finished, so that she can answer sooner than after the full pause.
 #[derive(Default)]
 pub struct TurnTiming {
     /// The last utterance that sounded finished.
@@ -20,10 +21,12 @@ pub struct TurnTiming {
 }
 
 impl TurnTiming {
+    /// What Smart Turn said about an utterance, 0 to 1.
     pub fn smart_turn(&mut self, uid: u64, probability: f64) {
         self.finished = (probability >= CONFIDENT).then_some(uid);
     }
 
+    /// The utterance ended at `now`.
     pub fn voice_end(&mut self, uid: u64, now: Instant) {
         self.stopped = Some((uid, now));
     }

@@ -1,6 +1,6 @@
 # `@firetable/web-llm`
 
-Project XiaoChun's workspace fork of [`@mlc-ai/web-llm`](https://github.com/mlc-ai/web-llm) (`v0.2.88`, commit `e56c954a187590c404fc19dcf9942df4f002f661`), licensed under **Apache-2.0** (see [`LICENSE`](./LICENSE)).
+A workspace fork of [`@mlc-ai/web-llm`](https://github.com/mlc-ai/web-llm) (`v0.2.88`, commit `e56c954a187590c404fc19dcf9942df4f002f661`), licensed under **Apache-2.0** (see [`LICENSE`](./LICENSE)).
 
 ## Enhancements Over Upstream `0.2.88`
 

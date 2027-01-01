@@ -3,6 +3,8 @@
 
 use super::*;
 
+/// The messages for the line `said`, as the owner would type it. `skills` are names and texts. Used
+/// by [`crate::evolve::replay`].
 pub fn messages(persona: &str, skills: &[(String, String)], said: &str, owner: &str, mood_cfg: &MoodConfig) -> Vec<Msg> {
     // Time stands still, so that two prompts differ only by their skills.
     let mood = Mood::baseline(mood_cfg, 0.0);

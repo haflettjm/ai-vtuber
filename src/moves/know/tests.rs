@@ -1,3 +1,5 @@
+//! Tests for the motion skills that go into the prompt for a move.
+
 use super::*;
 use crate::embed::{Bge, FakeEmbed, MODEL_DIR};
 use crate::llm::FakeLlm;

@@ -8,6 +8,7 @@ use crate::evolve::run::Lessons;
 use crate::evolve::settings::{self, Settings};
 use crate::evolve::store::{Proposal, Store};
 
+/// The page and everything it asks for.
 pub(super) fn routes() -> Router<AppState> {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
     Router::new()
@@ -28,18 +29,21 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/learning/emotes/reset", post(reset_emotes))
 }
 
+/// The learner for a request. With `change`, the `x-vtuber` header is required too.
 fn learner(s: &AppState, headers: &HeaderMap, change: bool) -> Result<Arc<Learner>, Response> {
     book::from_here(headers)?;
     if change { require_vtuber(headers)?; }
     s.learner.clone().ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "Learning is not available in this window."))
 }
 
+/// 409: it no longer fits, for example because another run is going or the file has changed.
 fn refused(e: anyhow::Error) -> Response { err_resp(StatusCode::CONFLICT, format!("{e:#}")) }
 
 async fn status(State(s): State<AppState>, headers: HeaderMap) -> Response {
     match learner(&s, &headers, false) { Ok(l) => Json(l.status()).into_response(), Err(r) => r }
 }
 
+/// The whole content of the page. `others` are proposals that the cards cannot show.
 async fn data(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let l = match learner(&s, &headers, false) { Ok(l) => l, Err(r) => return r };
     let store = l.store();
@@ -65,6 +69,7 @@ async fn data(State(s): State<AppState>, headers: HeaderMap) -> Response {
     })).into_response()
 }
 
+/// Starts a run now. It goes on when the page is closed.
 async fn run(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let l = match learner(&s, &headers, true) { Ok(l) => l, Err(r) => return r };
     if s.brain.is_none() { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Nova's brain is off, so she cannot learn right now."); }
@@ -77,6 +82,7 @@ async fn stop(State(s): State<AppState>, headers: HeaderMap) -> Response {
     Json(l.status()).into_response()
 }
 
+/// Saves the choices of the owner. See [`Settings`].
 async fn choose(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Settings>) -> Response {
     let l = match learner(&s, &headers, true) { Ok(l) => l, Err(r) => return r };
     match l.choose(body) { Ok(s) => Json(json!(s)).into_response(), Err(e) => err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")) }
@@ -119,6 +125,7 @@ async fn watched(State(s): State<AppState>, headers: HeaderMap, Json(b): Json<Wa
 #[derive(Deserialize)]
 struct LessonBody { id: i64 }
 
+/// Deletes one lesson from her memory.
 async fn forget(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<LessonBody>) -> Response {
     if let Err(r) = learner(&s, &headers, true) { return r; }
     let Some(b) = &s.brain else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Nova's brain is off, so her lessons are closed.") };

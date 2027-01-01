@@ -5,18 +5,23 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
+/// Where the last call is remembered.
 pub const PATH: &str = "data/mumble/call.json";
 /// A call that lasted this long starts the waits over when it drops.
 pub const STEADY: Duration = Duration::from_secs(60);
 const LONGEST_WAIT_S: u64 = 60;
 
+/// Shown when she cannot come back by herself, because passwords are not saved.
 pub const NEEDS_PASSWORD: &str =
     "This server needs a password, and Nova never saves it. Enter it and press Connect to rejoin the call.";
 
+/// Whether she was in a Mumble call when the program ended.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LastCall {
+    /// True from joining until someone disconnects her on purpose.
     pub connected: bool,
+    /// The server asked for a password, so she cannot join alone.
     pub needed_password: bool,
 }
 
@@ -32,6 +37,7 @@ impl LastCall {
         }
     }
 
+    /// Writes the file, and its folder when that is missing.
     pub fn save(&self, path: &Path) -> Result<()> {
         crate::mumble::write_private(path, &serde_json::to_vec_pretty(self)?).context("saving the last Mumble call")
     }

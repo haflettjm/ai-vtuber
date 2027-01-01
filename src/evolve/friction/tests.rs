@@ -1,3 +1,5 @@
+//! Tests for finding moments that went wrong in a session.
+
 use super::*;
 use crate::audit::SkillCandidate;
 use serde_json::json;

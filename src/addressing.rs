@@ -29,10 +29,12 @@ pub struct Exchange {
 }
 
 impl Exchange {
+    /// Call when a turn begins. `speaker` is who gets the answer; a quip answers nobody.
     pub fn answering(&mut self, speaker: &str) {
         self.answering = if self.quip { String::new() } else { speaker.to_string() };
     }
 
+    /// Her voice began to play. From now on the line counts as said to the person she is answering.
     pub fn nova_started(&mut self, now: Instant) {
         self.spoke_to = self.answering.clone();
         self.spoke_at = Some(now);
@@ -40,6 +42,8 @@ impl Exchange {
         self.for_her = None;
     }
 
+    /// The text of her reply is known, whether or not it is heard. An `unprompted` line is for
+    /// nobody in particular.
     pub fn nova_said(&mut self, text: &str, unprompted: bool, now: Instant) {
         if unprompted {
             self.spoke_to.clear();
@@ -52,6 +56,7 @@ impl Exchange {
         self.spoke_at = Some(now);
     }
 
+    /// Her voice ended. Without an interruption, whatever was said under the line is forgotten.
     pub fn nova_stopped(&mut self, interrupted: bool, now: Instant) {
         // Talk under a line she finished does not end the exchange; talk that cut her off may.
         if !interrupted { self.since.clear(); }
@@ -187,6 +192,7 @@ const TOPIC_BEFORE: [&str; 43] = [
     "give", "that", "than", "if", "when", "know", "met", "meet", "meeting", "saw", "see", "seen", "my", "friend",
 ];
 
+// One word in lower case, with the punctuation around it.
 struct Token {
     word: String,
     capital: bool,
@@ -219,6 +225,7 @@ fn has(words: &[Token], any: &[&str]) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+// How a line uses her name.
 enum Named {
     Called,
     About,

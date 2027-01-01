@@ -2,7 +2,7 @@
 //!
 //!     cargo run --release --bin bench -- --file speech.wav
 //!     cargo run --release --bin bench -- --file speech.wav --models tiny.en,base.en,small.en --threads 4,8,16
-//!     cargo run --release --features gpu --bin bench -- --file speech.wav   # Vulkan GPU build
+//!     cargo run --release --no-default-features --bin bench -- --file speech.wav   # no GPU
 //!
 //! Prints load time and min / median / p95 transcription time and speed (Whisper ÷ audio).
 

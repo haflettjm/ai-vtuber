@@ -7,9 +7,11 @@ use anyhow::{bail, Result};
 use std::collections::BTreeSet;
 use turso::{Connection, Value};
 
+/// How many changes can be undone. The oldest goes first.
 const KEPT: usize = 20;
 
-/// Table, columns, the column a change is found by, and how many of the last columns only count uses.
+/// Table, columns, and the column a change is found by. A change saves and restores whole rows. The
+/// order matters: [`Scope::of`] picks the ids by position.
 const TABLES: [(&str, &str, &str); 7] = [
     ("facts", "id, wall, updated, text, source_turn, emb, importance, pinned, heard_from, kind, about, first_hand, strength, recalls, last_recall", "id"),
     ("fact_history", "id, fact, fact_wall, text, heard_from, wall, until, why", "fact"),
@@ -19,6 +21,7 @@ const TABLES: [(&str, &str, &str); 7] = [
     ("open_threads", "id, subject, text, kind, wall, due, until", "subject"),
     ("waiting_jokes", "id, text, about, session, wall, heard_from, emb", "about"),
 ];
+/// How many of the last columns of `facts` only count uses. They do not stop an undo.
 const USE_COLUMNS: usize = 2;
 
 /// The rows a change may touch. Ids of rows it creates are added while it runs.
@@ -27,12 +30,16 @@ pub(super) struct Scope { pub facts: BTreeSet<i64>, pub wrong: BTreeSet<i64>, pu
 
 impl Scope {
     pub fn facts(ids: &[i64]) -> Self { Self { facts: ids.iter().copied().collect(), ..Self::default() } }
+    /// The ids that belong to a table, by its position in [`TABLES`].
     fn of(&self, table: usize) -> &BTreeSet<i64> { match table { 0 | 1 => &self.facts, 2 => &self.wrong, _ => &self.who } }
 }
 
+/// For each table in [`TABLES`], its rows, each a list of values.
 type Rows = Vec<Vec<Vec<Value>>>;
 
+/// A change that can be taken back. At most 20 are kept, and only in RAM.
 pub struct Undo {
+    /// What was done, in words for the owner.
     pub label: String,
     pub wall: f64,
     scope: Scope,
@@ -47,6 +54,7 @@ pub(super) struct Tx { before: Rows, pub scope: Scope }
 
 fn list(ids: &BTreeSet<i64>) -> String { ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",") }
 
+/// Reads the rows a change may touch, as they are now.
 async fn capture(conn: &Connection, scope: &Scope) -> Result<Rows> {
     let mut out = vec![];
     for (i, (table, columns, by)) in TABLES.iter().enumerate() {
@@ -69,6 +77,8 @@ fn same(a: &Rows, b: &Rows) -> bool {
 }
 
 impl Memory {
+    /// Starts a transaction and notes what the rows were. Every `begin` needs an [`Self::end`], or
+    /// the database stays in the transaction.
     pub(super) async fn begin(conn: &Connection, scope: Scope) -> Result<Tx> {
         conn.execute("BEGIN", ()).await.map_err(e)?;
         match capture(conn, &scope).await {
@@ -77,6 +87,8 @@ impl Memory {
         }
     }
 
+    /// Commits the work, or rolls it back when it failed. A change that made a difference can be
+    /// undone from now on, under `label`.
     pub(super) async fn end<T>(&self, conn: &Connection, tx: Tx, label: String, work: Result<T>) -> Result<T> {
         let done = match work {
             Ok(v) => capture(conn, &tx.scope).await.map(|after| (v, after)),
@@ -107,7 +119,8 @@ impl Memory {
     /// Nothing that was forgotten for good may come back.
     pub(super) fn drop_undo(&self) { self.undo.lock().unwrap().clear(); }
 
-    /// Takes the last change back. Refuses when something in it has changed since.
+    /// Takes the last change back. Refuses when something in it has changed since. The change is
+    /// off the list either way, so a refused one cannot be tried again.
     pub async fn undo_last(&self) -> Result<Undo> {
         let conn = self.conn.lock().await;
         let Some(u) = self.undo.lock().unwrap().pop() else { bail!("there is nothing to undo") };

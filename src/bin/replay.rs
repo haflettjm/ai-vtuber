@@ -32,6 +32,7 @@ struct Args {
     verbose: bool,
 }
 
+// Lower case words without punctuation, so that only the words are compared.
 fn words(text: &str) -> Vec<String> {
     text.split_whitespace()
         .map(|w| w.chars().filter(|c| c.is_alphanumeric() || *c == '\'').collect::<String>().to_lowercase())

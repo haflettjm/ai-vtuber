@@ -107,6 +107,7 @@ fn main() -> Result<()> {
     restart_process(restart.take_target())
 }
 
+// Leaves the call, so that the bridge can remove its audio devices.
 fn shutdown_mumble(slot: Arc<Mutex<Option<Arc<vtuber::mumble_control::MumbleController>>>>) -> Result<()> {
     let controller = slot.lock().unwrap().take();
     if let Some(controller) = controller {
@@ -115,6 +116,8 @@ fn shutdown_mumble(slot: Arc<Mutex<Option<Arc<vtuber::mumble_control::MumbleCont
     Ok(())
 }
 
+// Starts this program again in the same process. Passwords and tokens travel in the environment,
+// which the new one reads once and clears.
 fn restart_process(target: Option<vtuber::mumble_control::RestartTarget>) -> Result<()> {
     use vtuber::mumble_control::RestartTarget;
     let Some(target) = target else { return Ok(()) };
@@ -155,6 +158,7 @@ fn restart_process(target: Option<vtuber::mumble_control::RestartTarget>) -> Res
     }
 }
 
+// The window must run on the main thread, so the listener gets a thread of its own.
 #[cfg(feature = "desktop")]
 fn run_native(args: Args, session: Session, status: Arc<Mutex<serde_json::Value>>,
     restart: Arc<vtuber::mumble_control::RestartCoordinator>, quit_rx: tokio::sync::watch::Receiver<bool>,
@@ -456,6 +460,7 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
     brain
 }
 
+// The part of the start that needs a working model. None leaves the brain off.
 async fn finish_brain(
     cfg: &config::Config,
     session_id: &str,
@@ -607,6 +612,7 @@ fn now_wall() -> f64 {
         .unwrap_or(0.0)
 }
 
+// Deletes expired labels every hour.
 fn spawn_audit_pruner(brain: &Brain) -> Option<tokio::task::JoinHandle<()>> {
     let queue = brain.audit_queue()?;
     Some(tokio::spawn(async move {

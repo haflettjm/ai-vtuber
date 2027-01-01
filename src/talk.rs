@@ -23,6 +23,8 @@ pub struct TalkConfig {
     pub unanswered: u32,
     /// The same on a livestream, where silence is normal.
     pub stream_unanswered: u32,
+    /// Silence before she brings something up on a livestream, in seconds, and the least time
+    /// between two such moments.
     pub stream_idle_s: f64,
     pub stream_gap_s: f64,
     /// From this many people talking within `busy_window_s` she leaves the room to them.
@@ -66,6 +68,7 @@ impl Default for TalkConfig {
 
 // ---------- words ----------
 
+/// Lower case words, with a curly apostrophe read as a straight one.
 fn words(text: &str) -> Vec<String> { crate::brain::norm_words(&text.replace('\u{2019}', "'")) }
 
 /// Words that carry no bit of their own.
@@ -83,6 +86,7 @@ told tomorrow tonight too totally tried true try trying two under until up us us
 we'll we're we've well went were what what's when where which while who who's whole why will with without won't word work working world worst would \
 wouldn't yeah year years yep yes yet you you'd you'll you're you've your yours yourself nova ";
 
+/// Words that say nothing about the topic. Anything under three letters is one.
 fn common(w: &str) -> bool { w.chars().count() < 3 || COMMON.contains(&format!(" {w} ")) }
 
 /// Near enough to match "adjective" and "adjectives".
@@ -211,9 +215,11 @@ pub fn rests_on(text: &str, used: &[String]) -> bool {
 
 // ---------- shape ----------
 
+/// The form of a line, to notice when all her lines look alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape { Tiny, Question, Line, Long }
 
+/// Up to 4 words is `Tiny` and more than 18 is `Long`. A question mark at the end comes first.
 pub fn shape(text: &str) -> Shape {
     let n = text.split_whitespace().count();
     if text.trim_end().ends_with('?') { Shape::Question } else if n <= 4 { Shape::Tiny } else if n > 18 { Shape::Long } else { Shape::Line }
@@ -241,11 +247,13 @@ pub fn shape_hint(last: &[&str], long_ok: bool) -> &'static str {
 
 // ---------- topics ----------
 
+/// Something she can bring up by herself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Topic {
     /// take, debate, question, story or callback
     pub kind: String,
+    /// What to say or ask, as a note to her.
     pub what: String,
     /// The one person it is for, if any.
     pub who: String,
@@ -254,6 +262,7 @@ pub struct Topic {
 const KINDS: [&str; 5] = ["take", "debate", "question", "story", "callback"];
 /// Signs that a topic claims to know something she cannot know.
 const CLAIMS: [&str; 13] = ["i read", "she read", "article", "breaking", "news", "announced", "just released", "just dropped", "trending", "according to", "a study", "this morning", "leaked"];
+/// Topics kept in stock. The oldest ones go first.
 const MAX_TOPICS: usize = 16;
 
 /// Reads the thinker's topics; a misshapen list is no list, and does not cost her the thought.
@@ -272,6 +281,7 @@ pub fn read_topics(text: &str) -> Vec<Topic> {
     }).collect()
 }
 
+/// The built-in topics, in the form that [`read_topics`] reads.
 pub const TOPICS: &str = include_str!("../persona/topics.md");
 
 /// One of her lines, and what it answered. That part is never stored.
@@ -279,10 +289,12 @@ pub const TOPICS: &str = include_str!("../persona/topics.md");
 #[serde(default)]
 pub struct Said {
     pub text: String,
+    /// The words she answered. Empty for a line of her own accord.
     #[serde(skip)]
     pub to: String,
 }
 
+/// A topic she brought up, and when, in Unix seconds.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Raised { pub what: String, pub at: f64 }
@@ -291,14 +303,18 @@ pub struct Raised { pub what: String, pub at: f64 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Store {
+    /// Her recent lines, the oldest first.
     pub lines: VecDeque<Said>,
     /// Made by the thinker, the oldest first.
     pub topics: Vec<Topic>,
+    /// Topics that are resting.
     pub raised: Vec<Raised>,
+    /// The kind of the last topic, so that the next one is of another kind.
     pub last_kind: String,
 }
 
 impl Store {
+    /// Keeps a line of hers. One word is no line. `keep` is the most lines to hold.
     pub fn say(&mut self, text: &str, to: &str, keep: usize) {
         if text.split_whitespace().count() < 2 { return; }
         self.lines.push_back(Said { text: text.into(), to: to.into() });
@@ -311,14 +327,17 @@ impl Store {
         self.lines.iter().filter(|s| s.to.is_empty() || !alike(&s.to, asked)).map(|s| s.text.clone()).collect()
     }
 
+    /// [`used_up`] over the lines in this store.
     pub fn used_up(&self, free: &str) -> Vec<String> {
         used_up(&self.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>(), free)
     }
 
+    /// Whether nothing like it was brought up in the last `rest_s` seconds.
     pub fn rested(&self, what: &str, rest_s: f64, now: f64) -> bool {
         !self.raised.iter().any(|r| now - r.at < rest_s && alike(&r.what, what))
     }
 
+    /// Notes that she brought it up, and takes it out of stock.
     pub fn raise(&mut self, what: &str, kind: &str, rest_s: f64, now: f64) {
         self.raised.retain(|r| now - r.at < rest_s);
         self.raised.push(Raised { what: what.into(), at: now });
@@ -354,6 +373,8 @@ impl Store {
 
 // ---------- when ----------
 
+/// When she may bring something up: after `wait_s` of silence, `gap_s` after the last time, and at
+/// most `most` times without an answer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pace { pub wait_s: f64, pub gap_s: f64, pub most: u32 }
 
@@ -382,10 +403,14 @@ pub fn wants_quiet(text: &str) -> Option<bool> {
 
 // ---------- curiosity ----------
 
+/// `New`: she knows next to nothing about them. `Back`: known, and away for over three hours.
+/// `Around`: known, and here a moment ago.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Person { #[default] New, Back, Around }
 
+/// With fewer facts than this, someone she met is still new.
 const FEW_FACTS: usize = 3;
+/// Away for longer than this, someone is back.
 const AWAY_S: f64 = 3.0 * 3600.0;
 
 /// How well she knows someone. `facts` is how much she remembers about them, `last_seen` when she
@@ -408,6 +433,7 @@ pub struct Guest {
     asked: u32,
     /// Her last line to them had a question in it.
     waiting: bool,
+    /// Very short answers in a row. After two she stops asking.
     short: u32,
     /// They do not want to be asked.
     closed: bool,
@@ -415,8 +441,10 @@ pub struct Guest {
     thread: Option<String>,
 }
 
+/// What to ask someone new, one each time, in this order.
 const ASK: [&str; 5] = ["what to call them", "how they are doing", "what they are into, or what they play", "what they get up to when they are not in a call", "how they ended up here"];
 
+/// They say that they do not want to be asked.
 fn declines(text: &str) -> bool {
     let w = words(text).join(" ");
     ["none of your business", "rather not", "don't want to say", "don't wanna say", "not telling", "not gonna tell", "not going to tell", "that's private", "that's personal", "stop asking", "so many questions",
@@ -424,8 +452,11 @@ fn declines(text: &str) -> bool {
 }
 
 impl Guest {
+    /// Someone she has not asked anything yet in this session.
     pub fn new(person: Person) -> Self { Self { person, ..Default::default() } }
 
+    /// Adds something from last time to ask about. It is cut to 120 characters and cleaned, because
+    /// it goes into the prompt as a quote.
     pub fn with_thread(mut self, thread: Option<String>) -> Self {
         self.thread = thread.map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'").chars().take(120).collect()).filter(|t: &String| !t.is_empty());
         self
@@ -438,9 +469,12 @@ impl Guest {
         if self.short >= 2 { self.closed = true; }
     }
 
+    /// Her line to them, to know whether she waits for an answer.
     pub fn answered(&mut self, reply: &str) { self.waiting = reply.contains('?'); }
 
-    /// What the prompt says about getting to know them this turn, or nothing.
+    /// What the prompt says about getting to know them this turn, or nothing. `named`: she has a
+    /// name for them already. `most`: how many questions one person gets. Calling it counts as
+    /// asking.
     pub fn note(&mut self, named: bool, most: u32) -> String {
         if self.closed { return String::new(); }
         match self.person {

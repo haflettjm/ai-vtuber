@@ -4,14 +4,17 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::Path;
 
+/// The `[audio]` section: where sound comes from.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
     /// PipeWire source name; empty = system default mic.
     pub device: String,
+    /// Not used: capture always runs at 16 kHz.
     pub sample_rate: u32,
+    /// Samples per frame. Must be 512, which Silero VAD needs; a session refuses other values.
     pub frame_samples: usize,
-    /// Save the whole session as runs/<session>/session.wav (for replay and tuning).
+    /// Save the whole session as `runs/<session>/session.wav` (for replay and tuning).
     pub record_session: bool,
 }
 
@@ -21,17 +24,27 @@ impl Default for AudioConfig {
     }
 }
 
+/// The `[vad]` section: when an utterance starts and ends. Probabilities run from 0 to 1, and a
+/// frame is 32 ms.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VadConfig {
+    /// Speech probability from which a frame counts as speech.
     pub start_prob: f32,
+    /// Under this a frame counts as silence. Lower than `start_prob`, so quiet ends are not cut
+    /// off.
     pub end_prob: f32,
+    /// Speech frames in a row that start an utterance.
     pub start_frames: usize,
     /// Stricter VAD bar used while Nova is speaking, to reject speaker leakage.
     pub speaking_start_prob: f32,
+    /// The same as `start_frames`, while Nova is speaking.
     pub speaking_start_frames: usize,
+    /// Silence that ends an utterance. With Smart Turn this is when it is first asked.
     pub end_ms: u32,
+    /// Sound kept from before the start, so that the first syllable is not lost.
     pub preroll_ms: u32,
+    /// Longer utterances are cut here. Whisper reads 30 seconds at a time.
     pub max_utterance_s: f32,
     /// Silence kept at the end of an utterance; the rest is trimmed before Whisper.
     pub tail_keep_ms: u32,
@@ -59,11 +72,15 @@ impl Default for VadConfig {
     }
 }
 
+/// The `[asr]` section: speech to text with Whisper.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AsrConfig {
+    /// A ggml model file for whisper.cpp.
     pub model_path: String,
+    /// Seconds between two guesses while someone is still talking.
     pub partial_interval_s: f32,
+    /// CPU threads for Whisper.
     pub threads: i32,
     /// Beam width for the final pass (1 = fastest guess). Partials always use 1.
     pub final_beam_size: i32,
@@ -86,15 +103,19 @@ impl Default for AsrConfig {
     }
 }
 
+/// The `[ui]` section: the console page.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
+    /// Port of the console on this computer.
     pub port: u16,
 }
 
+/// The `[smart_turn]` section: a small model that hears whether a sentence is finished.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SmartTurnConfig {
+    /// Off: a pause of `vad.end_ms` always ends the utterance.
     pub enabled: bool,
     pub model_path: String,
 }
@@ -111,12 +132,16 @@ impl Default for UiConfig {
     }
 }
 
+/// The `[audit]` section: the private trail of turns and the review queue.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuditConfig {
+    /// Off: nothing is recorded and drafts cannot be held.
     pub enabled: bool,
     pub db_path: String,
+    /// Seconds after which a held draft is too old to release.
     pub freshness_ttl_s: f64,
+    /// Days that operator labels are kept by default.
     pub label_retention_days: u32,
 }
 
@@ -131,6 +156,8 @@ impl Default for AuditConfig {
     }
 }
 
+/// The whole of config.toml. Every section and key is optional; an unknown key is an error, so that
+/// a typing mistake does not go unnoticed.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -159,6 +186,7 @@ pub struct Config {
     pub evolve: crate::evolve::EvolveConfig,
 }
 
+/// Reads the config. A missing file gives the defaults; a broken one is an error that names it.
 pub fn load(path: &Path) -> Result<Config> {
     if !path.exists() {
         return Ok(Config::default());
@@ -168,6 +196,8 @@ pub fn load(path: &Path) -> Result<Config> {
 }
 
 /// Parses `KEY=value` (with optional `export ` prefix, quotes, or unquoted `#` comments).
+/// The last one wins when a key is there twice. None when it is missing or empty. Without quotes,
+/// everything after a `#` is cut off.
 pub fn parse_dotenv_value(contents: &str, key: &str) -> Option<String> {
     let mut found = None;
     for raw_line in contents.lines() {
@@ -202,6 +232,7 @@ pub fn parse_dotenv_value(contents: &str, key: &str) -> Option<String> {
 }
 
 /// Reads `key` from process environment first, falling back to `.env` in the working directory.
+/// None when it is missing or empty in both.
 pub fn env_var(key: &str) -> Option<String> {
     if let Ok(v) = std::env::var(key) {
         let trimmed = v.trim();

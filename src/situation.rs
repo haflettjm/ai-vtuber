@@ -5,12 +5,15 @@ use crate::speaker_id::SpeakerTag;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The `[situation]` section of config.toml.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SituationConfig {
     /// "auto" | "direct" | "voice_call" | "video_call" | "livestream"
     pub mode: String,
+    /// Seconds between two looks at the system. At least one.
     pub poll_interval_s: f64,
+    /// Seconds between two replies to the chat of a stream.
     pub chat_cooldown_s: f64,
 }
 
@@ -24,16 +27,22 @@ impl Default for SituationConfig {
     }
 }
 
+/// The kind of place she is in. It decides how freely she speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneKind {
+    /// Alone with the owner.
     DirectChat,
+    /// A call app is listening to the microphone.
     VoiceCall,
+    /// The same with a camera in use.
     VideoCall,
+    /// OBS is recording, or a stream chat is active.
     Livestream,
 }
 
 impl SceneKind {
+    /// The same name as in JSON.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::DirectChat => "direct_chat",
@@ -44,13 +53,18 @@ impl SceneKind {
     }
 }
 
+/// The situation at one moment. Goes out as SITUATION_CHANGE and into the prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SituationSnapshot {
+    /// The chosen mode, "auto" when it was detected.
     pub mode: String,
     pub kind: SceneKind,
+    /// Call apps that are using the microphone, by the name PipeWire gives them.
     pub apps: Vec<String>,
     pub camera_active: bool,
+    /// For the console, with "Auto" or "Manual" in front.
     pub label: String,
+    /// For the prompt and the operator.
     pub summary: String,
 }
 
@@ -61,6 +75,7 @@ impl Default for SituationSnapshot {
 }
 
 impl SituationSnapshot {
+    /// The part of the prompt about the scene and the speaker, with the rules for both.
     pub fn prompt_block(&self, speaker: &SpeakerTag, owner_name: &str) -> String {
         let scene_desc = match self.kind {
             SceneKind::DirectChat => format!("1-on-1 direct chat with {owner_name}"),
@@ -120,6 +135,8 @@ impl SituationSnapshot {
 }
 
 /// Parses `pw-dump` JSON into `(call_capture_apps, camera_active, obs_active)`.
+/// Returns nothing for text that is not a `pw-dump`. Nova's own recorder and paused streams do not
+/// count.
 pub fn parse_pw_dump(json_text: &str) -> (Vec<String>, bool, bool) {
     let Ok(Value::Array(nodes)) = serde_json::from_str::<Value>(json_text) else {
         return (vec![], false, false);
@@ -184,6 +201,8 @@ pub fn parse_pw_dump(json_text: &str) -> (Vec<String>, bool, bool) {
     (apps, camera_active, obs_active)
 }
 
+/// Turns what was seen into a scene. Any `mode` but "auto" wins over it; an unknown one counts as
+/// "auto". `recent_stream_chat` alone is enough for a livestream.
 pub fn resolve_situation(
     mode: &str,
     call_apps: Vec<String>,
@@ -246,6 +265,8 @@ pub fn resolve_situation(
     }
 }
 
+/// Looks at the running audio and video streams with `pw-dump`. When that fails nothing is found,
+/// which means a direct chat in "auto".
 pub async fn probe_system_situation(mode: &str, recent_stream_chat: bool) -> SituationSnapshot {
     let mode_owned = mode.to_string();
     let (apps, camera_active, obs_active) = tokio::task::spawn_blocking(|| {

@@ -6,13 +6,18 @@ use super::know::KnowHow;
 use super::*;
 use std::path::Path;
 
+/// The file as it ships with Nova.
 pub(crate) const BUILT_IN: &str = include_str!("motion.md");
+/// The name of the file, also in her own folder.
 pub(crate) const FILE: &str = "motion.md";
 const HEADINGS: [&str; 3] = ["# Habits", "# How to pose", "# Examples"];
+/// The longest the file may be, in characters.
 const MAX_TEXT: usize = 7000;
-/// Every line of the file goes into a prompt, so it may not grow without end.
+/// The most lines in one section, and the most characters in a new or changed line. Every line of
+/// the file goes into a prompt, so it may not grow without end.
 const MAX_RULES: usize = 12;
 const MAX_RULE: usize = 420;
+/// How many worked examples the file has.
 const EXAMPLES: std::ops::RangeInclusive<usize> = 2..=4;
 /// Lines or parts of lines that an edit may never take out.
 const KEPT: [&str; 3] = [
@@ -24,13 +29,18 @@ const KEPT: [&str; 3] = [
 /// The folder of her own copy, next to her other learned things.
 pub(crate) fn folder() -> PathBuf { if cfg!(test) { home().with_extension("learned").join("motion") } else { home().with_file_name("motion") } }
 
+/// A description and the answer that a good animator would give to it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Example { pub about: String, pub lines: String }
 
+/// The parts of the file. `habits` go into her reply prompt, the rest into the instructions for a
+/// move.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Motion { pub habits: Vec<String>, pub rules: Vec<String>, pub examples: Vec<Example> }
 
 impl Motion {
+    /// Reads the file. The error says what is wrong with it, in words that also go back to the
+    /// model when it proposed the text.
     pub fn parse(text: &str) -> Result<Self, String> {
         if text.len() > MAX_TEXT { return Err(format!("it is longer than {MAX_TEXT} characters")); }
         if !text.is_ascii() || text.chars().any(|c| c.is_control() && c != '\n') { return Err("only plain letters and signs are allowed".into()); }
@@ -58,6 +68,7 @@ impl Motion {
         Ok(Self { habits: list(0)?, rules: list(1)?, examples })
     }
 
+    /// The file again.
     pub fn text(&self) -> String {
         let examples: Vec<String> = self.examples.iter().map(|e| format!("{}:\n{}", e.about, e.lines)).collect();
         format!("{}\n{}\n\n{}\n{}\n\n{}\n{}\n", HEADINGS[0], self.habits.join("\n"), HEADINGS[1], self.rules.join("\n"), HEADINGS[2], examples.join("\n\n"))
@@ -155,6 +166,7 @@ pub(crate) fn text_in(folder: &Path) -> String {
     BUILT_IN.into()
 }
 
+/// What counts at this moment. The file is read for every move, so an edit works at once.
 pub(super) fn now() -> Motion { Motion::parse(&text_in(&folder())).unwrap_or_else(|_| Motion::parse(BUILT_IN).expect("the built-in file is tested")) }
 
 /// Holds for every version of the file, whoever wrote it.

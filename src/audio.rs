@@ -11,14 +11,18 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
+/// Samples per second of everything Nova hears.
 pub const RATE: u32 = 16_000;
 
+/// A piece of sound, mono.
 pub struct Frame {
+    /// From -1 to 1. Always as many as were asked for; the end of a file is filled with silence.
     pub samples: Vec<f32>,
     /// When the frame was read (events::now()).
     pub read_at: f64,
 }
 
+/// Where sound comes from. The program behind it is stopped when its `Child` is dropped.
 #[derive(Clone)]
 pub enum Source {
     Mic { device: String },

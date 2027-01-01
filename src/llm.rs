@@ -1,5 +1,9 @@
 //! Chat client for any OpenAI-compatible API (local llama-server by default) and Codex CLI.
 //! Any API key is read from the environment variable named in config, never from files.
+//!
+//! [`Llm`] is what the rest of the program talks to. [`OpenAiCompat`] and [`CodexCli`] implement
+//! it, and [`brains`] puts several models behind one `Llm` so that the console can switch.
+//! [`build_chat_body`] is the one place that knows what each kind of server wants.
 
 pub mod brains;
 
@@ -10,22 +14,29 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+/// The `[llm]` part of the config. An unknown key is an error, so that a typo is noticed.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmConfig {
     /// "api" = OpenAI-compatible HTTP API; "codex-cli" = locked-down Codex CLI.
     pub backend: String,
+    /// With the `/v1`, without a slash at the end.
     pub base_url: String,
     pub model: String,
     /// Name of the environment variable holding the API key (empty for keyless local servers).
     pub api_key_env: String,
-    /// Speaker reasoning effort: off, low, medium, high (or minimal for codex-cli).
+    /// Speaker reasoning effort: off, low, medium, high (or minimal for codex-cli). Qwen models
+    /// also take xhigh, and treat medium as low.
     pub reasoning_effort: String,
     /// Optional per-request reasoning budget (TabbyAPI); 0 ends reasoning immediately.
     pub reasoning_budget_tokens: Option<i32>,
     pub temperature: f32,
+    /// The longest reply, in tokens, with any reasoning.
     pub max_tokens: u32,
+    /// For the whole request, in seconds. A local model that has to load first gets more.
     pub timeout_s: u64,
+    /// The slot of llama-server to use, so that its prompt cache is not pushed out by other jobs.
+    /// Only sent to a local server.
     #[serde(default)]
     pub slot_id: Option<i32>,
     /// Wake a local model after this long without use, before someone waits for it (0 = never).
@@ -60,8 +71,10 @@ impl Default for LlmConfig {
     }
 }
 
+/// One message of a chat.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Msg {
+    /// `system`, `user` or `assistant`.
     pub role: String,
     pub content: String,
     /// Pictures as data URLs, sent with this message only.
@@ -70,25 +83,33 @@ pub struct Msg {
 }
 
 impl Msg {
+    /// Instructions, or notes from the program.
     pub fn system(c: impl Into<String>) -> Self {
         Self { role: "system".into(), content: c.into(), pictures: vec![] }
     }
+    /// Something said to her.
     pub fn user(c: impl Into<String>) -> Self {
         Self { role: "user".into(), content: c.into(), pictures: vec![] }
     }
+    /// Something she said.
     pub fn assistant(c: impl Into<String>) -> Self {
         Self { role: "assistant".into(), content: c.into(), pictures: vec![] }
     }
 }
 
+/// The answer of a model.
 #[derive(Debug, Clone, Default)]
 pub struct ChatReply {
+    /// Without the reasoning and without code fences.
     pub text: String,
+    /// 0 when the server did not report it. So is `completion_tokens`.
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// From the request to the end of the answer.
     pub secs: f64,
 }
 
+/// A language model. Shared between tasks, so every method takes `&self`.
 pub trait Llm: Send + Sync {
     /// `json` asks the model for a single JSON object.
     fn chat(&self, messages: Vec<Msg>, json: bool) -> BoxFuture<'_, Result<ChatReply>>;
@@ -127,13 +148,17 @@ pub trait Llm: Send + Sync {
 /// A server that is still loading its model says 503. Longest time to wait for it.
 const LOADING_WAIT: Duration = Duration::from_secs(40);
 
+/// A client for one model on one server.
 pub struct OpenAiCompat {
     http: reqwest::Client,
     cfg: LlmConfig,
     key: String,
+    /// When the model last gave an answer. Tells how likely it is that a local one was unloaded.
     last_answer: std::sync::Mutex<Option<Instant>>,
 }
 
+/// Whether an API address is on this computer. An address with a user name in it is not: what comes
+/// before the `@` could be made to look local.
 pub fn is_local_url(base_url: &str) -> bool {
     let lower = base_url.trim().to_ascii_lowercase();
     let rest = lower
@@ -161,6 +186,11 @@ fn notes_for_one_system(messages: &[Msg]) -> Vec<Msg> {
     out
 }
 
+/// The request for a chat. Local servers get prompt caching and repetition penalties. Qwen models
+/// get their reasoning setting as template arguments, others as `reasoning_effort`. `extra_body`
+/// comes last and can replace anything.
+///
+/// JSON mode is not asked for when a Qwen model reasons, because the two do not go together.
 pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Value {
     let noted;
     let messages = if cfg.one_system { noted = notes_for_one_system(messages); &noted[..] } else { messages };
@@ -216,6 +246,7 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
 }
 
 impl OpenAiCompat {
+    /// Builds the client. Fails when a remote API has no key; a local server may have none.
     pub fn from_env(cfg: &LlmConfig) -> Result<Self> {
         let local = is_local_url(&cfg.base_url);
         let key = if cfg.api_key_env.trim().is_empty() {
@@ -234,6 +265,8 @@ impl OpenAiCompat {
         Ok(Self { http, cfg: cfg.clone(), key, last_answer: Default::default() })
     }
 
+    /// Sends the request, and waits up to 40 seconds for a local server that is still loading. An
+    /// error status is not an error here: the caller reads it.
     async fn send(&self, body: &Value) -> Result<usage::Reply> {
         let started = Instant::now();
         let cold = self.idle().is_some_and(|idle| idle >= crate::warm::COLD_AFTER);
@@ -256,6 +289,7 @@ impl OpenAiCompat {
         }
     }
 
+    /// The model is loaded and has answered.
     fn answered(&self) { *self.last_answer.lock().unwrap() = Some(Instant::now()); }
 
     /// Model ids this key can use (GET /models).
@@ -430,13 +464,16 @@ impl Llm for OpenAiCompat {
     }
 }
 
+/// What one line of a stream holds.
 #[derive(Default)]
 struct SseLineOutcome {
     delta: String,
+    /// Prompt and completion tokens.
     usage: Option<(u64, u64)>,
     done: bool,
 }
 
+/// Reads one line of a server-sent event stream. `None` for a line that says nothing.
 fn parse_sse_line(line: &str) -> Option<SseLineOutcome> {
     let payload = line.strip_prefix("data:")?.trim();
     if payload.is_empty() {
@@ -460,6 +497,8 @@ fn parse_sse_line(line: &str) -> Option<SseLineOutcome> {
     Some(out)
 }
 
+/// Holds back a `<think>` block at the start of a stream. Once it is over, or once the answer
+/// starts without one, everything passes through.
 #[derive(Default)]
 struct ThinkStreamFilter {
     buf: String,
@@ -467,6 +506,7 @@ struct ThinkStreamFilter {
 }
 
 impl ThinkStreamFilter {
+    /// Takes the next piece and returns what may be shown of it.
     fn push(&mut self, delta: &str) -> Option<String> {
         if self.streaming {
             return (!delta.is_empty()).then(|| delta.to_string());
@@ -493,6 +533,7 @@ impl ThinkStreamFilter {
         Some(out)
     }
 
+    /// What is still held back when the stream ends.
     fn flush(&mut self) -> Option<String> {
         if self.streaming || self.buf.is_empty() {
             return None;
@@ -504,9 +545,9 @@ impl ThinkStreamFilter {
     }
 }
 
-/// Uses the installed Codex CLI (`codex exec`) with its ChatGPT login. Every tool is
-/// switched off, user config/plugins/MCP are ignored, nothing is saved, and our system
-/// prompt replaces Codex's built-in instructions.
+/// Uses the installed Codex CLI (`codex exec`) with its ChatGPT login. Every tool is switched off,
+/// user config/plugins/MCP are ignored, nothing is saved, and our system prompt replaces Codex's
+/// built-in instructions. It does not stream, and it reports no token counts.
 pub struct CodexCli {
     model: String,
     effort: String,
@@ -514,12 +555,14 @@ pub struct CodexCli {
     workdir: std::path::PathBuf,
 }
 
+/// The features of Codex that are switched off.
 const CODEX_OFF: [&str; 15] = [
     "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external", "computer_use",
     "image_generation", "view_image", "hooks", "goals", "in_app_browser", "code_mode_host", "sleep_tool", "tool_suggest",
 ];
 
 impl CodexCli {
+    /// Prepares the client and its private folder in `data/tmp`. Does not start Codex yet.
     pub fn new(cfg: &LlmConfig) -> Result<Self> {
         let workdir = std::path::PathBuf::from("data/tmp/codex");
         std::fs::create_dir_all(&workdir)?;
@@ -531,10 +574,13 @@ impl CodexCli {
         Ok(Self { model: cfg.model.clone(), effort: cfg.reasoning_effort.clone(), timeout: Duration::from_secs(cfg.timeout_s), workdir })
     }
 
+    /// Makes one tiny call to see whether Codex is installed and signed in.
     pub async fn check(&self) -> Result<()> {
         usage::as_job(usage::SIGN_IN, usage::program("codex-cli", &self.model, self.run("You are a connection test.", "Reply with the single word: ok"))).await.map(|_| ())
     }
 
+    /// One run of Codex. The system prompt goes through a private file and the prompt through
+    /// stdin, so that neither shows up in the process list. Both files are deleted afterwards.
     async fn run(&self, system: &str, prompt: &str) -> Result<String> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = format!("{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -609,7 +655,8 @@ pub async fn from_config(cfg: &LlmConfig) -> Result<std::sync::Arc<dyn Llm>> {
     })
 }
 
-/// Flattens chat history into one prompt (the CLI takes a single prompt per call).
+/// Flattens chat history into the system text and one prompt (the CLI takes a single prompt per
+/// call). Pictures are left out.
 pub fn flatten(messages: &[Msg]) -> (String, String) {
     let system = messages.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
     let rest: Vec<&Msg> = messages.iter().filter(|m| m.role != "system").collect();
@@ -628,11 +675,13 @@ pub fn flatten(messages: &[Msg]) -> (String, String) {
     (system, prompt)
 }
 
+/// Put before every system prompt for the Codex CLI.
 const NO_TOOLS: &str = "IMPORTANT: You have no tools and no access to any files, shell, web or workspace. \
 Never try to look anything up or inspect anything. Everything you need is in this message. Answer directly, \
 in your first response, with only what is asked for.";
 
-/// Strips a leading `<think>...</think>` block and outer markdown JSON fences.
+/// Strips a leading `<think>...</think>` block and outer markdown JSON fences. A block that was
+/// opened in the prompt, and so has only its end here, is stripped too.
 pub fn strip_think_and_fences(s: &str) -> &str {
     let trimmed = s.trim();
     let after_think = if trimmed.starts_with("<think>") {
@@ -650,7 +699,8 @@ pub fn strip_think_and_fences(s: &str) -> &str {
     unfenced.strip_suffix("```").unwrap_or(unfenced).trim()
 }
 
-/// The JSON object inside agent narration ("I'll check the workspace... {...}").
+/// The JSON object inside agent narration ("I'll check the workspace... {...}"). `None` when there
+/// is no valid one.
 pub fn extract_json(s: &str) -> Option<String> {
     let clean = strip_think_and_fences(s);
     let start = clean.find('{')?;

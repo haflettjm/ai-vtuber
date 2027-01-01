@@ -1,6 +1,7 @@
 //! Small line icons drawn in logical points, independent of installed fonts.
 use eframe::egui::{self, Color32, Stroke, vec2};
 
+/// Icons drawn in code, so that no font is needed.
 pub(super) enum Icon {
     Wave,
     Mic,

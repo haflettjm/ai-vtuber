@@ -28,16 +28,20 @@ impl Ord for Sample {
     }
 }
 
+/// One measured value over the session.
 #[derive(Default)]
 pub struct Metric {
     pub latest: Option<f64>,
+    /// The newest 500, for the small chart.
     pub trend: VecDeque<f64>,
+    // The lower 95 percent and the rest, so that p95 is always on top without sorting.
     lower: BinaryHeap<Sample>,
     upper: BinaryHeap<Reverse<Sample>>,
     sum: f64,
 }
 
 impl Metric {
+    // Missing, negative and broken values are ignored.
     fn push(&mut self, value: Option<f64>) {
         let Some(value) = value.filter(|v| v.is_finite() && *v >= 0.0) else {
             return;
@@ -64,16 +68,19 @@ impl Metric {
         }
     }
 
+    /// Over the whole session.
     pub fn mean(&self) -> Option<f64> {
         let count = self.lower.len() + self.upper.len();
         (count != 0).then(|| self.sum / count as f64)
     }
 
+    /// 95 percent of all values are at or under this one.
     pub fn p95(&self) -> Option<f64> {
         self.lower.peek().map(|v| v.0)
     }
 }
 
+/// The operator's last judgement. Scores are 0 to 1.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GateSummary {
     pub source: String,
@@ -84,24 +91,32 @@ pub struct GateSummary {
     pub latency_ms: f64,
 }
 
+/// Everything the window shows, worked out from events.
 #[derive(Default)]
 pub struct Model {
-    /// Raw events are bounded. The readable session survives bursts of animation frames.
+    /// The newest 500 events of any kind.
     pub history: VecDeque<Event>,
+    /// The events worth reading, without the many mouth poses and measurements. Not limited.
     pub session: VecDeque<Event>,
     pub board: Value,
     pub mood: Value,
+    /// One point for each thought: pleasantness moved to 0 to 1, and energy.
     pub mood_history: Vec<[f32; 2]>,
     pub queue: Vec<(String, String)>,
     pub last_gate: Option<GateSummary>,
     pub situation_mode: String,
     pub situation_label: String,
+    /// Name, role and similarity of the voice.
     pub last_speaker: Option<(String, String, Option<f64>)>,
+    /// When a goal last changed, on the clock of the events.
     pub goal_changed: Option<f64>,
     pub partial: String,
     pub started: bool,
     pub ended: bool,
+    /// Events that were lost because the window was too slow.
     pub missed: u64,
+    /// Voice detection in ms, Whisper's real-time factor, memory search in ms, the model in seconds
+    /// and the whole reply in seconds.
     pub metrics: [Metric; 5],
     pub vad_max: Metric,
     pub backlog: Metric,
@@ -120,6 +135,7 @@ pub struct Model {
 }
 
 impl Model {
+    /// Takes in one event.
     pub fn apply(&mut self, e: Event) {
         if e.kind == events::SESSION_START {
             *self = Self::default();
@@ -308,6 +324,7 @@ impl Model {
             .insert(key.to_owned(), value.clone());
     }
 
+    /// Notes that `n` events were lost. What she is doing is unknown until the next event.
     pub fn lagged(&mut self, n: u64) {
         self.missed = self.missed.saturating_add(n);
         self.voice = false;
@@ -319,6 +336,7 @@ impl Model {
         }
     }
 
+    /// One word for what she is doing now.
     pub fn activity(&self) -> &'static str {
         if self.ended {
             "Ended"

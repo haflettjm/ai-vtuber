@@ -8,6 +8,7 @@ use super::store::{Proposal, State, MOTION, SKILL};
 use crate::persona::parse_skill;
 use serde_json::{json, Value};
 
+/// The name of a skill as people say it: "01-avatar-body.md" becomes "avatar body".
 fn skill_name(file: &str) -> String { file.trim_end_matches(".md").trim_start_matches(|c: char| c.is_ascii_digit() || c == '-').replace('-', " ") }
 
 /// What the edit does, one sentence each.
@@ -108,7 +109,7 @@ fn motion_card(p: &Proposal, fits: bool) -> Value {
     })
 }
 
-/// `fits`: the file is still as it was when the proposal was made.
+/// A proposal as the page shows it. `fits`: the file is still as it was when the proposal was made.
 pub fn card(p: &Proposal, fits: bool) -> Value {
     if p.kind == MOTION { return motion_card(p, fits); }
     let e = &p.evidence;

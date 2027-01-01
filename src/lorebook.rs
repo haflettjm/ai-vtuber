@@ -7,7 +7,9 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The most entries that can be stored.
 pub const MAX_ENTRIES: usize = 2000;
+/// The largest file that can be imported, in bytes.
 pub const MAX_FILE: usize = 5 * 1024 * 1024;
 const TITLE_CHARS: usize = 120;
 const CONTENT_CHARS: usize = 4000;
@@ -17,11 +19,15 @@ const MAX_KEYS: usize = 40;
 const TURN_ENTRIES: usize = 4;
 const TURN_CHARS: usize = 1200;
 
+/// One fact about her world. It goes into the prompt when one of its words is mentioned.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Entry {
+    /// None until it is stored.
     pub id: Option<i64>,
+    /// At most 120 characters.
     pub title: String,
+    /// What she should know; at most 4000 characters.
     pub content: String,
     /// Any of these said out loud brings the entry up.
     pub keys: Vec<String>,
@@ -31,6 +37,7 @@ pub struct Entry {
     pub always: bool,
     /// Higher goes first when there is not room for all.
     pub rank: i64,
+    /// Off: kept, but never used.
     pub enabled: bool,
 }
 
@@ -59,12 +66,14 @@ impl Entry {
         Ok(n)
     }
 
+    // One of `keys` must be there, and one of `secondary` if there are any.
     fn fits(&self, said: &str) -> bool {
         self.enabled && (self.always || (self.keys.iter().any(|k| mentions(said, k))
             && (self.secondary.is_empty() || self.secondary.iter().any(|k| mentions(said, k)))))
     }
 }
 
+/// What was read from an imported file.
 #[derive(Debug, Default, PartialEq)]
 pub struct Import {
     pub entries: Vec<Entry>,
@@ -113,6 +122,7 @@ pub fn block(entries: &[Entry]) -> String {
     s
 }
 
+// The first of these fields that holds text. Other programs use other names.
 fn text_of(v: &Value, names: &[&str]) -> String {
     names.iter().find_map(|n| v[*n].as_str()).unwrap_or_default().to_string()
 }

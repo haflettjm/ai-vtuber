@@ -26,13 +26,16 @@ const QUIET: Duration = Duration::from_secs(3600);
 pub struct Pages(AtomicUsize);
 
 impl Pages {
+    /// Counts a page until the returned guard is dropped.
     pub fn open(self: &Arc<Self>) -> OpenPage {
         self.0.fetch_add(1, Ordering::Relaxed);
         OpenPage(self.clone())
     }
+    /// How many pages are open.
     pub fn count(&self) -> usize { self.0.load(Ordering::Relaxed) }
 }
 
+/// Stands for one open page.
 pub struct OpenPage(Arc<Pages>);
 impl Drop for OpenPage {
     fn drop(&mut self) { self.0.0.fetch_sub(1, Ordering::Relaxed); }

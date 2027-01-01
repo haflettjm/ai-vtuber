@@ -92,6 +92,7 @@ fn meter(
     ui.add_space(6.);
 }
 
+/// Draws the panel with her mood, board and last decisions.
 pub(super) fn show(ui: &mut egui::Ui, m: &Model) {
     let mood_label = m.mood["label"].as_str().unwrap_or("--");
     card_section(ui, "mood", "Mood", mood_label, true, |ui| {

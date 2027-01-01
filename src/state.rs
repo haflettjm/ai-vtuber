@@ -4,15 +4,20 @@
 use crate::events::{Event, FINAL_TEXT, PARTIAL_TEXT, VOICE_DISCARD, VOICE_END, VOICE_START};
 use serde::Serialize;
 
+/// Who is talking and what was said, worked out from events alone.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct ConversationState {
     pub user_speaking: bool,
+    /// The utterance that is running or was the last one.
     pub utterance_id: Option<u64>,
+    /// The latest guess at the current words; empty once they are final.
     pub partial_text: String,
+    /// Every finished utterance of the session, oldest first.
     pub finals: Vec<String>,
 }
 
 impl ConversationState {
+    /// Takes in one event. Kinds that do not matter here are ignored.
     pub fn apply(&mut self, e: &Event) {
         let uid = e.uid();
         match e.kind.as_str() {

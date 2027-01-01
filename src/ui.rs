@@ -1,5 +1,14 @@
-//! Local window: serves one page and streams bus events + the live meter to it (SSE).
-//! Binds to 127.0.0.1 only.
+//! The local web server: the control page, the stage page with her avatar, and all that these pages
+//! ask for. Live events and the sound meter go to them as one stream (`events`).
+//!
+//! It listens on 127.0.0.1 only. A request that changes something needs the header `x-vtuber: 1`:
+//! browsers send a custom header to another origin only after asking this server, which never
+//! agrees, so other websites cannot use it.
+//!
+//! The groups of routes: avatar (model, options, tuning, animations, telemetry), moves, voice and
+//! model choice, mutes, the calls (Mumble and Discord), who is speaking, and the review of her
+//! replies (`/audit`). The submodules have a page each: `book` her memory, `history` the saved
+//! talk, `learning` what she learned, and `senses` pictures and sound for the stage page.
 
 use crate::audit::{OperatorLabel, ReleaseOutcome, ReviewAction, ReviewQueue, Status};
 use crate::brain::Brain;
@@ -30,33 +39,46 @@ mod senses;
 
 const PAGE: &str = include_str!("ui/index.html");
 
+/// What the handlers share. `None` in `brain`, `mumble` or `learner` means that this part is off,
+/// and its routes answer 503.
 #[derive(Clone)]
 struct AppState {
     bus: Bus,
     meter: Arc<Mutex<Meter>>,
+    /// The microphone of this computer. Used only when there is no `mumble`, which has its own
+    /// mutes.
     muted: Arc<AtomicBool>,
+    /// What the header of the page shows. The program updates it.
     status: Arc<Mutex<Value>>,
     brain: Option<Arc<Brain>>,
+    /// The port that it really got. The camera for a call opens the stage page on it.
     port: u16,
     mumble: Option<Arc<crate::mumble_control::MumbleController>>,
+    /// A held reply older than this, in seconds, can no longer be released.
     freshness_ttl_s: f64,
+    /// For how many days a label on a turn is kept. 0: forever.
     label_retention_days: u32,
+    /// The model file she wears now.
     active_vrm_path: Arc<Mutex<PathBuf>>,
+    /// The folder with one folder for each avatar.
     avatars_root: PathBuf,
     wardrobe_path: PathBuf,
     wardrobe: Arc<Mutex<Wardrobe>>,
     animations_dir: PathBuf,
     avatar_tuning: Arc<Mutex<crate::avatar::AvatarTuning>>,
+    /// The last 180 samples from the stage, the oldest first.
     avatar_telemetry: Arc<Mutex<std::collections::VecDeque<Value>>>,
     voice_samples: crate::voice_sample::VoiceSamples,
     machine: Arc<crate::perf::Machine>,
     learner: Option<Arc<crate::evolve::learner::Learner>>,
 }
 
+/// Seconds since 1970.
 fn now_wall() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+/// Refuses a request without the header `x-vtuber: 1`. See the top of this file.
 fn require_vtuber(headers: &HeaderMap) -> Result<(), Response> {
     if headers.get("x-vtuber").and_then(|v| v.to_str().ok()) == Some("1") {
         Ok(())
@@ -65,17 +87,20 @@ fn require_vtuber(headers: &HeaderMap) -> Result<(), Response> {
     }
 }
 
+/// An error as `{"error": ...}`, which the pages show as it is.
 fn err_resp(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(json!({"error": msg.into()}))).into_response()
 }
 
+/// The brain and its review queue, or 503 when one of them is off.
 fn require_audit(s: &AppState) -> Result<(Arc<Brain>, Arc<ReviewQueue>), Response> {
     let b = s.brain.as_ref().ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain offline"))?;
     let q = b.audit_queue().ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "audit disabled"))?;
     Ok((b.clone(), q))
 }
 
-/// `status` is shown in the window's header (brain on/off, model); update it any time.
+/// Starts the server without a brain and returns its address. `status` is shown in the header of
+/// the page (brain on or off, model); update it any time.
 pub async fn serve(
     bus: Bus,
     meter: Arc<Mutex<Meter>>,
@@ -87,6 +112,7 @@ pub async fn serve(
         crate::avatar::AvatarConfig::default().vrm_path.into()).await
 }
 
+/// As [`serve_with_avatar`], with the default avatar settings apart from the model file.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_with_brain(
     bus: Bus,
@@ -106,6 +132,7 @@ pub async fn serve_with_brain(
     serve_with_avatar(bus, meter, muted, status, port, brain, freshness_ttl_s, label_retention_days, avatar_cfg).await
 }
 
+/// As [`serve_with_avatar_and_mumble`], without calls and without learning.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_with_avatar(
     bus: Bus,
@@ -122,6 +149,12 @@ pub async fn serve_with_avatar(
         label_retention_days, avatar_cfg, None, None).await
 }
 
+/// Starts the server in the background and returns its address, such as `http://127.0.0.1:8787/`.
+/// With `port` 0 the system picks a free one. Fails when the port is taken.
+///
+/// `freshness_ttl_s` is how long a held reply can still be released, and `label_retention_days` how
+/// long labels are kept (0: forever). The avatar that was chosen last wins over the one in
+/// `avatar_cfg`.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_with_avatar_and_mumble(
     bus: Bus, meter: Arc<Mutex<Meter>>, muted: Arc<AtomicBool>, status: Arc<Mutex<Value>>,
@@ -139,6 +172,7 @@ pub async fn serve_with_avatar_and_mumble(
         .unwrap_or_else(|| PathBuf::from("assets/avatars"));
     let wardrobe_path = crate::wardrobe::path();
     let mut wardrobe_state = Wardrobe::load(&wardrobe_path, &avatars_root.join(".wardrobe_state.json"));
+    // The avatar chosen last, when its folder is still there, or else the one from the config.
     let catalog = scan_avatars(&avatars_root);
     let mut initial_vrm = vrm_path.clone();
     if !wardrobe_state.active_id.is_empty() {
@@ -159,6 +193,7 @@ pub async fn serve_with_avatar_and_mumble(
     let avatar_telemetry = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(180)));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let address = listener.local_addr()?;
+    // The pages and their files, then the data behind them.
     let app = Router::new()
         .route("/avatar", get(|| async {
             ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/avatar.html")))
@@ -303,6 +338,7 @@ pub async fn serve_with_avatar_and_mumble(
     Ok(url)
 }
 
+/// The state of the call, who is in it, and her camera.
 async fn mumble_status(State(s): State<AppState>) -> Response {
     match s.mumble {
         Some(controller) => {
@@ -321,6 +357,7 @@ struct MumbleConnectBody {
     password: Option<String>,
 }
 
+/// Joins a Mumble server. Answers when she is in, or with the reason why not.
 async fn mumble_connect(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<MumbleConnectBody>) -> Response {
     if let Err(r) = require_vtuber(&headers) { return r; }
     let Some(controller) = s.mumble else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Mumble integration unavailable") };
@@ -340,6 +377,7 @@ async fn mumble_disconnect(State(s): State<AppState>, headers: HeaderMap) -> Res
 #[derive(Deserialize)]
 struct VideoBody { on: bool }
 
+/// Changes what the stage shows and where the voice comes from.
 async fn set_stage(headers: HeaderMap, Json(body): Json<crate::stage::Control>) -> Response {
     if let Err(r) = require_vtuber(&headers) { return r; }
     match crate::stage::control(body) {
@@ -356,6 +394,7 @@ struct MoveBody {
     looped: bool,
 }
 
+/// Starts making a move. Answers at once with the number of the job.
 async fn make_move(headers: HeaderMap, Json(body): Json<MoveBody>) -> Response {
     if let Err(r) = require_vtuber(&headers) { return r; }
     match crate::moves::make(&body.about, body.seconds, body.looped, false) {
@@ -434,6 +473,7 @@ async fn trial_move(headers: HeaderMap, AxumPath(id): AxumPath<u64>, body: axum:
     }
 }
 
+/// Turns her camera in the Mumble call on or off.
 async fn set_video(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<VideoBody>) -> Response {
     if let Err(r) = require_vtuber(&headers) { return r; }
     let Some(video) = s.mumble.and_then(|c| c.video()) else {
@@ -447,6 +487,8 @@ async fn set_video(State(s): State<AppState>, headers: HeaderMap, Json(body): Js
     Json(json!(video.status())).into_response()
 }
 
+/// One encoded picture of her camera, from the hidden stage page that the camera opened. 410 tells
+/// that page to stop. `keyframe` in the answer asks for a full picture next.
 async fn avatar_picture(State(s): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if let Err(r) = require_vtuber(&headers) { return r; }
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
@@ -487,6 +529,7 @@ async fn discord_disconnect(State(s): State<AppState>, headers: HeaderMap) -> Re
     Json(json!(controller.discord_status())).into_response()
 }
 
+// `status` is one of [`Status`], `source` where the turn came from, `limit` 1 to 500.
 #[derive(Deserialize)]
 struct TurnsQuery {
     status: Option<String>,
@@ -494,6 +537,7 @@ struct TurnsQuery {
     limit: Option<usize>,
 }
 
+/// The newest turns in the review list.
 async fn audit_list_turns(State(s): State<AppState>, Query(q): Query<TurnsQuery>) -> Response {
     let (_, queue) = match require_audit(&s) {
         Ok(x) => x,
@@ -514,6 +558,7 @@ async fn audit_list_turns(State(s): State<AppState>, Query(q): Query<TurnsQuery>
     }
 }
 
+/// One turn with its labels and everything that happened to it.
 async fn audit_get_turn(State(s): State<AppState>, AxumPath(key): AxumPath<String>) -> Response {
     let (_, queue) = match require_audit(&s) {
         Ok(x) => x,
@@ -553,6 +598,7 @@ struct HoldBody {
     hold: bool,
 }
 
+/// With hold on, her replies wait for the owner before they are said.
 async fn audit_hold(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<HoldBody>) -> Response {
     if let Err(r) = require_vtuber(&headers) {
         return r;
@@ -568,6 +614,7 @@ async fn audit_hold(State(s): State<AppState>, headers: HeaderMap, Json(body): J
 }
 
 #[derive(Deserialize)]
+// `action` is "approve_once", "skip", "edit" with `edited_text`, or `{"edit": "..."}`.
 struct ReleaseBody {
     action: Value,
     edited_text: Option<String>,
@@ -589,6 +636,7 @@ fn parse_review_action(body: ReleaseBody) -> Result<ReviewAction, Response> {
     }
 }
 
+/// Lets a held reply go, changed or not. She says it in the background.
 async fn audit_release(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -650,6 +698,7 @@ async fn audit_skip(State(s): State<AppState>, headers: HeaderMap, AxumPath(key)
     }
 }
 
+// What the owner thinks of a turn. `retain_days` 0 keeps it forever.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct LabelBody {
@@ -707,6 +756,7 @@ async fn audit_label(
     }
 }
 
+/// Stops what she is saying or thinking.
 async fn interrupt(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_vtuber(&headers) {
         return r;
@@ -723,9 +773,7 @@ struct MuteBody {
     muted: bool,
 }
 
-/// Mutes or unmutes the mic. Requires the custom `x-vtuber` header: browsers only send
-/// custom headers cross-origin after a CORS preflight, which this server never approves,
-/// so other websites can't flip the mic.
+/// Mutes or unmutes the microphone of this computer. With calls set up, the choice is also saved.
 async fn set_mute(
     axum::extract::State(s): axum::extract::State<AppState>,
     headers: HeaderMap,
@@ -744,6 +792,7 @@ async fn set_mute(
     StatusCode::NO_CONTENT
 }
 
+// One of the mutes of [`crate::mute`].
 #[derive(Deserialize)]
 struct RouteMuteBody { route: crate::mute::MuteRoute, muted: bool }
 
@@ -754,6 +803,7 @@ async fn get_mutes(State(s): State<AppState>) -> Response {
     }
 }
 
+/// Changes one mute and saves it. Muting the output she speaks on also stops her turn.
 async fn set_route_mute(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<RouteMuteBody>) -> Response {
     if let Err(r) = require_vtuber(&headers) { return r; }
     let Some(controller) = s.mumble else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Mute controls unavailable") };
@@ -774,7 +824,7 @@ struct SayBody {
     text: String,
 }
 
-/// Typed message from the window, handled like a finished spoken turn. Same header guard.
+/// A typed message, handled like a finished spoken turn. At most 2000 characters are used.
 async fn say(
     axum::extract::State(s): axum::extract::State<AppState>,
     headers: HeaderMap,
@@ -796,6 +846,7 @@ struct VoiceBody {
     voice: String,
 }
 
+/// The voice in the config file and the ones to choose from.
 async fn get_voices() -> Response {
     let cfg_path = std::path::Path::new("config.toml");
     let current = crate::voice::current_voice_id_in(cfg_path);
@@ -806,6 +857,8 @@ async fn get_voices() -> Response {
     .into_response()
 }
 
+/// Writes the voice into `config.toml`. The voice engine reads it for every line, so it counts at
+/// once.
 async fn set_voice(headers: HeaderMap, axum::Json(body): axum::Json<VoiceBody>) -> Response {
     if headers.get("x-vtuber").and_then(|v| v.to_str().ok()) != Some("1") {
         return StatusCode::FORBIDDEN.into_response();
@@ -827,6 +880,8 @@ async fn get_brains() -> Response {
     Json(json!({"brain": b.now().key, "choices": choices})).into_response()
 }
 
+/// Changes the model she runs on, and its name in the header of the page. 502 when it does not
+/// answer.
 async fn set_brain(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<BrainBody>) -> Response {
     if let Err(r) = require_vtuber(&headers) { return r; }
     let Some(b) = crate::llm::brains::Brains::shared() else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Nova's brain is off") };
@@ -865,6 +920,7 @@ async fn voice_sample(State(s): State<AppState>, headers: HeaderMap, Json(body):
     }
 }
 
+// A mode of [`crate::brain::Brain::set_situation_mode`].
 #[derive(serde::Deserialize)]
 struct SituationBody {
     mode: String,
@@ -894,6 +950,7 @@ async fn set_situation(
     Json(snap).into_response()
 }
 
+/// The voices she can tell apart.
 async fn get_speakers(State(s): State<AppState>) -> Response {
     let profiles: Vec<Value> = s
         .brain
@@ -917,6 +974,7 @@ struct EnrollBody {
     role: String,
 }
 
+/// Learns the voice that spoke last. Without a name it is "Host", without a role the owner.
 async fn enroll_speaker(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -945,6 +1003,8 @@ struct ChatBody {
     text: String,
 }
 
+/// A chat message from a stream tool or a test. Long ones are cut: text at 500 characters, the
+/// author at 64, the platform at 32.
 async fn post_chat(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -970,7 +1030,8 @@ async fn post_chat(
     StatusCode::NO_CONTENT.into_response()
 }
 
-// No user-controlled filenames and no directory serving. A fresh checkout works offline.
+/// The model she wears. No part of the request names a file. A fresh checkout has no model of its
+/// own, so the built-in one is sent then.
 async fn avatar_model(State(s): State<AppState>, asked: HeaderMap) -> Response {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
     // The browser may keep it, and asks each time whether it is still the one she wears.
@@ -987,14 +1048,18 @@ async fn avatar_model(State(s): State<AppState>, asked: HeaderMap) -> Response {
     }
 }
 
+/// One folder in the avatars folder.
 struct CatalogEntry {
+    /// The name of the folder.
     id: String,
     name: String,
     creator: String,
     vrm_path: PathBuf,
+    /// `manifest.json` in the folder, or null. Its options and their defaults make up the wardrobe.
     manifest: Value,
 }
 
+/// The avatars that are there. A folder without a .vrm file, or with an unusual name, is left out.
 fn scan_avatars(root: &std::path::Path) -> Vec<CatalogEntry> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(root) else {
@@ -1044,6 +1109,7 @@ fn scan_avatars(root: &std::path::Path) -> Vec<CatalogEntry> {
     out
 }
 
+/// The avatar that uses this model file, or the first one.
 fn resolve_active_id(vrm_path: &std::path::Path, catalog: &[CatalogEntry]) -> String {
     if let Ok(canon) = std::fs::canonicalize(vrm_path) {
         for entry in catalog {
@@ -1055,6 +1121,7 @@ fn resolve_active_id(vrm_path: &std::path::Path, catalog: &[CatalogEntry]) -> St
     catalog.first().map(|c| c.id.clone()).unwrap_or_else(|| "default".into())
 }
 
+/// The values of the options: what the owner saved, on top of the defaults.
 fn merged_values_for(manifest: &Value, saved: Option<&serde_json::Map<String, Value>>) -> Value {
     let mut map = manifest
         .get("defaults")
@@ -1098,6 +1165,7 @@ struct SelectAvatarBody {
     id: String,
 }
 
+/// Changes her avatar on every open stage and remembers it.
 async fn select_avatar(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1126,6 +1194,7 @@ async fn select_avatar(
     look_response(payload, saved)
 }
 
+// One avatar parameter for VRChat. `kind` is "bool", "int" or "float".
 #[derive(Deserialize)]
 struct OscParamUpdate {
     param: String,
@@ -1135,6 +1204,8 @@ struct OscParamUpdate {
 
 #[derive(Deserialize)]
 struct AvatarOptionsBody {
+    /// The avatar the page thinks is active. When another one was chosen meanwhile, nothing is
+    /// saved.
     #[serde(default)]
     expected_active_id: Option<String>,
     #[serde(default)]
@@ -1143,6 +1214,7 @@ struct AvatarOptionsBody {
     osc: Vec<OscParamUpdate>,
 }
 
+/// Saves options of the avatar, shows them on every open stage and passes `osc` on to VRChat.
 async fn set_avatar_options(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1199,6 +1271,7 @@ fn look_response(mut payload: Value, saved: Result<(), String>) -> Response {
     Json(payload).into_response()
 }
 
+/// Only a plain picture name, so that it cannot point out of its folder.
 fn is_safe_texture_file(name: &str) -> bool {
     (1..=120).contains(&name.len())
         && !name.contains("..")
@@ -1224,11 +1297,13 @@ async fn get_avatar_texture(
     }
 }
 
+/// Whether a name is safe as a part of a path. Also used for avatar folders.
 fn is_safe_anim_stem(stem: &str) -> bool {
     (1..=64).contains(&stem.len())
         && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+// Left out, a value stays as it is. The rest is brought into range.
 #[derive(Deserialize)]
 struct AvatarTuningPatch {
     spring_stiffness: Option<f32>,
@@ -1243,6 +1318,7 @@ async fn get_avatar_tuning(State(s): State<AppState>) -> Response {
     ([(CACHE_CONTROL, "no-store")], Json(tuning)).into_response()
 }
 
+/// Changes how lively she moves, on every open stage. Not saved for the next start.
 async fn set_avatar_tuning(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1269,6 +1345,7 @@ async fn set_avatar_tuning(
     Json(next).into_response()
 }
 
+/// The names of all animations: the files of the folder and the moves she made.
 async fn list_avatar_animations(State(s): State<AppState>) -> Response {
     use axum::http::header::CACHE_CONTROL;
     let mut names = Vec::new();
@@ -1302,6 +1379,7 @@ async fn get_avatar_animation(State(s): State<AppState>, AxumPath(name): AxumPat
     }
 }
 
+/// A sample of how the stage runs, which it sends now and then. Kept in memory only.
 async fn post_avatar_telemetry(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1326,6 +1404,7 @@ async fn post_avatar_telemetry(
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// The last samples and what they come to. `connected`: one came in the last 3 seconds.
 async fn get_avatar_telemetry(State(s): State<AppState>) -> Response {
     use axum::http::header::CACHE_CONTROL;
     let items: Vec<Value> = {
@@ -1401,6 +1480,8 @@ async fn get_avatar_telemetry(State(s): State<AppState>) -> Response {
     ([(CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
+/// The live stream for the pages: every event of the bus, and the sound meter ten times a second. A
+/// page that is too slow misses events.
 async fn events(
     axum::extract::State(s): axum::extract::State<AppState>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
@@ -1418,7 +1499,8 @@ async fn events(
     Sse::new(futures::stream::select(bus_events, ticks)).keep_alive(KeepAlive::default())
 }
 
-/// Opens the page as its own app window (Chromium), falling back to the default browser.
+/// Opens the page as its own app window in Chromium or Chrome, or else in the default browser.
+/// Never fails: without any of them, nothing happens.
 pub fn open_window(url: &str) {
     let profile = std::env::var("HOME").map(|h| format!("{h}/.cache/ai-vtuber-window")).unwrap_or_default();
     for browser in ["chromium-browser", "chromium", "google-chrome"] {

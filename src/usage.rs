@@ -4,6 +4,10 @@
 //! no keys and no text.
 //!
 //! A figure that a provider did not report stays unknown. It is never filled in with 0 or a guess.
+//!
+//! A [`Call`] is made before the request and counts itself when it is dropped. The count goes to
+//! the one `Meter` of the program, which keeps this session in memory and writes the rest to
+//! [`PATH`] every few seconds. The console reads it through [`page`].
 use crate::llm::{ChatReply, Llm, Msg};
 use anyhow::{Context, Result};
 use futures::future::BoxFuture;
@@ -16,7 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+/// Where the totals are kept between runs.
 pub const PATH: &str = "data/usage.json";
+/// The names of the jobs that calls are counted under, as the console shows them.
 pub const SPEAKING: &str = "Speaking";
 pub const THINKING: &str = "Thinking";
 pub const SUMMARY: &str = "Summaries";
@@ -27,7 +33,9 @@ pub const VOICE: &str = "Voice";
 pub const SAMPLES: &str = "Voice samples";
 pub const HEARING: &str = "Hearing";
 pub const SIGN_IN: &str = "Sign-in check";
+/// The job of a call that was given none.
 const OTHER: &str = "Other";
+/// The host of a model that runs inside this program.
 const HERE: &str = "this computer";
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
@@ -53,6 +61,7 @@ impl<T: Copy + std::ops::AddAssign + Serialize> Sum<T> {
     fn value(&self) -> Value { if self.n == 0 { Value::Null } else { json!(self.sum) } }
 }
 
+/// What a number of calls used together.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Totals {
@@ -98,6 +107,8 @@ impl Totals {
         self.billed.add(&o.billed);
     }
 
+    /// The figures for the page. What nobody reported is null, and `reported_by` tells how many
+    /// calls each figure comes from.
     fn tokens(&self) -> Value {
         json!({
             "calls": self.calls, "failed": self.failed, "cancelled": self.cancelled, "unknown": self.unknown,
@@ -113,6 +124,7 @@ impl Totals {
     }
 }
 
+/// Calls with the same key are counted together.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Key {
     host: String,
@@ -122,6 +134,7 @@ struct Key {
     unit: String,
 }
 
+/// One line of the saved file.
 #[derive(Clone, Serialize, Deserialize)]
 struct Row {
     #[serde(flatten)]
@@ -130,6 +143,7 @@ struct Row {
     totals: Totals,
 }
 
+/// Totals by key. It is saved as a list, because JSON keys must be text.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "Vec<Row>", into = "Vec<Row>")]
 struct Book(BTreeMap<Key, Totals>);
@@ -150,6 +164,8 @@ impl Book {
         for (k, t) in &o.0 { self.0.entry(k.clone()).or_default().add(t); }
     }
 
+    /// The figures for one stretch of time: by model, by job, in total, and apart from those the
+    /// models that bill by character or second.
     fn view(&self, since: Option<u64>) -> Value {
         let (mut models, mut jobs, mut total) = (BTreeMap::<_, Totals>::new(), BTreeMap::<_, Totals>::new(), Totals::default());
         let mut speech = vec![];
@@ -184,6 +200,7 @@ impl Book {
 struct Price { input: f64, output: f64, cached: Option<f64> }
 
 impl Price {
+    /// Finds the price of `model` in the answer to GET /models. `None` when a price is missing.
     fn from_models(list: &Value, model: &str) -> Option<Self> {
         let pricing = &list["data"].as_array()?.iter().find(|m| m["id"] == model)?["pricing"];
         let usd = |k: &str| {
@@ -193,6 +210,8 @@ impl Price {
         Some(Self { input: usd("prompt")?, output: usd("completion")?, cached: usd("input_cache_read") })
     }
 
+    /// The cost in USD. `None` when the input or output is not known. Cached input without a price
+    /// of its own counts at the full price.
     fn of(&self, f: &Figures) -> Option<f64> {
         let (input, cached) = (f.input?, f.cached.unwrap_or(0));
         let cached = cached.min(input);
@@ -200,6 +219,7 @@ impl Price {
     }
 }
 
+/// What is written to the file.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
@@ -208,6 +228,7 @@ struct Saved {
     all: Book,
     /// Half-hour slots of the last day, by start time.
     recent: BTreeMap<u64, Book>,
+    /// By "host model".
     prices: BTreeMap<String, Price>,
 }
 
@@ -221,12 +242,14 @@ impl Saved {
         self.prices.extend(o.prices.iter().map(|(k, v)| (k.clone(), *v)));
     }
 
+    /// Counts a call in the grand total and in its half hour.
     fn note(&mut self, key: &Key, t: &Totals, at: u64) {
         self.since.get_or_insert(at);
         self.all.0.entry(key.clone()).or_default().add(t);
         self.recent.entry(at - at % SLOT_S).or_default().0.entry(key.clone()).or_default().add(t);
     }
 
+    /// Everything from `start` (Unix seconds) on. A slot that began before `start` is left out.
     fn since_time(&self, start: u64) -> Book {
         let mut day = Book::default();
         for book in self.recent.range(start..).map(|(_, b)| b) { day.add(book); }
@@ -238,12 +261,15 @@ impl Saved {
 
 type Fetch = Arc<dyn Fn() -> BoxFuture<'static, Result<Value>> + Send + Sync>;
 
+/// The provider's balance, the way to ask for it, and when that was last done.
 #[derive(Default)]
 struct Balance { fetch: Option<Fetch>, asked: Option<Instant>, last: Value }
 
 #[derive(Default)]
 struct State {
+    /// `None` until [`open`]: then nothing is saved.
     path: Option<PathBuf>,
+    /// When this session began, in Unix seconds.
     since: u64,
     session: Book,
     /// What the file held when it was last read or written.
@@ -254,8 +280,10 @@ struct State {
     fresh: Saved,
 }
 
+/// All counting of this program. There is one, in `METER`.
 pub struct Meter {
     state: Mutex<State>,
+    /// Held during a save, so that two saves cannot overlap. `state` stays free, so calls go on.
     saving: Mutex<()>,
     balance: Mutex<Balance>,
 }
@@ -299,6 +327,7 @@ impl Meter {
         s.fresh.note(&key, &t, at);
     }
 
+    /// Keeps a list price, to estimate the cost of calls whose provider reports none.
     fn price(&self, host: &str, model: &str, price: Price) {
         let mut s = self.state.lock().unwrap();
         let name = price_name(host, model);
@@ -329,6 +358,8 @@ impl Meter {
         }
     }
 
+    /// Reads the file again, adds what is new and writes it, all under a lock file that other Nova
+    /// programs respect.
     fn write(&self, path: &Path) -> Result<Saved> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
         let lock = std::fs::File::create(path.with_extension("lock"))?;
@@ -418,6 +449,7 @@ pub fn open(path: &str, earlier: Option<String>) -> Saver {
     Saver(())
 }
 
+/// Saves now. A failure is printed once, not every five seconds.
 pub fn save() {
     static FAILING: AtomicBool = AtomicBool::new(false);
     let saved = METER.save();
@@ -439,6 +471,7 @@ pub async fn page(axum::extract::Query(q): axum::extract::Query<HashMap<String, 
     axum::Json(v)
 }
 
+/// Sets how the provider's balance is asked for. It is only asked when someone opens the page.
 pub fn watch_balance(fetch: impl Fn() -> BoxFuture<'static, Result<Value>> + Send + Sync + 'static) {
     METER.balance.lock().unwrap().fetch = Some(Arc::new(fetch));
 }
@@ -450,6 +483,7 @@ pub fn learn_price(base_url: &str, model: &str, list: &Value) {
 
 // ---------------- what a call reported ----------------
 
+/// The figures of one call. `None` is "not reported".
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Figures {
     input: Option<u64>,
@@ -487,6 +521,7 @@ impl Figures {
     }
 }
 
+/// How a call ended. `NotRun` calls are not counted at all.
 #[derive(Clone, Copy, PartialEq)]
 enum End { Cancelled, Failed, Done, NotRun }
 
@@ -495,6 +530,7 @@ enum End { Cancelled, Failed, Done, NotRun }
 pub struct Call {
     meter: &'static Meter,
     key: Key,
+    /// Characters or seconds sent. 0 for a model that counts tokens.
     amount: f64,
     figures: Option<Figures>,
     billed: Option<u64>,
@@ -540,6 +576,7 @@ impl Call {
         call.end = if ok { End::Done } else { End::Failed };
     }
 
+    /// Takes the figures from an answer, or from one event of a stream.
     fn read(&mut self, answer: &[u8]) {
         if self.key.unit != "tokens" { return; }
         let Ok(v) = serde_json::from_slice::<Value>(answer) else { return };
@@ -547,6 +584,7 @@ impl Call {
         if let Some(f) = Figures::read(&v["usage"]) { self.figures = Some(f); }
     }
 
+    /// The answer came to its end.
     fn done(&mut self) { if self.end == End::Cancelled { self.end = End::Done; } }
 }
 
@@ -609,11 +647,13 @@ pub async fn send_free(req: reqwest::RequestBuilder) -> reqwest::Result<reqwest:
 pub struct Reply { resp: reqwest::Response, call: Call, line: Vec<u8> }
 
 impl Reply {
+    /// The HTTP status. An error status is counted as a failed call already.
     pub fn status(&self) -> reqwest::StatusCode { self.resp.status() }
 
     /// The server turned the request away before any model ran, and it will be sent again.
     pub fn not_run(mut self) { self.call.end = End::NotRun; }
 
+    /// The whole answer. This completes the count.
     pub async fn bytes(self) -> reqwest::Result<Vec<u8>> {
         let Self { resp, mut call, .. } = self;
         match resp.bytes().await {
@@ -622,8 +662,10 @@ impl Reply {
         }
     }
 
+    /// The whole answer, read as JSON. An answer that is not JSON still counts as a call that ran.
     pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T> { Ok(serde_json::from_slice(&self.bytes().await?)?) }
 
+    /// The whole answer as text. Broken UTF-8 is replaced, not refused.
     pub async fn text(self) -> reqwest::Result<String> { Ok(String::from_utf8_lossy(&self.bytes().await?).into_owned()) }
 
     /// The next piece of a stream.
@@ -638,6 +680,7 @@ impl Reply {
         got
     }
 
+    /// Looks for the figures in a stream while it passes by. Lines can be cut anywhere.
     fn watch(&mut self, piece: &[u8]) {
         for part in piece.split_inclusive(|b| *b == b'\n') {
             self.line.extend_from_slice(part);

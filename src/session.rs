@@ -1,6 +1,13 @@
 //! One listening session: audio frames → VAD → Whisper, all reported on the bus.
 //!
 //! Also measures itself: VAD time per frame, audio backlog, and (via asr) Whisper speed.
+//!
+//! [`Session::run`] is one loop that takes a frame of sound at a time. It waits for four things at
+//! once: a mute, the end of the session, a call that is connected, and the next frame. Everything
+//! that takes long (Whisper, Smart Turn, writing files) runs elsewhere, so the loop keeps up.
+//!
+//! Every capture has a mute generation. A mute or unmute starts a new one, and whatever belongs to
+//! an older generation is thrown away, so nothing said while muted can come out later.
 
 use crate::asr::{round3, Engine, Transcriber};
 use crate::audio::{Frame, Source};
@@ -21,16 +28,23 @@ use std::time::Instant;
 /// Live numbers for the window (not logged; sent ~10×/s).
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Meter {
+    /// Loudness of the last frame (root mean square), 0 to 1.
     pub level: f32,
+    /// How likely the last frame is speech, 0 to 1.
     pub prob: f32,
+    /// Somebody is in the middle of an utterance.
     pub speaking: bool,
     pub muted: bool,
 }
 
+/// What a session is made of, and the handles others use to steer it while it runs.
 pub struct Session {
+    /// Everything that happens in the session is published here.
     pub bus: Bus,
+    /// The newest numbers, overwritten with every frame.
     pub meter: Arc<Mutex<Meter>>,
-    /// When set, mic audio is replaced with silence before anything processes or saves it.
+    /// When set, mic audio is replaced with silence before anything processes or saves it. Only
+    /// used without `mutes`.
     pub muted: Arc<AtomicBool>,
     /// A temporary remote source; None returns to the configured local input. An empty name
     /// means a call she is still on her way to: she hears nothing until it is filled in.
@@ -38,10 +52,13 @@ pub struct Session {
     /// A temporary remote speech sink; None uses the configured output. An empty name means
     /// a call she is still on her way to: she stays silent instead of using the speakers.
     pub remote_sink: Arc<Mutex<Option<String>>>,
+    /// The service of the remote source: `mumble` or `discord`. Empty means `mumble`.
     pub remote_service: Mutex<Option<String>>,
+    /// The saved mutes of every route. `None` in tools and tests, which use `muted`.
     pub mutes: Option<crate::mute::MuteStore>,
     /// Lent to the window, so a page can have a sentence written down.
     pub ear: crate::asr::Ear,
+    /// Who is talking in the call, to put names to what is heard.
     pub call_voices: Arc<crate::call_voices::CallVoices>,
     speaker_registry: Mutex<Option<Arc<crate::speaker_id::SpeakerRegistry>>>,
     smart_turn_path: Option<PathBuf>,
@@ -60,6 +77,8 @@ struct SmartTurnWorker {
 }
 
 impl SmartTurnWorker {
+    /// Loads the model in its own thread. When that fails, the thread ends and every later request
+    /// falls back on silence.
     fn start(path: PathBuf, bus: Bus) -> Self {
         let (requests, rx) = std::sync::mpsc::sync_channel::<(Vec<f32>, tokio::sync::oneshot::Sender<Result<f32, String>>)>(1);
         std::thread::spawn(move || {
@@ -81,6 +100,7 @@ impl SmartTurnWorker {
         Self { requests }
     }
 
+    /// Hands in the audio of a pause. `None` when the worker is busy or gone.
     fn submit(&self, audio: Vec<f32>) -> Option<tokio::sync::oneshot::Receiver<Result<f32, String>>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.requests.try_send((audio, tx)).ok().map(|_| rx)
@@ -121,6 +141,7 @@ impl Perf {
 }
 
 impl Session {
+    /// A session with its own bus and nothing running yet.
     pub fn new() -> Self {
         let (remote_source, _) = tokio::sync::watch::channel(None);
         Self {
@@ -139,6 +160,7 @@ impl Session {
         }
     }
 
+    /// Uses the saved mutes, for this and every later start.
     pub fn with_mutes(mut self, store: crate::mute::MuteStore) -> Self {
         self.muted.store(store.get(crate::mute::MuteRoute::LocalInput), Ordering::Relaxed);
         self.mutes = Some(store);
@@ -157,6 +179,7 @@ impl Session {
         self
     }
 
+    /// Turns on telling voices apart. Call it before [`Self::run`].
     pub fn set_speaker_registry(&self, reg: Arc<crate::speaker_id::SpeakerRegistry>) {
         *self.speaker_registry.lock().unwrap() = Some(reg);
     }
@@ -173,6 +196,12 @@ impl Session {
         store.input_gate(route)
     }
 
+    /// Listens until `shutdown` is ready, the source ends or the call drops. Returns the
+    /// conversation as it was at the end. The events go to `log_path`, and the sound files to a
+    /// folder of the same name.
+    ///
+    /// The source is chosen at the start and never changes while it runs. Fails when the input
+    /// cannot be opened or the log cannot be written.
     pub async fn run(
         &self,
         cfg: &Config,
@@ -188,6 +217,8 @@ impl Session {
             let (rx, path) = (bus.subscribe(), log_path.clone());
             async move { eventlog::run(&path, rx).await }
         });
+        // Two readers of the bus: the log, and the state of the conversation. The second also keeps
+        // the flag that says whether Nova is talking.
         let nova_speaking = Arc::new(AtomicBool::new(false));
         let nova_flag = nova_speaking.clone();
         let gate = self.active_input_gate();
@@ -227,6 +258,7 @@ impl Session {
             s
         });
 
+        // The parts that do the work: Whisper, the segmenter, laughter, and Smart Turn.
         let mut transcriber = Transcriber::new(engine, &cfg.asr, bus.clone());
         transcriber.lend(&self.ear);
         if let Some(reg) = self.speaker_registry.lock().unwrap().clone() {
@@ -401,6 +433,9 @@ impl Session {
                 utter.lock().unwrap().extend_from_slice(&frame.samples);
             }
             let t0 = Instant::now();
+            // The segmenter says when an utterance starts, pauses or ends. At a pause, Smart Turn
+            // decides whether the sentence is finished. Without an answer in 750 ms, silence
+            // decides.
             let mut out = seg.push(frame.samples);
             if let Some((id, started, rx)) = smart_pending.as_mut() {
                 if !seg.pause_is_current(*id) {
@@ -481,6 +516,8 @@ impl Session {
             perf.flush(&bus, false);
             finals.retain(|f| !f.is_finished());
         }
+        // The end: close the input first, then finish the sentence in progress and wait for
+        // Whisper.
         drop(frames);
         drop(child);
         if let Some(r) = recorder {
@@ -535,6 +572,8 @@ impl UttStats {
     }
 }
 
+/// Reports the end of an utterance, saves its sound and starts the final transcription. The result
+/// is the running transcription. `silence_wait_s` is how long it was quiet before the cut.
 fn end_utterance(
     bus: &Bus,
     t: &mut Transcriber,
@@ -582,6 +621,7 @@ pub fn write_wav(path: &Path, audio: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// Loudness of a piece of sound.
 fn rms(s: &[f32]) -> f32 {
     (s.iter().map(|x| x * x).sum::<f32>() / s.len().max(1) as f32).sqrt()
 }
@@ -593,6 +633,7 @@ struct Recorder {
 }
 
 impl Recorder {
+    /// Starts the thread. A file that cannot be made ends it quietly: the session goes on without.
     fn start(path: PathBuf) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let handle = std::thread::spawn(move || {
@@ -609,10 +650,12 @@ impl Recorder {
         Self { tx, handle }
     }
 
+    /// Hands over sound without waiting for the disk.
     fn push(&self, samples: &[f32]) {
         let _ = self.tx.send(samples.to_vec());
     }
 
+    /// Writes what is left and closes the file.
     fn finish(self) {
         drop(self.tx);
         let _ = self.handle.join();

@@ -15,6 +15,7 @@ const GESTURES: [(&str, &str, &[&str]); 19] = [
     ("cheer", "cheer", &["cheer", "cheers", "cheered", "cheering"]), ("slump", "slump", &["slump", "slumps", "slumped", "slouch"]),
     ("dance", "dance", &["dance", "dances", "danced", "dancing", "groove"]),
 ];
+/// Her faces, with the words people use for them.
 const FACES: [(&str, &[&str]); 9] = [
     ("happy", &["smile", "smiles", "smiled", "smiling", "grin"]), ("excited", &[]), ("teasing", &["smirk", "smirks", "smirked", "smirking"]), ("sad", &["pout", "pouting", "frown"]),
     ("annoyed", &["glare", "glaring"]), ("surprised", &[]), ("shy", &["blush", "blushing"]), ("angry", &["scowl"]), ("calm", &[]),
@@ -61,6 +62,7 @@ pub(super) fn presence(key: &str) -> f64 {
     }
 }
 
+/// The words that mean this emote when people say them.
 fn names(key: &str) -> Vec<&str> {
     match key.split_once(':') {
         Some(("gesture", g)) => GESTURES.iter().find(|x| x.0 == g).map_or(vec![], |x| x.2.to_vec()),
@@ -73,6 +75,7 @@ fn names(key: &str) -> Vec<&str> {
 
 fn is_face(key: &str) -> bool { key.starts_with("face:") }
 
+/// Lower case words. An apostrophe inside a word stays.
 fn words(text: &str) -> Vec<String> {
     text.to_lowercase().replace('\u{2019}', "'").split(|c: char| !c.is_alphanumeric() && c != '\'').map(|w| w.trim_matches('\'').to_string()).filter(|w| !w.is_empty()).collect()
 }
@@ -83,6 +86,7 @@ fn clean(text: &str) -> bool {
         && !crate::moves::too_far(text) && !matches!(crate::evolve::lock::locked_topic(text), Some(t) if t == "sexual content" || t == "people under 18")
 }
 
+/// What a sentence after an emote was.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Read {
     /// About what she showed. `at` is which one, when they named it.

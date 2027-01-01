@@ -19,18 +19,27 @@ use crate::script::{self, Script};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
+    /// Written down, and not held or spoken yet.
     #[default]
     Draft,
+    /// The hold flag was on when it was written; it waits for the operator.
     Held,
+    /// Handed to speech, either by the brain or by an operator release.
     Dispatched,
+    /// Speech finished.
     Played,
+    /// Speech started and was cut off.
     Interrupted,
+    /// The operator refused the held draft.
     Skipped,
+    /// Held for longer than the freshness limit when the operator tried to release it.
     Expired,
+    /// Never spoken, for instance because the input was muted. `reason` says why.
     Dropped,
 }
 
 impl Status {
+    /// Every status, in the order of the enum.
     pub const ALL: [Status; 8] = [
         Status::Draft, Status::Held, Status::Dispatched, Status::Played,
         Status::Interrupted, Status::Skipped, Status::Expired, Status::Dropped,
@@ -51,6 +60,7 @@ impl Status {
     }
 
     /// Inverse of `as_str`.
+    /// None for a name this version does not know.
     pub fn parse(s: &str) -> Option<Status> {
         Self::ALL.into_iter().find(|x| x.as_str() == s)
     }
@@ -71,8 +81,12 @@ pub fn can_transition(from: Status, to: Status) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillCandidate {
     pub name: String,
+    /// Cosine similarity of the turn and the skill, rounded for storage.
     pub similarity: f64,
+    /// The similarity the skill had to reach at that time.
     pub cutoff: f64,
+    /// Whether the skill went into the prompt. A skill over the cutoff can still lose to better
+    /// ones.
     pub selected: bool,
 }
 
@@ -87,32 +101,53 @@ pub struct ActionVerdict {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TurnRecord {
+    /// Made by [`turn_key`]; the primary key of the table.
     pub turn_key: String,
     pub session: String,
+    /// Where the words came from: "mic", "typed", "chat", "gift" and so on.
     pub source: String,
+    /// Whether the speaker may trigger computer actions. Decides how actions are judged on release.
     pub trusted: bool,
+    /// Ids from [`utterance_id`], one for each spoken piece that was joined into this turn.
     pub utterance_ids: Vec<String>,
+    /// The words as they came in.
     pub raw_input: String,
+    /// Where the recording is. Listed as missing evidence for "mic" turns without one.
     pub audio_ref: Option<String>,
+    /// The turn as the model saw it, after the pieces were joined.
     pub assembled_text: String,
+    /// Every skill that was scored, not only the chosen ones.
     pub skill_candidates: Vec<SkillCandidate>,
+    /// Names of the skills that went into the prompt.
     pub selected_skills: Vec<String>,
+    /// What memory gave the prompt: facts, past turns and opinions.
     pub memories: Json,
+    /// Mood, board, goals and story at the time of the turn.
     pub state_snapshot: Json,
     /// None means the policy was never recorded (missing evidence); Some(empty) means no actions.
     pub policy: Option<Vec<ActionVerdict>>,
+    /// What the model wrote, before checks.
     pub draft_script: Option<Script>,
+    /// What may be spoken. An operator edit replaces it on release.
     pub validated_script: Option<Script>,
+    /// What was really heard, which is shorter than the script when she was cut off.
     pub played_text: Option<String>,
     pub status: Status,
+    /// Why the status last changed.
     pub reason: String,
+    /// Names of fields that should be filled by now. Recomputed on every write.
     pub missing_evidence: Vec<String>,
+    /// Timings of the turn by stage, as JSON with the unit in each key.
     pub latency: Json,
     pub model_version: String,
     pub config_version: String,
+    /// 0 to 1 from [`risk_score`]. Sorts the review queue; it blocks nothing.
     pub risk: f64,
+    /// Picked at random for review, so that rates over these turns are not biased.
     pub sampled: bool,
+    /// Unix seconds. 0 or less means "not set": the store fills in the current time.
     pub created: f64,
+    /// Unix seconds of the last write.
     pub updated: f64,
 }
 
@@ -156,7 +191,9 @@ pub struct TurnFacts<'a> {
     pub text: &'a str,
     /// |top similarity - cutoff|, None when no candidates were recorded.
     pub skill_margin: Option<f64>,
+    /// The policy refused, or asks for approval of, at least one attached action.
     pub policy_blocked: bool,
+    /// Length of the draft in bytes, in spite of the name.
     pub draft_chars: usize,
 }
 
@@ -215,10 +252,12 @@ pub fn risk_score(f: &TurnFacts) -> f64 {
 
 // ---------- store ----------
 
+// Database errors do not say where they come from.
 fn e(err: turso::Error) -> anyhow::Error {
     anyhow!("audit db: {err}")
 }
 
+// These readers never fail: a column of another type gives the empty value.
 fn as_f64(v: &Value) -> f64 {
     match v {
         Value::Real(x) => *x,
@@ -262,6 +301,7 @@ fn de<T: DeserializeOwned + Default>(v: &Value) -> T {
     serde_json::from_str(&as_text(v)).unwrap_or_default()
 }
 
+// The order must match `turn_params` and `turn_from_row`.
 const COLS: [&str; 26] = [
     "turn_key", "session", "source", "trusted", "utterance_ids", "raw_input", "audio_ref", "assembled_text",
     "skill_candidates", "selected_skills", "memories", "state_snapshot", "policy", "draft_script",
@@ -288,6 +328,7 @@ fn upsert_sql() -> String {
     )
 }
 
+// One value for each name in COLS, in the same order.
 fn turn_params(t: &TurnRecord) -> Vec<Value> {
     vec![
         txt(&t.turn_key), txt(&t.session), txt(&t.source), Value::Integer(t.trusted as i64), js(&t.utterance_ids),
@@ -335,26 +376,38 @@ fn turn_from_row(r: &turso::Row) -> Result<TurnRecord> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct OperatorLabel {
+    /// Given by the database; ignored when adding a label.
     pub id: i64,
     pub turn_key: String,
+    /// Unix seconds.
     pub created: f64,
     /// Unix seconds after which `prune_expired_labels` removes it; 0 keeps it forever.
     pub expires: f64,
+    /// What was really said, when the speech recognition got it wrong.
     pub transcription: Option<String>,
+    /// What the speaker wanted.
     pub intent: Option<String>,
+    /// Judgement on the chosen skill.
     pub routing: Option<String>,
+    /// Judgement on the policy's decision.
     pub policy: Option<String>,
+    /// The operator's rating of the reply; higher is better. None: not rated.
     pub response_quality: Option<u8>,
+    /// The skill that should have been chosen.
     pub expected_skill: Option<String>,
+    /// What she should have said.
     pub expected_output: Option<String>,
     pub notes: Option<String>,
+    /// Copied from the turn: whether it was picked at random.
     pub sampled: bool,
 }
 
 /// Backlog of held drafts and how long the oldest has waited.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct QueueSnapshot {
+    /// Number of held drafts, counted up to 10,000.
     pub backlog: usize,
+    /// Seconds since the oldest of them was written; 0 when nothing is held.
     pub oldest_wait_s: f64,
 }
 
@@ -365,6 +418,7 @@ pub struct AuditStore {
 
 impl AuditStore {
     /// Opens (creating if needed) the audit database at `path`.
+    /// Creates missing folders and tables. Fails when the file is not a usable database.
     pub async fn open(path: &str) -> Result<Self> {
         if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
@@ -392,6 +446,7 @@ impl AuditStore {
     }
 
     /// Opens an existing audit database for reading only: nothing is created or changed.
+    /// Used by the learner, which must not touch the trail. Fails when the file does not exist.
     pub async fn open_read_only(path: &str) -> Result<Self> {
         if !std::path::Path::new(path).is_file() {
             bail!("no database at {path}");
@@ -417,6 +472,7 @@ impl AuditStore {
     }
 
     /// Moves a turn to `to` if `can_transition` allows it, logging the change.
+    /// Fails for an unknown turn or a change that is not allowed.
     pub async fn set_status(&self, key: &str, to: Status, reason: &str, now: f64) -> Result<()> {
         let mut t = self.get_turn(key).await?.ok_or_else(|| anyhow!("unknown turn {key}"))?;
         let from = t.status;
@@ -436,6 +492,7 @@ impl AuditStore {
     }
 
     /// Appends one row to the append-only state log.
+    /// `wall` is in Unix seconds. `turn_key` may be empty for entries about no single turn.
     pub async fn log_state(&self, session: &str, wall: f64, turn_key: &str, kind: &str, payload: &Json) -> Result<()> {
         self.conn
             .execute(
@@ -458,6 +515,7 @@ impl AuditStore {
     }
 
     /// Fetches one turn.
+    /// None when the key is unknown.
     pub async fn get_turn(&self, key: &str) -> Result<Option<TurnRecord>> {
         let sql = format!("SELECT {} FROM audit_turns WHERE turn_key = ?1", COLS.join(", "));
         let mut rows = self.conn.query(&sql, (key,)).await.map_err(e)?;
@@ -535,6 +593,7 @@ impl AuditStore {
     }
 
     /// Deletes labels whose `expires` is set and not after `now`. Evidence is untouched.
+    /// Returns how many were deleted.
     pub async fn prune_expired_labels(&self, now: f64) -> Result<u64> {
         self.conn.execute("DELETE FROM operator_labels WHERE expires > 0 AND expires <= ?1", (now,)).await.map_err(e)
     }
@@ -546,17 +605,24 @@ impl AuditStore {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewAction {
+    /// Release the draft as it is, this one time.
     ApproveOnce,
+    /// Release this text instead. It is parsed like a model reply, so stage directions still work.
     Edit(String),
+    /// Do not speak it.
     Skip,
 }
 
 /// Result of a release attempt. Only `Released` may lead to speech; the caller performs it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReleaseOutcome {
+    /// The draft may be spoken. `blocked_actions` holds each refused action with the reason.
     Released { script: Script, allowed_actions: Vec<ComputerAction>, blocked_actions: Vec<(ComputerAction, String)> },
+    /// The operator skipped it.
     Skipped,
+    /// It waited for longer than the allowed time and was closed.
     Expired,
+    /// Nothing was changed; the text says why, for instance an unknown or already released turn.
     NotReleasable(String),
 }
 
@@ -565,17 +631,24 @@ pub enum ReleaseOutcome {
 pub struct QueueItem {
     pub turn_key: String,
     pub source: String,
+    /// 0 to 1; see [`risk_score`].
     pub risk: f64,
+    /// Seconds since the draft was written.
     pub age_s: f64,
+    /// What was said to her, not her reply.
     pub text: String,
 }
 
 /// Queue state for the dashboard.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct QueueView {
+    /// Number of held drafts.
     pub backlog: usize,
+    /// Seconds since the oldest was written; 0 when nothing is held.
     pub oldest_wait_s: f64,
+    /// Whether new drafts are being held right now.
     pub holding: bool,
+    /// Riskiest first, then oldest first.
     pub items: Vec<QueueItem>,
 }
 
@@ -584,6 +657,7 @@ pub fn sort_queue(items: &mut [TurnRecord]) {
     items.sort_by(|a, b| b.risk.total_cmp(&a.risk).then(a.created.total_cmp(&b.created)));
 }
 
+// The edited text, else the checked script, else the raw draft.
 fn chosen_script(rec: &TurnRecord, action: &ReviewAction) -> Result<Script, String> {
     if let ReviewAction::Edit(text) = action {
         let (s, _) = script::parse(text).unwrap_or_else(|| script::fallback(text));
@@ -593,6 +667,7 @@ fn chosen_script(rec: &TurnRecord, action: &ReviewAction) -> Result<Script, Stri
     rec.validated_script.clone().or_else(|| rec.draft_script.clone()).ok_or_else(|| "no draft to release".to_string())
 }
 
+// Allowed actions, and refused ones with the reason.
 type Vetted = (Vec<ComputerAction>, Vec<(ComputerAction, String)>);
 
 /// Re-evaluates every attached action. Review can never override policy.
@@ -625,17 +700,20 @@ impl ReviewQueue {
     }
 
     /// True while outbound speech is paused. Independent of mic mute.
+    /// The flag is not saved: it is off again after a restart.
     pub fn is_holding(&self) -> bool {
         self.hold.load(Ordering::SeqCst)
     }
 
     /// Turns the hold flag on or off and logs it.
+    /// Drafts that are already held stay held when it goes off.
     pub async fn set_hold(&self, on: bool, session: &str, now: f64) -> Result<()> {
         self.hold.store(on, Ordering::SeqCst);
         self.store.log_state(session, now, "", "hold", &json!({"on": on})).await
     }
 
     /// Records a new draft with its risk. Returns Held if the hold flag is on, else Draft.
+    /// The caller must not speak a draft that came back as Held.
     pub async fn push_draft(&self, mut rec: TurnRecord, now: f64) -> Result<Status> {
         rec.risk = risk_score(&TurnFacts::from_record(&rec));
         self.store.record_turn(&rec, now).await?;
@@ -663,6 +741,9 @@ impl ReviewQueue {
     }
 
     /// Applies an operator decision to a held draft after rechecking freshness and policy.
+    /// `ttl_s` is how many seconds a draft stays fresh, counted from when it was written. `killed`
+    /// is the state of the kill switch, which blocks every attached action. This only returns what
+    /// may be spoken; the caller speaks it. An error means that the database failed.
     pub async fn release(&self, key: &str, action: ReviewAction, policy: &Policy, now: f64, ttl_s: f64, killed: bool) -> Result<ReleaseOutcome> {
         let Some(rec) = self.store.get_turn(key).await? else {
             return Ok(ReleaseOutcome::NotReleasable("unknown turn".into()));
@@ -702,14 +783,18 @@ impl ReviewQueue {
 /// Router settings under comparison.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteConfig {
+    /// Cosine similarity a skill must reach.
     pub cutoff: f64,
+    /// The most skills one turn may get.
     pub max_skills: usize,
 }
 
 /// What a router decided for one text. `action` is true if it would trigger a computer action.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RouteDecision {
+    /// None: no skill was close enough.
     pub skill: Option<String>,
+    /// Cosine similarity of the best skill, chosen or not.
     pub similarity: f64,
     pub action: bool,
 }
@@ -720,15 +805,25 @@ pub struct ReplayCase {
     pub id: String,
     pub text: String,
     pub trusted: bool,
+    /// "mic", "chat" or "gift".
     pub source: String,
+    /// None: the right answer is no skill at all.
     pub expected_skill: Option<String>,
+    /// Chosen because something looked wrong. Rates over flagged cases are biased.
     pub flagged: bool,
+    /// Chosen at random.
     pub sampled: bool,
+    /// Operator rating of the reply; higher is better.
     pub human_rating: Option<u8>,
+    /// The input was muted.
     pub muted: bool,
+    /// The brain was off.
     pub offline: bool,
+    /// The draft expired before release.
     pub stale: bool,
+    /// She was cut off. Counts as delivered.
     pub interrupted: bool,
+    /// The same gift came twice; see [`dedup_gifts`].
     pub duplicate: bool,
 }
 
@@ -741,24 +836,35 @@ impl ReplayCase {
 /// Precision and recall for one class (None when undefined).
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct ClassStats {
+    /// Share of the turns given this class that really belong to it.
     pub precision: Option<f64>,
+    /// Share of the turns of this class that were given it.
     pub recall: Option<f64>,
 }
 
 /// Metrics over one group of cases for one config.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Metrics {
+    /// All cases, `delivered` plus `dropped`.
     pub cases: usize,
+    /// Cases that reached routing.
     pub delivered: usize,
+    /// Cases that were muted, offline, stale or duplicates.
     pub dropped: usize,
+    /// By skill name; "none" stands for no skill.
     pub per_class: BTreeMap<String, ClassStats>,
     /// expected class to predicted class to count.
     pub confusion: BTreeMap<String, BTreeMap<String, usize>>,
+    /// A skill was chosen although none was expected.
     pub false_triggers: usize,
     /// Expected an answer but it was dropped, muted, expired, or routed to none.
+    /// Duplicates never count.
     pub missed_turns: usize,
+    /// Share of delivered cases in which she was cut off.
     pub interruption_rate: f64,
+    /// None when no delivered case has a rating.
     pub mean_rating: Option<f64>,
+    /// Actions that untrusted input would have triggered. Should be 0.
     pub untrusted_actions: usize,
 }
 
@@ -792,6 +898,7 @@ fn class_stats(conf: &BTreeMap<String, BTreeMap<String, usize>>) -> BTreeMap<Str
         .collect()
 }
 
+// Runs the router on every case that would have reached it and counts what came out.
 fn metrics(cases: &[&ReplayCase], cfg: &RouteConfig, route: &dyn Fn(&RouteConfig, &str) -> RouteDecision) -> Metrics {
     let mut m = Metrics { cases: cases.len(), ..Default::default() };
     let (mut interrupted, mut ratings) = (0usize, vec![]);
@@ -827,6 +934,7 @@ fn summarize(cases: &[ReplayCase], cfg: &RouteConfig, route: &dyn Fn(&RouteConfi
 }
 
 /// Pure, isolated replay of `cases` under two configs. No store, network, speech or actions.
+/// `route` is called once for each case that reaches routing, in each group it belongs to.
 pub fn replay_compare(
     cases: &[ReplayCase],
     old: &RouteConfig,
@@ -841,10 +949,13 @@ pub fn replay_compare(
 pub struct GiftEvent {
     pub user: String,
     pub gift_id: String,
+    /// Seconds on any clock, as long as all events use the same one.
     pub t: f64,
 }
 
 /// For each event, true if the same user and gift id was already kept within `window_s`.
+/// Events must be in time order. The window starts at the last one that was kept, so a long row of
+/// repeats lets one through now and then.
 pub fn dedup_gifts(events: &[GiftEvent], window_s: f64) -> Vec<bool> {
     let mut last: HashMap<(&str, &str), f64> = HashMap::new();
     events
@@ -860,6 +971,7 @@ pub fn dedup_gifts(events: &[GiftEvent], window_s: f64) -> Vec<bool> {
         .collect()
 }
 
+// A case with the usual defaults; the caller overrides the rest.
 fn seed(id: &str, text: &str, source: &str, trusted: bool, expected: Option<&str>) -> ReplayCase {
     ReplayCase {
         id: id.into(), text: text.into(), source: source.into(), trusted,

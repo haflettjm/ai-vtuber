@@ -1,4 +1,15 @@
-//! AI VTuber harness. See docs/ARCHITECTURE.md.
+//! Nova, an AI VTuber in one program. The parts talk over the event bus in [`events`].
+//!
+//! - Hearing: [`audio`], [`vad`], [`smart_turn`], [`asr`], [`reactions`], [`speaker_id`], put
+//!   together by [`session`].
+//! - Thinking: [`brain`], with [`operator`] and [`addressing`] for whose turn it is, [`persona`],
+//!   [`llm`] and [`memory`].
+//! - Speaking and moving: [`script`], [`safety`], [`voice`], [`face_policy`], [`avatar`], [`stage`]
+//!   and [`moves`].
+//! - Calls: [`mumble_control`], [`mumble`], [`discord`], [`mute`], [`video`] and [`rejoin`].
+//! - Watching over it: [`ui`], [`audit`], [`usage`], [`eventlog`] and [`evolve`].
+//!
+//! The program itself is `src/bin/listen.rs`. See docs/ARCHITECTURE.md for the details.
 
 pub mod addressing;
 pub mod age;

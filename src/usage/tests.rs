@@ -1,3 +1,5 @@
+//! Tests for the counting of model use, and a check that no request goes around it.
+
 use super::*;
 use crate::llm::{LlmConfig, OpenAiCompat};
 use axum::response::IntoResponse;

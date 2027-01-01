@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// What a run has used so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Spent {
+    /// Started calls, also those that failed.
     pub calls: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -24,8 +26,10 @@ pub struct Spent {
 }
 
 impl Spent {
+    /// Prompt and completion together.
     pub fn tokens(&self) -> u64 { self.prompt_tokens + self.completion_tokens }
 
+    /// What was used after `start`, an earlier copy.
     pub fn since(&self, start: &Self) -> Self {
         Self {
             calls: self.calls - start.calls,
@@ -48,14 +52,18 @@ pub struct Metered {
 }
 
 impl Metered {
+    /// `spent` is shared, so the caller can read it while the run goes on.
     pub fn new(llm: Arc<dyn Llm>, spent: Arc<Mutex<Spent>>, cancel: CancelToken, max_calls: u64) -> Self {
         Self { llm: crate::usage::tagged(llm, "Learning"), spent, cancel, max_calls, max_tokens: 0 }
     }
 
+    /// The same with a limit on prompt and completion tokens together. The call that goes over it
+    /// still finishes.
     pub fn with_tokens(self, max_tokens: u64) -> Self { Self { max_tokens, ..self } }
 }
 
 impl Llm for Metered {
+    /// A failed call is tried once more after 2 seconds, and both count.
     fn chat(&self, messages: Vec<Msg>, json: bool) -> BoxFuture<'_, Result<ChatReply>> {
         Box::pin(async move {
             for last_try in [false, true] {
@@ -94,7 +102,9 @@ impl Llm for Metered {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Reply {
+    /// As the model wrote it.
     pub raw: String,
+    /// The words without cues and tags. Empty when `raw` is not a valid script.
     pub spoken: String,
     pub words: usize,
     pub skills: Vec<String>,
@@ -105,6 +115,7 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// Reads and checks what the model wrote.
     pub fn read(raw: &str, casual: bool, skills: Vec<String>) -> Self {
         let (script, faults) = golden::read(raw);
         let spoken = script.map(|s| crate::brain::plain_text(&s)).unwrap_or_default();
@@ -132,23 +143,29 @@ pub struct Prompt {
     pub skills: Vec<String>,
 }
 
+/// All it takes to answer a line as she would.
 pub struct Rehearsal {
+    /// The model she talks with.
     pub speaker: Arc<dyn Llm>,
     pub embedder: Arc<dyn Embed>,
+    /// Her persona and the name of the owner, as in her real prompt.
     pub persona: String,
     pub owner: String,
     pub mood: MoodConfig,
+    /// The most skills in one prompt, and the similarity they need, as in the config.
     pub max_skills: usize,
     pub cutoff: f32,
 }
 
 impl Rehearsal {
+    /// The prompt she would get for this line, without any talk before it.
     pub fn prompt(&self, skills: &SkillSet, said: &str) -> Result<Prompt> {
         let picked = skills.pick(&self.embedder.embed(said)?, self.max_skills, self.cutoff);
         let messages = crate::brain::rehearse::messages(&self.persona, &picked, said, &self.owner, &self.mood);
         Ok(Prompt { messages, skills: picked.into_iter().map(|(n, _)| n).collect() })
     }
 
+    /// Asks the model for one reply.
     pub async fn say(&self, p: &Prompt, casual: bool) -> Result<Reply> {
         let r = self.speaker.chat(p.messages.clone(), false).await?;
         Ok(Reply::read(&r.text, casual, p.skills.clone()))

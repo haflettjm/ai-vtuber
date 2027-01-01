@@ -21,24 +21,32 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast::{error::RecvError, Receiver};
 
-/// Replies per run, worst first.
+/// The most replies in one run, worst first.
 const LIMIT: usize = 3;
+/// How often it looks whether someone speaks. So a run stops within about this time.
 const TICK: Duration = Duration::from_millis(100);
 /// A run that was told to stop is dropped after this long, whatever it is doing.
 const LAST_WORD: Duration = Duration::from_millis(500);
+/// The use of tokens is saved this often, so that a crash does not hide it.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// In seconds.
 const DAY: f64 = 24.0 * 3600.0;
+/// The notes about past runs, next to the proposals.
 const FILE: &str = "learning-runs.json";
 
+/// A question about the present moment, answered anew each time.
 type Ask = Box<dyn Fn() -> bool + Send + Sync>;
 /// What the owner thinks of her moves, and whether a stage is open to try others on.
 type Moves = Box<dyn Fn() -> (Vec<crate::moves::Judged>, bool) + Send + Sync>;
+/// Makes the evolver for one run, with the models chosen at that time. Tests put in their own.
 type Make = Box<dyn Fn(Config) -> BoxFuture<'static, Result<Evolver>> + Send + Sync>;
 
 /// What is going on around her right now.
 pub struct Around {
     /// Someone speaks, or she makes or speaks a reply.
     pub busy: Ask,
+    /// She is in a voice call. No run of her own starts then, but one that the owner started goes
+    /// on.
     pub in_call: Ask,
     /// Someone here said they are under 18.
     pub someone_young: Ask,
@@ -47,11 +55,13 @@ pub struct Around {
 /// How long it has to be quiet, and how often she learns by herself.
 #[derive(Debug, Clone, Copy)]
 struct Pace {
+    // `settle` is the quiet before any run; the others only count for runs of her own.
     /// Before any run starts or goes on.
     settle: Duration,
     idle_after: Duration,
     /// Instead of `idle_after` when nobody spoke since Nova started: the last session is over.
     after_session: Duration,
+    /// Least seconds from the start of one such run to the start of the next.
     every: f64,
 }
 
@@ -65,6 +75,7 @@ impl Pace {
     }
 }
 
+/// How a run ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum End {
@@ -81,19 +92,23 @@ pub enum End {
     CutOff,
 }
 
+/// The last run, as the page shows it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LastRun {
     /// Unix time.
     pub started: f64,
     pub ended: f64,
+    /// She started it herself.
     pub idle: bool,
     pub how: End,
     pub error: String,
     pub looked_at: usize,
     /// Body moves that were tried again.
     pub moves: usize,
+    /// Proposals that wait for the owner now.
     pub staged: usize,
+    /// What became of each reply, in words for the page.
     pub notes: Vec<String>,
     pub spent: Spent,
 }
@@ -115,14 +130,18 @@ struct Book {
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+// `Waiting`: for the people around her to be quiet.
 enum Phase { Resting, Waiting, Running }
 
+/// The run that is on, or an empty one with `Resting`.
 struct Now {
     phase: Phase,
     idle: bool,
+    /// What it is doing, in words for the page.
     line: String,
     started: f64,
     staged: usize,
+    /// Shared with the run, which counts up in it.
     spent: Arc<Mutex<Spent>>,
     /// Ends the run for good.
     stop: CancelToken,
@@ -131,8 +150,10 @@ struct Now {
 }
 
 #[derive(Default)]
+// What one go left behind. An `upto` of 0 means that this part did not get to its end.
 struct Passed { report: Report, newest: f64, moves: Option<motion::Outcome>, moves_upto: u64, emotes: Option<motion::Outcome>, emotes_upto: f64 }
 
+/// When something was last heard.
 struct Quiet {
     /// Any sound or reply.
     sound: Instant,
@@ -143,8 +164,10 @@ struct Quiet {
     searched: bool,
 }
 
+/// Decides when a run may go on and keeps what the page shows. One for each running Nova.
 pub struct Learner {
     cfg: Config,
+    /// The folder with the session logs.
     runs: PathBuf,
     around: Around,
     pace: Pace,
@@ -152,6 +175,7 @@ pub struct Learner {
     moves: Moves,
     /// How people take her emotes. Without a brain there is none.
     emotes: std::sync::OnceLock<Arc<crate::emotes::Emotes>>,
+    /// The choice of the owner, and why it could not be read.
     settings: Mutex<(Settings, Option<String>)>,
     now: Mutex<Now>,
     quiet: Mutex<Quiet>,
@@ -164,6 +188,8 @@ fn unix_now() -> f64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).
 pub type Parts = Option<(Arc<dyn Embed>, Arc<Memory>)>;
 
 impl Learner {
+    /// `runs` is the folder with the session logs. Reads the choice of the owner and the notes
+    /// about earlier runs. Nothing starts before [`Self::watch`] or [`Self::start`].
     pub fn new(cfg: &Config, runs: impl Into<PathBuf>, around: Around, parts: Parts) -> Arc<Self> {
         let make: Make = Box::new(move |cfg| {
             let parts = parts.clone();
@@ -175,6 +201,7 @@ impl Learner {
         Self::with(cfg, runs.into(), around, Pace::from_config(cfg), make, Box::new(|| (crate::moves::judged(), crate::stage::watched())))
     }
 
+    /// As `new`, with the parts that tests replace.
     fn with(cfg: &Config, runs: PathBuf, around: Around, pace: Pace, make: Make, moves: Moves) -> Arc<Self> {
         let mut cfg = cfg.clone();
         // In here nothing is applied without a click.
@@ -196,10 +223,13 @@ impl Learner {
     /// Lets her learn from how people take her emotes, too.
     pub fn hear(&self, brain: &crate::brain::Brain) { let _ = self.emotes.set(brain.emotes()); }
 
+    /// The proposals.
     pub fn store(&self) -> Store { Store::new(&self.cfg) }
 
+    /// The config as it was at the start. The choice of the owner is in [`Self::settings`].
     pub fn config(&self) -> &Config { &self.cfg }
 
+    /// What the owner chose on the page.
     pub fn settings(&self) -> Settings { self.settings.lock().unwrap().0.clone() }
 
     /// Keeps the choice of the owner. A run with a reviewer that is no longer chosen ends.
@@ -213,6 +243,7 @@ impl Learner {
         Ok(s)
     }
 
+    /// The state for the page.
     pub fn status(&self) -> Value {
         let (settings, warning) = self.settings.lock().unwrap().clone();
         let (last, today) = {
@@ -229,7 +260,8 @@ impl Learner {
         })
     }
 
-    /// Learn now. A second click while a run is on does nothing.
+    /// Learn now. Fails when no model is chosen to review. A second click while a run is on does
+    /// nothing.
     pub fn start(self: &Arc<Self>) -> Result<()> { self.begin(false, None) }
 
     /// Ends the run that is on, if any.
@@ -239,6 +271,7 @@ impl Learner {
         n.pause.cancel();
     }
 
+    /// Starts a run in the background. `mined` is what the search found, when there was one.
     fn begin(self: &Arc<Self>, idle: bool, mined: Option<Mined>) -> Result<()> {
         if self.settings().reviewer == Reviewer::Off { bail!("Choose first which model reviews her past replies. You find that under Settings."); }
         let stop = CancelToken::new();
@@ -260,6 +293,8 @@ impl Learner {
     /// Whether a run of her own may go on right now.
     fn may_idle(&self) -> bool { self.is_quiet() && !(self.around.in_call)() && !(self.around.someone_young)() }
 
+    /// One run from start to end. Talk interrupts it: a run of the owner then waits and goes on, a
+    /// run of her own ends.
     async fn work(self: Arc<Self>, idle: bool, mut mined: Option<Mined>, stop: CancelToken) {
         let started = self.now.lock().unwrap().started;
         let spent = self.now.lock().unwrap().spent.clone();
@@ -397,6 +432,7 @@ impl Learner {
         all.iter().any(|f| f.newest > upto).then_some(all)
     }
 
+    /// What the owner said of kinds of moves rather than of one gesture or face.
     fn about_moves(&self) -> Vec<String> {
         self.emotes.get().map_or(vec![], |e| e.findings().iter().filter(|f| f.cue().is_none()).take(4).map(|f| f.sentence()).collect())
     }
@@ -408,6 +444,7 @@ impl Learner {
         tokio::task::spawn_blocking(move || on.block_on(friction::mine(&runs, None, &friction::Options { min_strength: 0.0, mood, voice_match }))).await?
     }
 
+    /// Writes down how the run stands.
     fn save(&self, last: &LastRun) {
         let mut b = self.book.lock().unwrap();
         if last.idle && let Some(r) = b.idle_runs.last_mut() { r.1 = last.spent.tokens(); }
@@ -463,6 +500,8 @@ impl Learner {
         b.idle_runs.iter().all(|r| unix_now() - r.0 >= self.pace.every) && most > 0 && used_today(&b) < most - most / 5 && { drop(b); self.may_idle() }
     }
 
+    /// Searches the logs for something to learn from and starts a run when there is any. Once after
+    /// each talk.
     fn look(self: Arc<Self>) {
         self.quiet.lock().unwrap().searched = true;
         tokio::spawn(async move {
@@ -480,6 +519,7 @@ impl Learner {
     }
 }
 
+/// Tokens of her own runs in the last 24 hours.
 fn used_today(b: &Book) -> u64 { b.idle_runs.iter().filter(|r| unix_now() - r.0 < DAY).map(|r| r.1).sum() }
 
 #[cfg(test)]

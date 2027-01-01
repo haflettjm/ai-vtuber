@@ -9,26 +9,43 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// The `[operator]` section of config.toml. Scores run from 0 to 1. A score at or over a `_yes`
+/// value counts as yes, one at or under a `_no` value as no, and what lies between stays open.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OperatorConfig {
+    /// Off: turns are taken by pauses and words alone.
     pub enabled: bool,
     /// "auto" = Jev when api_key_env is set, else local; "local" = local only; "jev" = Jev with local fallback.
     pub backend: String,
+    /// Address of the Jev service, without the `/v1/systemone` path.
     pub base_url: String,
     pub model: String,
+    /// Name of the environment variable that holds the key, never the key itself.
     pub api_key_env: String,
+    /// Limit for the whole request. After it the local rules decide.
     pub timeout_ms: u64,
+    /// From here she answers at once.
     pub turn_complete_yes: f64,
+    /// Up to here she waits for more, for `hold_extra_ms`.
     pub turn_complete_no: f64,
+    /// Not read anywhere: `addressed_no` alone decides.
     pub addressed_yes: f64,
+    /// Under this the line was not for her.
     pub addressed_no: f64,
+    /// From here she stops talking for the speaker.
     pub wants_floor_yes: f64,
+    /// Up to here she talks on.
     pub wants_floor_no: f64,
+    /// From here an interruption is banter: she reacts and then finishes her thought.
     pub interject_yes: f64,
+    /// From here a line between others is worth a quip.
     pub comedic_yes: f64,
+    /// Seconds between two quips that nobody asked for.
     pub chime_in_cooldown_s: f64,
+    /// Extra milliseconds to wait when a sentence seems unfinished.
     pub hold_extra_ms: u64,
+    /// Skip local voices that are not recognized. Mumble and Discord callers are never skipped.
     #[serde(default)]
     pub ignore_unknown_speakers: bool,
 }
@@ -57,20 +74,29 @@ impl Default for OperatorConfig {
     }
 }
 
+/// What the operator knows about the moment. It is sent to Jev as JSON, so the field names are part
+/// of the questions in [`Operator::build_request_body`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct OperatorState {
     pub nova_currently_speaking: bool,
+    /// The line she is saying now; empty when she is silent.
     pub nova_current_line: String,
+    /// The last exchanges, oldest first. Only the last three are sent.
     pub recent_exchange: Vec<String>,
+    /// The whole turn so far.
     pub user_utterance: String,
+    /// None: she has not spoken yet.
     #[serde(default)]
     pub seconds_since_nova_spoke: Option<f64>,
+    /// Scene and mode from the situation probe, such as "direct_chat".
     #[serde(default)]
     pub situation: String,
     #[serde(default)]
     pub speaker_name: String,
+    /// "owner", "friend", "guest" or "chat_viewer".
     #[serde(default)]
     pub speaker_role: String,
+    /// "mic", "typed", "mumble", "discord" or "stream_chat".
     #[serde(default)]
     pub channel: String,
     /// The newest line alone; `user_utterance` can also hold earlier parts of the same turn.
@@ -82,6 +108,7 @@ pub struct OperatorState {
     /// Whom her last line was for; empty when it was for nobody in particular.
     #[serde(default)]
     pub nova_spoke_to: String,
+    /// What she last said, whoever it was for.
     #[serde(default)]
     pub nova_last_line: String,
     /// Someone other than this speaker has talked since she last spoke.
@@ -95,44 +122,70 @@ pub struct OperatorState {
     pub turn_for_nova: bool,
 }
 
+/// How sure the judge is of each answer, 0 (no) to 1 (yes).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct OperatorScores {
+    /// The speaker has finished the thought.
     pub turn_complete: f64,
+    /// The line is meant for her.
     pub addressed_to_nova: f64,
+    /// A quick joke would land, even if the line is not for her.
     pub comedic_opening: f64,
+    /// The speaker wants her to stop talking.
     pub user_wants_floor: f64,
+    /// The interruption is a short reaction to what she is saying.
     pub same_topic_interjection: f64,
 }
 
+/// What to do with a line that came while she was silent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum TurnAction {
+    /// Do not answer. The text is the reason, such as "not_addressed".
     Ignore(&'static str),
+    /// Throw a short quip into talk that was not for her.
     ChimeIn,
+    /// Answer without waiting for the usual gap.
     ReplyNow,
+    /// Wait this many milliseconds longer: the sentence seems unfinished.
     WaitMore(u64),
+    /// Undecided: use the usual gap.
     DefaultGap,
 }
 
+/// What to do with a line that came while she was speaking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum OverlapAction {
+    /// Stop and listen.
     CancelAndYield,
+    /// React briefly, then finish the thought.
     InterjectAndResume,
+    /// Talk on at full volume.
     UnduckAndContinue,
+    /// Undecided: let the brain's word list decide.
     FallbackLexical,
 }
 
+/// One judgement, with where it came from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OperatorDecision {
+    /// "jev" or "local".
     pub source: &'static str,
+    /// The model that answered, or "local".
     pub model: String,
+    /// Token counts as the service reported them.
     pub usage: Option<Value>,
     pub scores: OperatorScores,
+    /// Applies when she was silent.
     pub turn_action: TurnAction,
+    /// Applies when she was speaking.
     pub overlap_action: OverlapAction,
+    /// How long the judgement took, rounded to 0.1 ms.
     pub latency_ms: f64,
+    /// Why the local rules stepped in. None when they were the plan or Jev answered.
     pub fallback_reason: Option<String>,
 }
 
+/// Turns scores into an action for a line that came while she was silent.
 pub fn decide_turn(cfg: &OperatorConfig, scores: OperatorScores) -> TurnAction {
     if scores.addressed_to_nova < cfg.addressed_no {
         if scores.turn_complete >= cfg.turn_complete_yes
@@ -151,6 +204,7 @@ pub fn decide_turn(cfg: &OperatorConfig, scores: OperatorScores) -> TurnAction {
     TurnAction::DefaultGap
 }
 
+/// Turns scores into an action for a line that came while she was speaking.
 pub fn decide_overlap(cfg: &OperatorConfig, scores: OperatorScores) -> OverlapAction {
     if scores.user_wants_floor >= cfg.wants_floor_yes {
         if scores.same_topic_interjection >= cfg.interject_yes {
@@ -164,18 +218,23 @@ pub fn decide_overlap(cfg: &OperatorConfig, scores: OperatorScores) -> OverlapAc
     OverlapAction::FallbackLexical
 }
 
+// A line that ends with one of these goes on.
 const TRAILING_INCOMPLETE: [&str; 13] = [
     "and", "but", "because", "so", "or", "if", "like", "um", "uh", "that", "to", "the", "a",
 ];
+// One or two words that make a whole turn.
 const KNOWN_COMPLETE_SHORT: [&str; 28] = [
     "yes", "yeah", "yep", "no", "nope", "ok", "okay", "sure", "thanks", "thank you", "hi", "hey", "hello",
     "bye", "good", "nice", "cool", "wait", "stop", "hold on", "please", "sorry", "what", "why", "who",
     "when", "where", "how",
 ];
+// Words that ask for the floor.
 const STOP_WORDS: [&str; 4] = ["wait", "stop", "no", "but"];
+// Words that mean "drop it", so she does not come back to her thought.
 const HARD_STOP_WORDS: [&str; 10] = [
     "wait", "stop", "no", "shut", "nevermind", "anyway", "forget", "wrong", "switch", "change",
 ];
+// Words that only show that someone is listening.
 const BACKCHANNELS: [&str; 17] = [
     "yeah", "mm", "uh-huh", "ok", "okay", "right", "nice", "haha", "wow", "mhm", "thanks", "lol", "lmao",
     "true", "real", "yep", "yup",
@@ -202,6 +261,8 @@ pub(crate) fn is_explicit_stop(text: &str) -> bool {
         | "nova please stop" | "stop talking" | "nova stop talking" | "never mind" | "nevermind")
 }
 
+/// Judges a line with word lists and punctuation. No network; always gives an answer. Used when Jev
+/// is off, late or broken.
 pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
     let trimmed = state.user_utterance.trim();
     let words = clean_words(trimmed);
@@ -275,6 +336,7 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
     }
 }
 
+/// Judges whose turn it is. Built by the brain when `[operator]` is enabled.
 pub struct Operator {
     cfg: OperatorConfig,
     api_key: Option<String>,
@@ -290,11 +352,13 @@ struct SystemOneResp {
 }
 
 #[derive(Debug, Deserialize)]
+// "noul" is the service's word for a yes or no answer with a probability.
 struct NoulAnswer {
     noul: Option<f64>,
 }
 
 impl Operator {
+    /// Reads the key from the environment or `.env`, unless the backend is "local".
     pub fn from_config(cfg: OperatorConfig) -> Self {
         let api_key = if cfg.backend != "local" && !cfg.api_key_env.trim().is_empty() {
             crate::config::env_var(&cfg.api_key_env)
@@ -308,10 +372,12 @@ impl Operator {
         Self { cfg, api_key, http }
     }
 
+    /// The config it was made with.
     pub fn config(&self) -> &OperatorConfig {
         &self.cfg
     }
 
+    /// The request for Jev: the state and five yes or no questions.
     pub fn build_request_body(&self, state: &OperatorState) -> Value {
         let mut recent = state.recent_exchange.clone();
         if recent.len() > 3 {
@@ -366,6 +432,7 @@ impl Operator {
         })
     }
 
+    // Fails when one of the three main answers is missing; the two about jokes count as 0 then.
     async fn call_jev(&self, state: &OperatorState, key: &str) -> Result<(OperatorScores, String, Option<Value>)> {
         let url = format!("{}/v1/systemone", self.cfg.base_url.trim_end_matches('/'));
         let body = self.build_request_body(state);
@@ -396,6 +463,9 @@ impl Operator {
         Ok((scores, model, parsed.usage))
     }
 
+    /// Judges one line and publishes OPERATOR_DECISION. Never fails: when Jev does not answer in
+    /// time, the local rules do and `fallback_reason` says why. Both actions are filled in; the
+    /// caller uses the one that fits.
     pub async fn evaluate(&self, state: &OperatorState, bus: &Bus) -> OperatorDecision {
         let start = Instant::now();
         let wants_jev = self.cfg.backend == "jev" || (self.cfg.backend == "auto" && self.api_key.is_some());

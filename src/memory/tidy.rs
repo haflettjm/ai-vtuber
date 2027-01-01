@@ -6,8 +6,10 @@ use super::words::{compare, content, name_key, passing, plain_line, tokens, Same
 use super::{Who, HERSELF};
 use serde::Serialize;
 
+/// One suggestion for the memory page.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Proposal {
+    /// Counts from 1 within one search. It is how the page says which ones were accepted.
     pub id: usize,
     /// merge, change or drop.
     pub action: String,
@@ -15,6 +17,7 @@ pub struct Proposal {
     pub facts: Vec<i64>,
     /// Their wording when this was proposed.
     pub before: Vec<String>,
+    /// The new wording. Empty for a drop.
     pub text: String,
     pub kind: String,
     pub importance: i64,
@@ -23,14 +26,17 @@ pub struct Proposal {
     pub about_kind: String,
     /// Another name of theirs that the fact tells.
     pub also: Option<String>,
+    /// As in [`super::NewFact`]: empty for her owner, else the name.
     pub heard_from: String,
     pub first_hand: bool,
+    /// The reason, in words for the owner.
     pub why: String,
 }
 
 /// Verbs that go on about the same person after a comma.
 const VERBS: &[&str] = &["is", "was", "has", "had", "claims", "says", "self", "identifies", "likes", "loves", "hates", "dislikes", "works", "plays", "owes", "lives", "wants", "plans", "builds", "makes", "runs",
     "knows", "keeps", "enjoys", "prefers", "studies", "streams", "owns", "calls", "goes", "uses", "hosts", "writes", "draws", "joined", "asked"];
+/// Words at the start of a fact that are not somebody's name.
 const NO_NAME: &[&str] = &["there", "mumble", "discord", "house", "nova", "user", "the", "all", "it", "this", "that", "she", "he", "they", "someone", "everyone", "a", "an", "call", "stream", "running", "her", "his", "their"];
 
 fn is_joke(f: &FactRow) -> bool {
@@ -70,6 +76,7 @@ fn lasting(f: &FactRow, name: &str, jokes: &[Vec<String>]) -> Option<String> {
     (out.split_whitespace().count() >= 2 && !out.starts_with(' ')).then_some(out)
 }
 
+/// Whether the fact began with something passing that is now cut away.
 fn gone_before(all: &[(&'static str, String)], part: &str) -> bool { all.first().is_some_and(|(_, first)| first != part && passing(first)) }
 
 /// Says plainly who claims what.
@@ -87,9 +94,12 @@ fn other_name(text: &str, name: &str) -> Option<String> {
     (name_key(&found) != name_key(name)).then_some(found)
 }
 
+/// A fact with what the rules made of it. `text` is `None` when nothing of it should stay.
 struct Seen<'a> { fact: &'a FactRow, name: Option<String>, kind_of_name: String, text: Option<String>, joke: bool }
 
-/// Proposals from fixed rules alone. `embed` gives the vector of a wording, to find repeats.
+/// Proposals from fixed rules alone. `embed` gives the vector of a wording, to find repeats, and
+/// `close` is the distance at which two wordings are the same. Pinned facts are left alone. Every
+/// pair of facts about the same one is compared, so this is slow for long lists.
 pub fn by_rule(facts: &[FactRow], who: &[Who], embed: &dyn Fn(&str) -> Vec<f32>, close: f64) -> Vec<Proposal> {
     let jokes: Vec<Vec<String>> = facts.iter().filter(|f| is_joke(f)).map(|f| content(&f.text, &[])).collect();
     let seen: Vec<Seen> = facts.iter().filter(|f| !f.pinned).map(|f| {

@@ -17,33 +17,45 @@ use tokio::sync::Notify;
 
 // ---------- StimulusQueue ----------
 
+/// Who goes first in the [`StimulusQueue`]. The lowest number wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Priority {
+    /// Must be handled before anything else.
     Critical = 0,
+    /// From the owner.
     Owner = 1,
+    /// The answer to something she asked for.
     ToolResult = 2,
+    /// From anyone else.
     External = 3,
+    /// Her own ideas, when nothing else waits.
     Idle = 4,
 }
 
+/// Something she could react to.
 #[derive(Debug, Clone)]
 pub struct Stimulus {
     pub id: u64,
     pub priority: Priority,
+    /// Free text for logs, such as "mic".
     pub source: String,
     pub text: String,
+    /// Whether it may lead to privileged actions.
     pub trusted: bool,
     pub created_at: Instant,
+    /// How long it is worth a reaction. None: for ever.
     pub ttl: Option<Duration>,
 }
 
 impl Stimulus {
+    /// True once the time to live is over.
     pub fn is_expired(&self) -> bool {
         self.ttl.is_some_and(|t| self.created_at.elapsed() >= t)
     }
 }
 
+// `seq` keeps equal priorities in the order they came.
 struct QueuedStimulus {
     seq: u64,
     item: Stimulus,
@@ -72,6 +84,8 @@ impl Ord for QueuedStimulus {
     }
 }
 
+/// A queue by priority, first in first out within each. Old entries drop out by themselves. So far
+/// only the demo in `src/bin/harness.rs` uses it.
 #[derive(Default)]
 pub struct StimulusQueue {
     heap: BinaryHeap<QueuedStimulus>,
@@ -79,16 +93,19 @@ pub struct StimulusQueue {
 }
 
 impl StimulusQueue {
+    /// Starts empty.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Adds an item behind the others of its priority.
     pub fn push(&mut self, item: Stimulus) {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.heap.push(QueuedStimulus { seq, item });
     }
 
+    /// The next one that is still fresh. Expired ones on the way are thrown away.
     pub fn pop(&mut self) -> Option<Stimulus> {
         while let Some(q) = self.heap.pop() {
             if !q.item.is_expired() {
@@ -98,10 +115,12 @@ impl StimulusQueue {
         None
     }
 
+    /// Also counts expired entries that were not taken out yet.
     pub fn len(&self) -> usize {
         self.heap.len()
     }
 
+    /// False while only expired entries are left, so `pop` can still return None.
     pub fn is_empty(&self) -> bool {
         self.heap.is_empty()
     }
@@ -109,6 +128,7 @@ impl StimulusQueue {
 
 // ---------- CancelToken ----------
 
+/// Tells running work to stop. Clones share the same state.
 #[derive(Clone, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
@@ -116,29 +136,37 @@ pub struct CancelToken {
 }
 
 impl CancelToken {
+    /// Starts uncancelled.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Stops the work and wakes everyone in [`cancelled`](Self::cancelled).
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 
+    /// Makes the token usable for the next turn. Work that has not noticed the cancel yet goes on,
+    /// so call it only when the old turn is over.
     pub fn reset(&self) {
         self.flag.store(false, Ordering::SeqCst);
     }
 
+    /// Whether the work should stop. For loops that cannot wait on [`cancelled`](Self::cancelled).
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
     }
 
+    /// Whether both are clones of one token, not whether their state is equal.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.flag, &other.flag)
     }
 
+    /// Waits until the token is cancelled; returns at once when it already is.
     pub async fn cancelled(&self) {
         while !self.is_cancelled() {
+            // Register before the second check, or a cancel in between would be missed.
             let n = self.notify.notified();
             tokio::pin!(n);
             n.as_mut().enable();
@@ -159,16 +187,21 @@ struct EpisodeOutput {
     open_threads: Vec<String>,
 }
 
+/// Writes her diary: turns talk into entries with the background model. The brain calls it between
+/// turns. Shortening old entries is in `src/story.rs`.
 pub struct Summarizer {
     pub mem: Arc<Memory>,
     pub llm: Arc<dyn Llm>,
     pub embedder: Arc<dyn Embed>,
     pub bus: Bus,
+    /// The running session. Turns of older ones are written down first.
     pub session: String,
+    /// How many turns make one entry. Under 1 counts as 1.
     pub every_turns: i64,
 }
 
 impl Summarizer {
+    /// Nothing runs until [`maybe_summarize`](Self::maybe_summarize) is called.
     pub fn new(
         mem: Arc<Memory>,
         llm: Arc<dyn Llm>,
@@ -182,6 +215,8 @@ impl Summarizer {
 
     /// Writes the next diary entry when enough turns wait for one, or in any case with `force`.
     /// Turns left over from an earlier session go first and are always written down.
+    /// Returns the entry's id, or None when there was nothing to do. On an error the turns stay
+    /// waiting and are tried again next time.
     pub async fn maybe_summarize(&self, force: bool) -> Result<Option<i64>> {
         let every = self.every_turns.max(1);
         let (mark, turns) = self.mem.pending_turns(every.max(64)).await?;
@@ -231,16 +266,25 @@ impl Summarizer {
 
 // ---------- ActionRunner ----------
 
+/// What became of one action. The same fields go out as COMPUTER_ACTION.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ActionOutcome {
+    /// See [`ComputerAction::kind`].
     pub kind: String,
+    /// 0 to 4.
     pub tier: u8,
+    /// See [`ComputerAction::target`].
     pub target: String,
+    /// False also when it was allowed but the backend failed.
     pub allowed: bool,
+    /// "allowed", or why it did not run.
     pub reason: String,
+    /// What the backend returned; empty when it did not run.
     pub result: String,
 }
 
+/// Runs the model's actions: asks the policy, writes every one to the action log, allowed or not,
+/// and publishes it.
 pub struct ActionRunner {
     pub mem: Arc<Memory>,
     pub policy: Policy,
@@ -251,6 +295,7 @@ pub struct ActionRunner {
 }
 
 impl ActionRunner {
+    /// `session` is written into the action log with every action.
     pub fn new(
         mem: Arc<Memory>,
         policy: Policy,
@@ -262,6 +307,10 @@ impl ActionRunner {
         Self { mem, policy, kill, backend, bus, session: session.into() }
     }
 
+    /// Runs the actions one after another. `trusted` says whether the person behind them is
+    /// trusted. A refused or failed action does not stop the others. An error means that the log
+    /// could not be written; the remaining actions are then skipped, so that nothing runs
+    /// unrecorded.
     pub async fn run(&self, actions: Vec<ComputerAction>, trusted: bool) -> Result<Vec<ActionOutcome>> {
         let mut out = Vec::with_capacity(actions.len());
         for action in actions {

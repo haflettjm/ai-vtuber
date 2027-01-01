@@ -15,6 +15,7 @@ pub struct PastTurn {
     pub channel: Option<String>,
 }
 
+/// One page of old turns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HistoryPage {
     /// Oldest first.

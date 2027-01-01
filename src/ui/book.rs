@@ -6,8 +6,10 @@ use crate::lorebook::{self, Entry};
 use crate::memory::{alike, one_line, usable_name, FactChange, Memory, Shelf, Who, DIARY_CHARS, FACT_CHARS, KINDS};
 use axum::extract::DefaultBodyLimit;
 
+/// The most facts, and the most diary entries, in one imported file.
 const MAX_IMPORT: usize = 2000;
 
+/// The page and everything it asks for.
 pub(super) fn routes() -> Router<AppState> {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
     Router::new()
@@ -45,6 +47,7 @@ pub(super) fn from_here(headers: &HeaderMap) -> Result<(), Response> {
     if matches!(name, "127.0.0.1" | "localhost" | "[::1]") { Ok(()) } else { Err(err_resp(StatusCode::FORBIDDEN, "open this page through 127.0.0.1")) }
 }
 
+/// Her brain and memory for a request. With `change`, the `x-vtuber` header is required too.
 pub(super) fn brain(s: &AppState, headers: &HeaderMap, change: bool) -> Result<(Arc<Brain>, Arc<Memory>), Response> {
     from_here(headers)?;
     if change { require_vtuber(headers)?; }
@@ -53,6 +56,7 @@ pub(super) fn brain(s: &AppState, headers: &HeaderMap, change: bool) -> Result<(
     Ok((b, m))
 }
 
+/// The answer, or 400 with the reason. The page shows that text to the owner.
 fn done(r: anyhow::Result<Value>) -> Response {
     match r {
         Ok(v) => Json(v).into_response(),
@@ -88,6 +92,7 @@ async fn who_list(b: &Brain, m: &Memory, all: &[Who], facts: &[crate::memory::Fa
     }).collect())
 }
 
+/// The whole content of the page.
 async fn everything(b: &Brain, m: &Memory) -> anyhow::Result<Value> {
     let people: Vec<Value> = b.callers().all().await?.into_iter().map(|(key, c)| {
         let name = key.split_once(':').map_or(key.as_str(), |(_, n)| n).to_string();
@@ -115,6 +120,7 @@ async fn data(State(s): State<AppState>, headers: HeaderMap) -> Response {
     done(everything(&b, &m).await)
 }
 
+/// The memory as a file that [`import`] reads back.
 async fn export(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let (b, m) = match brain(&s, &headers, false) { Ok(x) => x, Err(r) => return r };
     let all = match everything(&b, &m).await { Ok(v) => v, Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")) };
@@ -173,6 +179,7 @@ async fn facts(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<F
 #[derive(Deserialize)]
 struct IdBody { id: i64 }
 
+/// Lets her learn a fact again that was marked as wrong.
 async fn again(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<IdBody>) -> Response {
     let (_, m) = match brain(&s, &headers, true) { Ok(x) => x, Err(r) => return r };
     steady(async move { m.allow_again(body.id).await?; Ok(json!({"id": body.id})) }).await
@@ -197,12 +204,14 @@ async fn who_merge(State(s): State<AppState>, headers: HeaderMap, Json(body): Js
 #[derive(Deserialize)]
 struct SplitBody { id: i64, name: String, #[serde(default)] names: Vec<String>, #[serde(default)] accounts: Vec<String>, #[serde(default)] facts: Vec<i64> }
 
+/// Moves some names, accounts and facts of an entry to a new one.
 async fn who_split(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<SplitBody>) -> Response {
     let (_, m) = match brain(&s, &headers, true) { Ok(x) => x, Err(r) => return r };
     steady(async move { Ok(json!({"id": m.split_who(body.id, &body.name, &body.names, &body.accounts, &body.facts).await?})) }).await
 }
 
 #[derive(Deserialize)]
+// `sure` holds the word "forget", typed by the owner.
 struct ForgetWho { id: i64, #[serde(default)] sure: String }
 
 async fn who_forget(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<ForgetWho>) -> Response {
@@ -213,6 +222,7 @@ async fn who_forget(State(s): State<AppState>, headers: HeaderMap, Json(body): J
     }).await
 }
 
+// Something she wanted to ask `who` about.
 #[derive(Deserialize)]
 struct ThreadBody { who: i64, id: i64 }
 
@@ -240,6 +250,7 @@ async fn try_out(State(s): State<AppState>, headers: HeaderMap, Json(body): Json
     }.await)
 }
 
+/// The state of the tidying and what it proposes.
 async fn tidy(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let (b, _) = match brain(&s, &headers, false) { Ok(x) => x, Err(r) => return r };
     Json(b.tidy_state()).into_response()
@@ -252,6 +263,7 @@ async fn tidy_start(State(s): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 #[derive(Deserialize)]
+// Places in the list of proposals.
 struct TidyBody { ids: Vec<usize> }
 
 async fn tidy_accept(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<TidyBody>) -> Response {
@@ -278,11 +290,13 @@ async fn diary(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<D
     }.await)
 }
 
+/// Adds or replaces one entry of the lorebook.
 async fn lore(State(s): State<AppState>, headers: HeaderMap, Json(entry): Json<Entry>) -> Response {
     let (_, m) = match brain(&s, &headers, true) { Ok(x) => x, Err(r) => return r };
     done(m.write_lore(&[entry]).await.map(|n| json!({"saved": n})))
 }
 
+// `shelf` is "people" with a `key`, or a name that [`Shelf::parse`] knows with an `id`.
 #[derive(Deserialize)]
 struct ForgetBody { shelf: String, id: Option<i64>, key: Option<String> }
 
@@ -302,6 +316,7 @@ async fn forget(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<
 #[derive(Deserialize)]
 struct ResetBody { shelf: String, #[serde(default)] sure: String }
 
+/// Empties one shelf.
 async fn reset(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<ResetBody>) -> Response {
     let (b, m) = match brain(&s, &headers, true) { Ok(x) => x, Err(r) => return r };
     done(async {

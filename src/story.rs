@@ -8,6 +8,7 @@ use crate::memory::{older_limit, one_line, TurnRow};
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
 
+/// The instructions for writing a diary entry.
 pub const ENTRY_PROMPT: &str = "Summarize this part of a voice conversation for the diary of Nova, the AI who took part in it. \
 Write at most 60 words, in the past tense. Name who said or did what. \
 Keep what a friend would remember: names, promises, plans, running jokes, big or sad news, how it ended. Leave out small talk. \
@@ -84,6 +85,8 @@ fn read_story(raw: &str, before: usize) -> Result<Vec<String>> {
 
 fn size(lines: &[String]) -> usize { lines.iter().map(|l| l.chars().count() + 3).sum() }
 
+/// The next piece of work on the diary. `Entry`: enough turns of this session wait. `Leftovers`:
+/// turns of an older session were never written down. `Compact`: the story has become too long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Job { Entry, Leftovers, Compact }
 

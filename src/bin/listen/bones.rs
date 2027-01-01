@@ -46,6 +46,7 @@ impl Pose {
     }
 }
 
+/// The figure in the window and the last commands it was given.
 #[derive(Default)]
 pub struct Viewport {
     avatar_tab: bool,
@@ -61,6 +62,7 @@ pub struct Viewport {
     viseme: String,
     weight: f32,
     rms: f32,
+    // Yaw, pitch and roll, in spite of the name.
     head_rpy: [f32; 3],
     emotions: [f32; 7],
     mood_label: String,
@@ -70,6 +72,7 @@ pub struct Viewport {
 }
 
 impl Viewport {
+    /// Takes in one event.
     pub fn apply(&mut self, e: &Event) {
         match e.kind.as_str() {
             VOICE_START => {
@@ -223,6 +226,7 @@ impl Viewport {
         })
     }
 
+    /// Draws the figure and its controls, `height` points high.
     pub fn show(&mut self, ui: &mut egui::Ui, height: f32) {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
