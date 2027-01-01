@@ -1,3 +1,5 @@
+//! Tests for learning, recalling, changing and undoing facts.
+
 use super::*;
 use crate::embed::{Embed, FakeEmbed};
 use crate::memory::{by_rule, choose, Proposal, Shelf};

@@ -10,9 +10,12 @@ use tokio::sync::Mutex;
 /// The only sentence a sample can say, so the endpoint cannot be used to spend on other text.
 pub const SAMPLE_TEXT: &str = "Hey, good to see you. This is how I sound when we talk.";
 
+/// A short recording of a voice, ready for the browser.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceSample {
+    /// Type of the audio, such as "audio/mpeg".
     pub mime: &'static str,
+    /// The whole file.
     pub audio: Vec<u8>,
 }
 

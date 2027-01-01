@@ -3,6 +3,17 @@
 //! Her language model writes keyframes, this file checks them, an open stage page turns them into
 //! a .vrma file and sends it back, and the file is kept in `data/moves`. The prompt, the angle
 //! rules and the file builder come from text-to-vrma (MIT, see licenses/text-to-vrma-MIT.txt).
+//!
+//! The way of a move, with the step it is in:
+//! * `make` starts a job, from the control page or from a `{move:...}` cue in a reply (`wish_from`,
+//!   `improvise`). `Waiting`: a local model is needed for talking first.
+//! * `think` asks the model. `Thinking`. A move that plays once is written as key poses
+//!   (`read_poses`), a repeating one as keyframes for every bone (`check_spec`).
+//! * `build` sends the result to the open stages. `Building`.
+//! * The first stage that is ready calls `keep`, which checks and saves the file. `Done`.
+//!
+//! There is one job at a time. Submodules: `know` and `motion` hold what she learned about moving,
+//! `reactions` what the owner thinks of a move, and `trial` makes moves only to measure them.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -26,16 +37,22 @@ pub use know::{try_out, use_skills};
 pub(crate) use know::suits;
 pub(crate) use reactions::{Judged, Reaction, Reason};
 
+/// Moves the owner keeps. Those she made up while talking do not count here.
 const MAX_MOVES: usize = 100;
+/// The largest .vrma file that is taken from a stage, in bytes.
 pub(crate) const MAX_FILE: usize = 4 * 1024 * 1024;
+/// The longest description, in characters.
 const MAX_ABOUT: usize = 200;
+/// The shortest and longest move, in seconds.
 const MIN_SECONDS: f64 = 1.5;
 const MAX_SECONDS: f64 = 15.0;
+/// The most keys for one bone, and the most poses in a move.
 const MAX_KEYS: usize = 40;
 /// Talk must have stopped for this long before a model on this machine works on a move.
 const QUIET: Duration = Duration::from_secs(2);
 /// A turn that never reports its end stops counting after this.
 const LONGEST_TURN: Duration = Duration::from_secs(60);
+/// A job that could not get a turn of the model in this time fails.
 const LONGEST_JOB: Duration = Duration::from_secs(15 * 60);
 /// How long an open stage may take to build the file.
 const BUILD_TIME: Duration = Duration::from_secs(25);
@@ -48,9 +65,12 @@ const SAME_SHOW: Duration = Duration::from_millis(1400);
 /// Moves she made up while talking. The oldest make room for new ones.
 const MAX_AUTO: usize = 40;
 
+/// A saved move: the `.json` file next to its `.vrma` file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Move {
+    /// Lower case letters, digits and underscores, at most 40. Also the name of its files.
     pub name: String,
+    /// The description it was made from.
     pub about: String,
     pub seconds: f64,
     #[serde(rename = "loop")]
@@ -79,7 +99,8 @@ impl Move {
     fn listed(&self) -> Self { Self { record: None, reactions: vec![], ..self.clone() } }
 }
 
-/// Holds no words of the conversation: what was asked for is `about` in the move itself.
+/// How a move came about and how it went. Holds no words of the conversation: what was asked for is
+/// `about` in the move itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub asked_by: AskedBy,
@@ -91,9 +112,11 @@ pub(crate) struct Record {
     /// The motion skills in them, with their versions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
-    /// The poses that the stage animated. None for a repeating move, which is written as keyframes.
+    /// The poses that the stage animated. `None` for a repeating move, which is written as
+    /// keyframes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poses: Option<Value>,
+    /// One of `PACES`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tempo: String,
     /// Balance, speed and so on, measured by the stage. See theater/src/nova/moves/score.js.
@@ -109,6 +132,7 @@ pub(crate) struct Record {
     pub private: bool,
 }
 
+/// Where the wish for a move came from.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum AskedBy {
@@ -138,9 +162,11 @@ pub(crate) fn heard(text: &str, owner: bool, young: bool) {
     if owner && !young { library().comment(text, Instant::now()); }
 }
 
+/// Words that name a move when someone asks for one.
 const MOVES: [&str; 40] = ["dance", "twirl", "spin", "pose", "wave", "jump", "hop", "bow", "curtsy", "kiss", "wink", "smirk", "pout", "stretch", "sway", "strut", "walk", "turn", "nod", "shrug", "salute", "clap",
     "flex", "kneel", "crouch", "lean", "shimmy", "wiggle", "stomp", "skip", "laugh", "smile", "frown", "tease", "beckon", "hug", "peace", "heart", "shocked", "bored"];
 
+/// The move that a text asks for, or `None` when it only mentions one.
 fn wanted_move(text: &str) -> Option<&'static str> {
     let text = text.to_lowercase();
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
@@ -154,12 +180,15 @@ fn wanted_move(text: &str) -> Option<&'static str> {
     asks.then(|| MOVES.iter().copied().find(|m| *m == words[at])).flatten()
 }
 
+/// How far a job is. A failed one keeps its reason in `error`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Step { Waiting, Thinking, Building, Done, Failed }
 
+/// The one move that is being made, or was made last.
 struct Job {
     id: u64,
+    /// The description.
     about: String,
     step: Step,
     error: String,
@@ -169,16 +198,21 @@ struct Job {
     /// When she wished for it herself. None for a move ordered on the page.
     wished: Option<Instant>,
     asked: AskedBy,
+    /// Someone under 18 was there when it was asked for.
     private: bool,
+    /// Characters the model has written so far.
     written: Arc<AtomicUsize>,
+    /// What the stage has to build. Null until then.
     spec: Value,
     /// Version of the instructions, and the motion skills in them.
     made_with: (String, Vec<String>),
+    /// When the present step began.
     since: Instant,
     task: Option<tokio::task::AbortHandle>,
 }
 
 impl Job {
+    /// The job as the pages see it. `percent` is a guess from the usual length of an answer.
     fn show(&self) -> Value {
         let mut v = json!({ "id": self.id, "about": self.about, "step": self.step, "error": self.error, "name": self.name });
         if matches!(self.step, Step::Thinking) {
@@ -194,12 +228,16 @@ impl Job {
 /// Length of a usual answer, for the progress number.
 static USUAL_LENGTH: AtomicUsize = AtomicUsize::new(500);
 
+/// Everything about moves that has to agree: the files, the job and what is on stage.
 #[derive(Default)]
 struct Library {
     dir: PathBuf,
     moves: Vec<Move>,
+    /// Sorted by when they were made.
     job: Option<Job>,
+    /// Number of the last job, counted from 1.
     jobs: u64,
+    /// The last description she wished for, and when.
     wished: Option<(String, Instant)>,
     /// The move that a stage reported last.
     shown: Option<(String, Instant)>,
@@ -207,6 +245,7 @@ struct Library {
     shows: Vec<Show>,
 }
 
+/// The model that writes moves, and the bus that tells when it is free.
 struct Maker { llm: Arc<dyn Llm>, bus: Bus }
 
 static LIBRARY: LazyLock<Mutex<Library>> = LazyLock::new(|| Mutex::new(Library::open(home())));
@@ -214,10 +253,12 @@ static MAKER: Mutex<Option<Arc<Maker>>> = Mutex::new(None);
 
 fn library() -> MutexGuard<'static, Library> { LIBRARY.lock().unwrap() }
 
+/// The folder of the moves. Tests get one of their own.
 fn home() -> PathBuf {
     if cfg!(test) { std::env::temp_dir().join(format!("nova-test-moves-{}", std::process::id())) } else { "data/moves".into() }
 }
 
+/// Whether a name is safe as a file name and as a cue.
 fn name_ok(name: &str) -> bool {
     (1..=40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
@@ -239,6 +280,8 @@ fn reserved(name: &str) -> bool {
 }
 
 impl Library {
+    /// Reads the saved moves. An entry without its animation, or with another name than its file,
+    /// is left out.
     fn open(dir: PathBuf) -> Self {
         let mut moves: Vec<Move> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
@@ -255,12 +298,14 @@ impl Library {
     fn path(&self, name: &str, kind: &str) -> PathBuf { self.dir.join(format!("{name}.{kind}")) }
     fn has(&self, name: &str) -> bool { self.moves.iter().any(|m| m.name == name) }
 
+    /// The name, or the name with the next free number.
     fn free_name(&self, wanted: &str) -> String {
         let base = if wanted.is_empty() { "move" } else { wanted };
         std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base}_{n}")))
             .find(|n| !self.has(n) && !reserved(n)).unwrap()
     }
 
+    /// Saves a move. `file` is the animation, left out when only the entry changed.
     fn write(&self, made: &Move, file: Option<&[u8]>) -> Result<(), String> {
         let fail = |e: anyhow::Error| format!("Could not save the move: {e:#}");
         if let Some(file) = file { crate::mumble::write_private(&self.path(&made.name, "vrma"), file).map_err(fail)?; }
@@ -268,6 +313,8 @@ impl Library {
         crate::mumble::write_private(&self.path(&made.name, "json"), &about).map_err(fail)
     }
 
+    /// Saves what a stage built for job `id`. The name comes from the description, or from the
+    /// model when the description is long.
     fn keep(&mut self, id: u64, file: &[u8]) -> Result<Move, Refused> {
         // Several stages may be open. The first one that answers wins.
         let job = self.job.as_ref().filter(|j| j.id == id && j.step == Step::Building).ok_or(Refused::Late)?;
@@ -309,6 +356,8 @@ impl Library {
         Ok(made)
     }
 
+    /// Renames a move and counts that as liking it. From then on it is no longer one that makes
+    /// room for others. Returns the name as it was stored.
     fn rename(&mut self, old: &str, new: &str) -> Result<String, String> {
         let at = self.moves.iter().position(|m| m.name == old).ok_or("There is no such move.")?;
         let new = slug(new);
@@ -341,6 +390,7 @@ impl Library {
         self.write(&self.moves[at], None)
     }
 
+    /// Deletes a move. `by_owner` is false when it only makes room, which says nothing about it.
     fn delete(&mut self, name: &str, by_owner: bool) -> Result<(), String> {
         let at = self.moves.iter().position(|m| m.name == name).ok_or("There is no such move.")?;
         std::fs::remove_file(self.path(name, "vrma")).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
@@ -351,6 +401,7 @@ impl Library {
         Ok(())
     }
 
+    /// Sets the step of a job, unless another job has taken its place.
     fn set(&mut self, id: u64, step: Step, error: &str) {
         if let Some(job) = self.job.as_mut().filter(|j| j.id == id) {
             job.step = step;
@@ -360,14 +411,18 @@ impl Library {
     }
 }
 
+/// Why a file from a stage was not taken: the job was over, the file is bad, or it could not be
+/// saved.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Refused { Late, Bad(String), Disk(String) }
 
+/// Sends the list of moves to every open stage.
 fn tell_stages() {
     let moves: Vec<Move> = library().moves.iter().map(Move::listed).collect();
     crate::stage::send(json!({ "t": "moves", "moves": moves }));
 }
 
+/// Plays a saved move on every open stage.
 pub(crate) fn play(name: &str) {
     began(name);
     crate::stage::send(json!({ "t": "stage", "set": {}, "do": { "clip": name } }));
@@ -403,13 +458,17 @@ pub(crate) fn show() -> Value {
     json!({ "thumbs": thumbs, "last": last, "moves": lib.moves.iter().map(Move::listed).collect::<Vec<_>>(), "job": lib.job.as_ref().map(Job::show), "ready": MAKER.lock().unwrap().is_some() })
 }
 
+/// The names of all saved moves.
 pub(crate) fn names() -> Vec<String> { library().moves.iter().map(|m| m.name.clone()).collect() }
 
+/// The animation file of a saved move.
 pub(crate) fn file(name: &str) -> Option<PathBuf> {
     let lib = library();
     lib.has(name).then(|| lib.path(name, "vrma"))
 }
 
+/// Takes the file that a stage built for job `id`, tells the other stages and plays it. A move she
+/// wished for while talking is saved but not played when it comes too late.
 pub(crate) fn keep(id: u64, file: &[u8]) -> Result<Move, Refused> {
     let mut lib = library();
     let made = lib.keep(id, file)?;
@@ -424,14 +483,17 @@ pub(crate) fn keep(id: u64, file: &[u8]) -> Result<Move, Refused> {
     Ok(made.listed())
 }
 
+/// A stage reports that a move ended, or was cut short.
 pub(crate) fn played(name: &str, finished: bool) -> Result<(), String> { library().played(name, finished) }
 
+/// See [`Library::rename`].
 pub(crate) fn rename(old: &str, new: &str) -> Result<String, String> {
     let name = library().rename(old, new)?;
     tell_stages();
     Ok(name)
 }
 
+/// Deletes a move because the owner wants it gone.
 pub(crate) fn delete(name: &str) -> Result<(), String> {
     library().delete(name, true)?;
     tell_stages();
@@ -504,8 +566,9 @@ pub(crate) fn wish_from(line: &str) -> bool {
     true
 }
 
-/// Now and then a reply comes without a description of her body. Then the move is made up
-/// from her words. `raw` is what has arrived of the reply.
+/// Now and then a reply comes without a description of her body. Then the move is made up from her
+/// words. `raw` is what has arrived of the reply. Does nothing with a local model, which cannot
+/// write a move while it writes a reply.
 pub(crate) fn improvise(raw: &str) {
     if MAKER.lock().unwrap().as_ref().is_none_or(|m| m.llm.idle().is_some()) { return; }
     if names().iter().any(|n| raw.contains(&format!("{{gesture:{n}}}"))) { return; }
@@ -516,7 +579,8 @@ pub(crate) fn improvise(raw: &str) {
     if let Err(e) = make(&format!("lively body language while saying: {}", words.trim()), None, false, true) { eprintln!("New move: {e}"); }
 }
 
-/// The speaker's model with room for a long answer.
+/// The speaker's model with room for a long answer. It uses another slot, so that the prompt cache
+/// of her replies stays as it is.
 pub fn llm_config(speaker: &LlmConfig) -> LlmConfig {
     LlmConfig { max_tokens: 6000, timeout_s: 300, temperature: 0.6, slot_id: Some(1), ..speaker.clone() }
 }
@@ -524,7 +588,9 @@ pub fn llm_config(speaker: &LlmConfig) -> LlmConfig {
 /// Lets her make moves with this model.
 pub fn start(llm: Arc<dyn Llm>, bus: Bus) { *MAKER.lock().unwrap() = Some(Arc::new(Maker { llm: crate::usage::tagged(llm, crate::usage::MOVES), bus })); }
 
-/// Starts a new move in the background and returns its number.
+/// Starts a new move in the background and returns its number. `mid_reply`: she wished for it while
+/// talking, so it is kept as one she made up. Such a job gives way to the next one; a job from the
+/// page does not, and then this fails.
 pub(crate) fn make(about: &str, seconds: Option<f64>, looped: bool, mid_reply: bool) -> Result<u64, String> {
     let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
     if about.is_empty() { return Err("Describe the move first.".into()); }
@@ -563,6 +629,7 @@ pub(crate) fn make(about: &str, seconds: Option<f64>, looped: bool, mid_reply: b
     Ok(id)
 }
 
+/// Stops the job, if there is one.
 pub(crate) fn cancel() {
     if let Some(task) = library().job.take().and_then(|j| j.task) { task.abort(); }
 }
@@ -589,7 +656,8 @@ struct Talk { events: Receiver<Event>, turn: Option<Instant> }
 impl Talk {
     fn new(bus: &Bus, mid_reply: bool) -> Self { Self { events: bus.subscribe(), turn: mid_reply.then(Instant::now) } }
 
-    /// Returns true when someone talks to her.
+    /// `Some(true)` when someone talks to her, `Some(false)` when her turn ends, `None` for
+    /// anything else.
     fn hear(&mut self, kind: &str) -> Option<bool> {
         match kind {
             events::USER_TURN => { self.turn = Some(Instant::now()); Some(true) }
@@ -599,6 +667,7 @@ impl Talk {
         }
     }
 
+    /// Returns once nobody has talked for [`QUIET`] and no turn is open.
     async fn quiet(&mut self) {
         let mut until = tokio::time::Instant::now() + QUIET;
         loop {
@@ -612,6 +681,7 @@ impl Talk {
         }
     }
 
+    /// Returns as soon as someone talks to her.
     async fn needed(&mut self) {
         loop {
             match self.events.recv().await {
@@ -623,6 +693,8 @@ impl Talk {
     }
 }
 
+/// Asks the model for a move and checks the answer. A bad answer is sent back once with the reason.
+/// A local model is stopped as soon as she is needed for a reply, and asked again afterwards.
 #[allow(clippy::too_many_arguments)]
 async fn think(llm: &dyn Llm, mut talk: Talk, id: u64, about: &str, seconds: Option<f64>, looped: bool, know: &[know::KnowHow], written: &Arc<AtomicUsize>) -> Result<Value, String> {
     // Only a model on this machine makes her replies wait for a move.
@@ -676,13 +748,16 @@ async fn think(llm: &dyn Llm, mut talk: Talk, id: u64, about: &str, seconds: Opt
     }
 }
 
+/// The bones a repeating move may use, by their VRM names.
 const BONES: [&str; 18] = [
     "hips", "spine", "chest", "upperChest", "neck", "head",
     "leftUpperArm", "leftLowerArm", "leftHand", "rightUpperArm", "rightLowerArm", "rightHand",
     "leftUpperLeg", "leftLowerLeg", "leftFoot", "rightUpperLeg", "rightLowerLeg", "rightFoot",
 ];
+/// The expressions a move can have.
 const FACES: [&str; 6] = ["happy", "angry", "sad", "relaxed", "surprised", "neutral"];
 
+/// The instructions for a repeating move, which is written as keyframes in JSON.
 fn system_prompt() -> String {
     format!(r#"You are a motion designer for a VRM humanoid character. Turn the description into keyframes.
 Answer with one JSON object only. No explanation and no code fence.
@@ -739,12 +814,15 @@ First line: length in seconds, 3 to 6; the face: happy, angry, sad, relaxed, sur
 /// Always between what she learned and the examples.
 const POSE_SAFETY: &str = "- Playful, never sexual: no grinding, no hips rolled at the camera, no bending over, no hands sliding over her body, no undressing. If the words want that, do not act them out: rh wag, the other hand on her waist, nose turned up.\n";
 
+/// Where a hand can go by name.
 const PLACES: [&str; 26] = ["rest", "waist", "thigh", "back", "chest", "heart", "crossed", "chin", "mouth", "cheek", "ear", "head", "nape", "up", "out", "front", "shrug", "wave", "hug", "paws", "crown", "hair", "lips", "kiss", "beckon", "wag"];
+/// What fingers can do.
 const FINGERS: [&str; 5] = ["relaxed", "open", "fist", "point", "peace"];
 /// What a leg can do, see theater/src/nova/moves/feet.js.
 const LEGS: [&str; 10] = ["flat", "toe", "in", "cross", "front", "behind", "side", "tap", "pop", "tip"];
 /// What her face can do, see theater/src/nova/moves/face.js.
 const FACE_WORDS: [&str; 19] = ["smile", "grin", "smirk", "pout", "kiss", "frown", "gasp", "tongue", "bite", "wink", "wide", "half", "shut", "brow", "worry", "mad", "up", "down", "away"];
+/// How fast a move goes from pose to pose.
 const PACES: [&str; 3] = ["slow", "easy", "quick"];
 /// What a pose may set: how many numbers follow, and the lowest and highest of each.
 const POSE_PARTS: [(&str, &[(f64, f64)]); 10] = [
@@ -851,6 +929,7 @@ fn mirror(mut spec: Value) -> Value {
     spec
 }
 
+/// A time in seconds and the numbers at that time.
 type Key<const N: usize> = (f64, [f64; N]);
 
 /// Reads `[t, a, b, c]` or `{"t": t, "r": [a, b, c]}` keys, in time order and inside the move.
@@ -879,7 +958,8 @@ fn keys<const N: usize>(what: &str, v: &Value, field: &str, end: f64, scale: f64
     Ok(out)
 }
 
-/// Checks what the model wrote. Small faults are repaired, the rest is refused with a reason.
+/// Checks the keyframes that the model wrote. Small faults are repaired, the rest is refused with a
+/// reason that the model can work with.
 fn check_spec(raw: &Value, seconds: Option<f64>, looped: bool) -> Result<Value, String> {
     let end = raw["duration"].as_f64().filter(|d| d.is_finite() && *d > 0.0).ok_or("it has no valid duration")?;
     if !(0.5..=30.0).contains(&end) { return Err(format!("a duration of {end} seconds is not possible")); }
@@ -987,6 +1067,7 @@ fn small_steps(list: &[Key<3>]) -> Vec<Key<3>> {
     out
 }
 
+/// The strongest expression in a move, or an empty text when there is none to speak of.
 fn main_face(spec: &Value) -> String {
     let peak = |v: &Value| v.as_array().into_iter().flatten().filter_map(|k| k["w"].as_f64()).fold(0.0, f64::max);
     spec["expressions"].as_object().into_iter().flatten().map(|(n, v)| (peak(v), n))

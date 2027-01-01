@@ -1,6 +1,11 @@
 //! What is really going on with her: where she is, who can see and hear her, what is broken, and
 //! what just changed. All of it is measured by this program. A task keeps the last known state,
 //! so a reply never waits for it. It lives in memory only and starts empty with every session.
+//!
+//! The path through this file: [`watch`] calls `look` once a second, [`Awareness`] keeps the result
+//! and what changed, and the brain asks it for three things. `prompt` describes her state, `check`
+//! holds what someone says about her against it, and `contradicts` keeps old memories that are
+//! wrong right now out of a reply.
 use crate::call_voices::CallVoices;
 use crate::mute::MuteSettings;
 use std::collections::BTreeMap;
@@ -11,6 +16,7 @@ mod claims;
 pub(crate) use claims::states_own;
 use claims::{Claim, Topic};
 
+/// How often the state is read.
 const EVERY: Duration = Duration::from_secs(1);
 /// Older than this, she is told how old it is.
 const AGED: Duration = Duration::from_secs(10);
@@ -32,14 +38,17 @@ const SAME_MISTAKE: Duration = Duration::from_secs(180);
 /// People correct what she said lately.
 const HER_LINES: usize = 3;
 
+/// Where she talks. `Local` is this computer's own microphone and speakers.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Place { #[default] Unknown, Local, Mumble, Discord }
 
 impl Place {
     fn name(self) -> &'static str { match self { Self::Mumble => "Mumble", Self::Discord => "Discord", _ => "" } }
+    /// Only in a call can others see or hear her from somewhere else.
     fn call(self) -> bool { matches!(self, Self::Mumble | Self::Discord) }
 }
 
+/// What her camera does in the call, as far as the program knows.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Camera {
     #[default] Unknown,
@@ -58,7 +67,9 @@ pub struct Facts {
     pub place: Place,
     /// On the way back into the call: nobody there hears or sees her.
     pub away: bool,
+    /// The name of the channel. `None` too when the name could be an address.
     pub channel: Option<String>,
+    /// The others in her channel. A name that is not safe for a prompt becomes "someone".
     pub people: Option<Vec<String>>,
     pub talking: Vec<String>,
     /// Who else shares video. An empty list proves nothing.
@@ -66,9 +77,13 @@ pub struct Facts {
     pub camera: Camera,
     /// She has a voice at all.
     pub voice: Option<bool>,
+    /// Her words cannot be heard here, because the call or this computer is muted.
     pub voice_muted: Option<bool>,
+    /// She does not hear this place.
     pub ears_muted: Option<bool>,
+    /// She hears nobody, wherever they are.
     pub deafened: Option<bool>,
+    /// Someone has a page open that shows her.
     pub stage_open: Option<bool>,
 }
 
@@ -105,6 +120,7 @@ pub(crate) fn look(calls: &crate::mumble_control::MumbleController, voices: Opti
     f
 }
 
+/// Reads the state of the camera from the words of the video worker.
 fn camera(s: &crate::video::VideoStatus) -> Camera {
     match (s.state, s.message.as_str()) {
         ("live", _) => Camera::Live,
@@ -116,6 +132,7 @@ fn camera(s: &crate::video::VideoStatus) -> Camera {
     }
 }
 
+/// Picks the mutes that count for the place she is in.
 fn mutes(f: &mut Facts, m: &MuteSettings) {
     let (ears, mouth) = match f.place {
         Place::Mumble => (m.mumble_input, m.mumble_output || m.local_output),
@@ -141,6 +158,7 @@ struct Inner {
     news: BTreeMap<&'static str, News>,
     /// Who came (true) or left, and when.
     moved: BTreeMap<String, (bool, Instant)>,
+    /// When she last got news, and when that was about people.
     told: Option<Instant>,
     told_people: Option<Instant>,
     mistakes: Vec<(Topic, Instant)>,
@@ -160,15 +178,20 @@ pub(crate) struct Checked {
     pub mistake: Option<serde_json::Value>,
 }
 
+/// Her state, shared between the task that watches and the replies that read it.
 #[derive(Default)]
 pub struct Awareness(Mutex<Inner>);
 
+/// The move she makes now. It is shared by the whole program, because the stage has no way to reach
+/// one session.
 static MOVING: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// The end of a move is not reported, so it counts for this long.
 const MOVE_LASTS: Duration = Duration::from_secs(4);
 
 /// A move began on her stage.
 pub(crate) fn moving(name: &str) { *MOVING.lock().unwrap_or_else(|e| e.into_inner()) = Some((name.replace('_', " "), Instant::now())); }
 
+/// The move that is still going on, when its name is safe to show.
 fn doing(now: Instant) -> Option<String> {
     MOVING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(_, at)| now.saturating_duration_since(*at) < MOVE_LASTS).and_then(|(m, _)| plain(m))
 }
@@ -230,7 +253,9 @@ impl Awareness {
         s.now = Some((new, now));
     }
 
+    /// Her voice came out, so an earlier failure is over.
     pub(crate) fn voice_worked(&self) { self.inner().voice_failed = None; }
+    /// A line could not be spoken. She is told for ten minutes, or until a line works again.
     pub(crate) fn voice_failed(&self) { self.inner().voice_failed = Some(Instant::now()); }
 
     /// The last known state while it still counts.
@@ -269,8 +294,9 @@ impl Awareness {
         claims::hers(text).into_iter().chain(claims::theirs(text)).any(|c| state(facts, c.topic).is_some_and(|is| is != c.yes))
     }
 
-    /// Holds what someone just told her against the state. `lines` are hers, the newest first.
-    /// Only fixed phrases are looked for, and none of their words go anywhere from here.
+    /// Holds what someone just told her against the state. `lines` are hers, the newest first. Only
+    /// fixed phrases are looked for, and none of their words go anywhere from here. `learn_from` is
+    /// the name to note when they tell something about their app; `None` learns nothing.
     pub(crate) fn check(&self, said: &str, lines: &[HerLine], learn_from: Option<&str>, now: Instant) -> Checked {
         let mut out = Checked::default();
         let world = claims::video_exists(said);
@@ -339,6 +365,7 @@ fn state(f: Option<&Facts>, topic: Topic) -> Option<bool> {
     }
 }
 
+/// Whether her voice reaches people. `None` when a part of the answer is not known.
 fn heard(f: &Facts) -> Option<bool> {
     if f.place == Place::Unknown { return None; }
     if f.away || f.voice == Some(false) || f.voice_muted == Some(true) { return Some(false); }
@@ -349,10 +376,12 @@ fn minutes(d: Duration) -> String {
     match d.as_secs() { 0..=59 => "less than a minute".into(), s @ 60..=7199 => format!("{} min", s / 60), s => format!("{} h", s / 3600) }
 }
 
+/// Up to three names, or only how many.
 fn some(names: &[String]) -> String {
     match names { [] => String::new(), [a] => a.clone(), [a, b] => format!("{a} and {b}"), [a, b, c] => format!("{a}, {b} and {c}"), more => format!("{} people", more.len()) }
 }
 
+/// The state in plain sentences. `picture`: she was sent a picture with this turn.
 fn describe(s: &Inner, picture: bool, now: Instant) -> String {
     let Some((f, _)) = &s.now else { return String::new() };
     let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t));
@@ -417,6 +446,7 @@ impl Inner {
         if first == after { self.news.remove(key); } else { self.news.insert(key, News { text, before: first, at }); }
     }
 
+    /// Notes who came and who left.
     fn people(&mut self, old: &[String], new: &[String], now: Instant) {
         if old.len().max(new.len()) > SMALL { self.moved.clear(); return; }
         for (names, others, came) in [(new, old, true), (old, new, false)] {

@@ -1,4 +1,8 @@
-//! Independent, persistent mute controls shared by the local and call transports.
+//! Mutes for every input and output, each on its own, kept in a file. The Mumble and Discord
+//! bridges read the same file for their outputs.
+//!
+//! A mute must never fail open. An input mute works at once, even when it cannot be saved, and work
+//! that began before it is thrown away: see [`MuteGate`].
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -7,14 +11,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// What a mute applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MuteRoute {
+    /// The microphone of this computer.
     LocalInput,
+    /// The speakers of this computer.
     LocalOutput,
+    /// What she hears in a Mumble call.
     MumbleInput,
+    /// What the others hear of her in a Mumble call.
     MumbleOutput,
+    /// What she hears in a Discord call.
     DiscordInput,
+    /// What the others hear of her in a Discord call.
     DiscordOutput,
     /// Every input at once, over the separate mutes, which it leaves as they are.
     Deafened,
@@ -30,6 +41,7 @@ pub struct MuteSettings {
     pub mumble_output: bool,
     pub discord_input: bool,
     pub discord_output: bool,
+    /// Closes all inputs at once. Their own settings stay as they were.
     pub deafened: bool,
 }
 
@@ -67,16 +79,23 @@ struct Inner {
     mumble_input: MuteGate,
     discord_input: MuteGate,
     deafened: MuteGate,
+    // A mute is on that the file does not know about.
     unsaved_input_mutes: AtomicBool,
 }
 
+/// The state of a gate at one moment.
+///
 /// A revision changes on every transition, even if a rapid toggle returns to its prior value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputGateState { pub muted: bool, pub generation: u64 }
 
+/// Tells whether sound that was heard earlier may still be used. Take the generation when the sound
+/// comes in and ask again before the result goes out: if the gate was closed in between, even for a
+/// moment, the answer is no. Clones share one gate.
 #[derive(Clone)]
 pub struct MuteGate {
     state: tokio::sync::watch::Sender<InputGateState>,
+    // Replies that a mute has to stop.
     turns: Arc<Mutex<Vec<crate::harness::CancelToken>>>,
 }
 
@@ -85,13 +104,18 @@ impl MuteGate {
         Self { state: tokio::sync::watch::channel(InputGateState { muted, generation: 0 }).0,
                turns: Arc::new(Mutex::new(Vec::new())) }
     }
+    /// The state right now.
     pub fn snapshot(&self) -> InputGateState { *self.state.borrow() }
+    /// Wakes up on every change.
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<InputGateState> { self.state.subscribe() }
+    /// Whether the gate is open and was never closed since `generation`.
     pub fn permits(&self, generation: u64) -> bool {
         let state = self.snapshot();
         !state.muted && state.generation == generation
     }
     /// Serialize the last validity check and synchronous publication against a mute change.
+    /// Runs `f` and returns true, or returns false when the gate has closed. A mute waits until `f`
+    /// is done, so keep it short, and do not change the gate in it.
     pub fn if_permitted(&self, generation: u64, f: impl FnOnce()) -> bool {
         let state = self.state.borrow();
         if state.muted || state.generation != generation { return false; }
@@ -99,15 +123,19 @@ impl MuteGate {
         true
     }
     /// Register a microphone-originated turn atomically with its generation check.
+    /// Returns false and cancels the token when the gate has closed. Otherwise a later mute cancels
+    /// the token.
     pub fn register_turn(&self, generation: u64, token: &crate::harness::CancelToken) -> bool {
         let state = self.state.borrow();
         if state.muted || state.generation != generation { token.cancel(); return false; }
         self.turns.lock().unwrap_or_else(|e| e.into_inner()).push(token.clone());
         true
     }
+    /// Call when the turn is over.
     pub fn unregister_turn(&self, token: &crate::harness::CancelToken) {
         self.turns.lock().unwrap_or_else(|e| e.into_inner()).retain(|item| !item.ptr_eq(token));
     }
+    // Changes the state, if it is a change, and cancels all registered turns.
     fn update(&self, muted: bool) {
         self.state.send_if_modified(|state| {
             if state.muted == muted { return false; }
@@ -125,6 +153,8 @@ impl MuteGate {
 pub struct MuteStore(Arc<Inner>);
 
 impl MuteStore {
+    /// A missing file means that nothing is muted. A broken one is an error, so that a lost mute is
+    /// noticed.
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         if path.file_name().is_none() {
@@ -143,16 +173,20 @@ impl MuteStore {
         })))
     }
 
+    /// All mutes as they apply now, saved or not.
     pub fn snapshot(&self) -> MuteSettings {
         self.0.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The mute itself. An input can also be closed because she is deafened.
     pub fn get(&self, route: MuteRoute) -> bool {
         self.0.settings.lock().unwrap_or_else(|e| e.into_inner()).route(route)
     }
 
+    /// Whether a mute is on that could not be saved. It would be lost in a restart.
     pub fn has_unsaved_mutes(&self) -> bool { self.0.unsaved_input_mutes.load(Ordering::SeqCst) }
 
+    /// The gate of an input, which also closes when she is deafened. None for other routes.
     pub fn input_gate(&self, route: MuteRoute) -> Option<MuteGate> {
         match route {
             MuteRoute::LocalInput => Some(self.0.local_input.clone()),
@@ -162,6 +196,7 @@ impl MuteStore {
         }
     }
 
+    /// The gate of the local speakers. Outputs of calls have none: their bridge reads the file.
     pub fn output_gate(&self) -> MuteGate { self.0.local_output.clone() }
 
     /// Closed while she is deafened; turns that no input gate covers register here.
@@ -184,7 +219,8 @@ impl MuteStore {
         }
     }
 
-    /// Persist the change before publishing it to readers.
+    /// Changes one mute and saves it. When saving fails, a new mute of anything with a gate stays
+    /// on and the error is returned; taking a mute away then changes nothing.
     pub fn set(&self, route: MuteRoute, muted: bool) -> io::Result<()> {
         let mut state = self.0.settings.lock().unwrap_or_else(|e| e.into_inner());
         // Engage an input mute immediately, even if validation or persistence fails.
@@ -220,6 +256,7 @@ impl MuteStore {
     }
 }
 
+// None when there is no file. A link is refused, since it could point to someone else's file.
 fn read_settings(path: &Path) -> io::Result<Option<MuteSettings>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {

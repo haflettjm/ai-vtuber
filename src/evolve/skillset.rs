@@ -11,6 +11,7 @@ pub(super) fn talking(mut files: BTreeMap<String, String>) -> BTreeMap<String, S
     files
 }
 
+/// The skills with their vectors, as they are or with an edit.
 pub struct SkillSet {
     /// File name to text.
     pub files: BTreeMap<String, String>,
@@ -29,6 +30,7 @@ impl SkillSet {
         Self::build(files, Some(self), embedder)
     }
 
+    /// Takes the vectors of texts that did not change from `known`, as making them costs time.
     fn build(files: BTreeMap<String, String>, known: Option<&Self>, embedder: &dyn Embed) -> Result<Self> {
         let mut skills = Skills::new("");
         for mut s in files.values().filter_map(|t| parse_skill(t)) {
@@ -44,10 +46,12 @@ impl SkillSet {
         Ok(Self { files, skills })
     }
 
-    /// Name and text of the skills that go into her prompt for this turn.
+    /// Name and text of the skills that go into her prompt for this turn. `turn` is the vector of
+    /// what was said, `max` and `cutoff` are as in the config.
     pub fn pick(&self, turn: &[f32], max: usize, cutoff: f32) -> Vec<(String, String)> {
         self.skills.select(turn, max, cutoff).into_iter().map(|(s, _)| (s.name.clone(), s.body.clone())).collect()
     }
 
+    /// Whether there is a skill with this `name` in its header, which is not always the file name.
     pub fn has(&self, name: &str) -> bool { self.skills.list.iter().any(|s| s.name == name) }
 }

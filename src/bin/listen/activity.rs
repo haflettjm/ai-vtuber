@@ -6,6 +6,7 @@ use vtuber::events::{self, Event};
 
 const USER_SURFACE: Color32 = Color32::from_rgb(21, 25, 33);
 
+/// Draws the talk of the session: what was heard, what she said and what went wrong.
 pub(super) fn show(ui: &mut egui::Ui, m: &Model) {
     let mut empty = true;
     for e in &m.session {

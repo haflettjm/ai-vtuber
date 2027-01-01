@@ -4,10 +4,13 @@
 use super::*;
 use tokio::sync::oneshot;
 
+/// Measurements by name, see `check_score`.
 pub(crate) type Score = BTreeMap<String, f64>;
 
+/// How long a stage may take to animate and measure a move.
 const TIME: Duration = Duration::from_secs(20);
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Who waits for which trial.
 static WAITING: Mutex<BTreeMap<u64, oneshot::Sender<Score>>> = Mutex::new(BTreeMap::new());
 
 /// Forgets the job also when the run ends in the middle.
@@ -29,6 +32,7 @@ pub(crate) async fn measure(spec: &Value) -> Result<Score, String> {
     }
 }
 
+/// The error of [`measure`] when nothing can be measured now. Callers compare it to know that.
 pub(crate) const NO_STAGE: &str = "her stage is not open";
 
 /// False when nobody waits for it: another stage was faster, or the run is over.
@@ -37,7 +41,8 @@ pub(crate) fn answer(id: u64, file: &[u8]) -> Result<bool, String> {
     Ok(WAITING.lock().unwrap().remove(&id).is_some_and(|w| w.send(score).is_ok()))
 }
 
-/// Asks for the poses of a move with these instructions, as `think` does while she talks.
+/// Asks for the poses of a move with these instructions, as `think` does while she talks. An
+/// unusable answer gets one more chance.
 pub(crate) async fn poses(llm: &dyn Llm, system: String, about: &str) -> anyhow::Result<Value> {
     let mut messages = vec![Msg::system(system), Msg::user(format!("Create this move: {about}\nIt goes with a line she is saying now: 3 to 6 seconds.\n"))];
     for last in [false, true] {

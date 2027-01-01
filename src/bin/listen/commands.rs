@@ -10,20 +10,31 @@ use vtuber::{
     events::{Bus, Event, TYPED_TEXT},
 };
 
+/// What the window asks for. None of these gives an answer; the result shows up as an event or in
+/// the status.
 pub enum Command {
+    /// Say this to her, as typed by the owner. Cut to 2000 characters.
     Say(String),
+    /// The local microphone.
     ToggleMute,
     SetMute(vtuber::mute::MuteRoute, bool),
+    /// Stop what she is saying.
     Interrupt,
+    /// A preset name or a voice id.
     SetVoice(String),
+    /// A `[situation]` mode, such as "auto".
     SetSituation(String),
+    /// Learn the owner's voice from the last clips.
     EnrollOwnerVoice,
+    /// Settings and password; an empty password means none.
     MumbleConnect(vtuber::mumble::MumbleSettings, String),
     MumbleDisconnect,
+    /// Settings and bot token.
     DiscordConnect(vtuber::discord::DiscordSettings, String),
     DiscordDisconnect,
 }
 
+/// Carries out the requests, one after another, until the window is gone.
 pub async fn serve(
     mut rx: mpsc::Receiver<Command>,
     bus: Bus,

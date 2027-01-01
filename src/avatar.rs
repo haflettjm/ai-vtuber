@@ -1,5 +1,6 @@
 //! VR and avatar control: hand-written OSC 1.0 over UDP, dry-run backend,
 //! bus state events, safety gating, and emergency stop.
+//! This is the only place where commands for her body leave the program.
 
 use crate::computer::KillSwitch;
 use crate::events::{Bus, Event, AVATAR_STATE, SPEECH_VISEME};
@@ -13,11 +14,17 @@ use serde_json::json;
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 
+/// Strength of her movements on the stage page, as multipliers: 1.0 is normal. Set under `[avatar]`
+/// in the config and changed live from the console.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AvatarTuning {
+    /// How firmly the body follows its target pose. Kept within 0.35 and 2.5.
     pub spring_stiffness: f32,
+    /// Movement while she talks. Kept within 0 and 2.2.
     pub talk_amplitude: f32,
+    /// Size of gestures. Kept within 0.2 and 2.
     pub gesture_amplitude: f32,
+    /// Sway while nothing happens. Kept within 0 and 2.
     pub idle_sway: f32,
 }
 
@@ -33,6 +40,7 @@ impl Default for AvatarTuning {
 }
 
 impl AvatarTuning {
+    /// The same values, each moved into its allowed range.
     pub fn clamped(self) -> Self {
         Self {
             spring_stiffness: self.spring_stiffness.clamp(0.35, 2.5),
@@ -43,19 +51,31 @@ impl AvatarTuning {
     }
 }
 
+/// The `[avatar]` section of config.toml.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AvatarConfig {
+    /// Off: every command is refused and nothing is sent.
     pub enabled: bool,
+    /// "dry-run" only records commands; "osc" sends them over UDP.
     pub backend: String,
+    /// Host and port that get the OSC messages. 9000 is the port VRChat listens on.
     pub osc_addr: String,
+    /// The model the stage page shows, in VRM format.
     pub vrm_path: String,
+    /// Folder with the animation clips for the stage page.
     pub animations_dir: String,
+    /// What moves her face: "neurosync", "heuristic", or "auto" for the first that loads.
     pub face_policy: String,
+    /// Folder with the two NeuroSync ONNX files.
     pub neurosync_dir: String,
+    /// See [`AvatarTuning::spring_stiffness`].
     pub spring_stiffness: f32,
+    /// See [`AvatarTuning::talk_amplitude`].
     pub talk_amplitude: f32,
+    /// See [`AvatarTuning::gesture_amplitude`].
     pub gesture_amplitude: f32,
+    /// See [`AvatarTuning::idle_sway`].
     pub idle_sway: f32,
 }
 
@@ -78,6 +98,7 @@ impl Default for AvatarConfig {
 }
 
 impl AvatarConfig {
+    /// The four movement settings, moved into their allowed ranges.
     pub fn tuning(&self) -> AvatarTuning {
         AvatarTuning {
             spring_stiffness: self.spring_stiffness,
@@ -89,39 +110,63 @@ impl AvatarConfig {
     }
 }
 
+/// What the stage page measured about her movement over about one second. The page posts it to the
+/// console server, which adds the warnings from [`diagnose`](Self::diagnose) and publishes it.
+/// Spans are the degrees a part moved between its two extremes in that time.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AvatarTelemetrySample {
+    /// Unix seconds. Filled in by the server.
     pub wall: f64,
     pub fps: f32,
+    /// Average time between two frames.
     pub dt_avg_ms: f32,
+    /// Longest time between two frames.
     pub dt_max_ms: f32,
+    /// Frames that took longer than 45 ms.
     pub hitches: u32,
+    /// How the face is driven: "arkit52", "vroid-fcl" or "preset", from most to least detail.
     pub rig_tier: String,
+    /// "listening", "thinking", "speaking" or "idle".
     pub phase: String,
     pub emotion: String,
     pub active_gestures: Vec<String>,
+    /// The animation clip with the most weight; empty when none plays.
     pub active_vrma: String,
+    /// Weight of that clip, 0 to 1.
     pub vrma_weight: f32,
     pub head_span_deg: f32,
     pub torso_span_deg: f32,
+    /// The arm that moved more.
     pub arms_span_deg: f32,
     pub fingers_span_deg: f32,
     pub hips_legs_span_deg: f32,
+    /// Distance between the extremes of the hip position.
     pub hips_shift_cm: f32,
+    /// Largest turn of one bone between two frames.
     pub max_step_deg: f32,
+    /// Fastest turn of one bone, in degrees per second.
     pub peak_vel_deg_s: f32,
+    /// Jumps of more than 4.5 degrees in a frame that was not late. They look like glitches.
     pub snap_count: u32,
+    /// The bone behind `max_step_deg`.
     pub worst_bone: String,
+    /// Closest a hand or forearm came to the mouth; 0 when it was not measured.
     pub min_hand_mouth_cm: f32,
+    /// Frames with an arm in front of her face.
     pub face_occluded_frames: u32,
     pub jaw_open_max: f32,
+    /// Mouth poses that were shown.
     pub visemes_ok: u32,
+    /// Mouth poses that came too late to show.
     pub visemes_dropped_stale: u32,
+    /// Mouth poses that came while the page did not think she was speaking.
     pub visemes_dropped_not_speaking: u32,
 }
 
 impl AvatarTelemetrySample {
+    /// Plain warnings about what looks wrong, empty when all is well. Low movement only counts
+    /// while she speaks and at least 15 mouth poses were shown.
     pub fn diagnose(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         if self.snap_count > 0 {
@@ -159,14 +204,17 @@ impl AvatarTelemetrySample {
     }
 }
 
+/// One argument of an OSC message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OscArg {
     Int(i32),
     Float(f32),
     Str(String),
+    /// Sent as a type tag only, without data.
     Bool(bool),
 }
 
+// OSC strings end with a zero byte and are padded to a multiple of four bytes.
 fn push_osc_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
     buf.push(0);
@@ -202,28 +250,43 @@ pub fn encode_osc(addr: &str, args: &[OscArg]) -> Vec<u8> {
     buf
 }
 
+/// Something the avatar can do. The brain and the thinker make these; the JSON form is tagged with
+/// `op`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AvatarCmd {
+    /// One of [`EMOTIONS`]; anything else shows the first one.
     Expression { emotion: String },
+    /// She starts or stops talking.
     Speaking { on: bool },
+    /// Plays a gesture by name.
     Gesture { name: String },
+    /// Where she looks, normally -1 to 1 on both axes. Sent as given.
     Gaze { x: f32, y: f32 },
+    /// Sets an avatar parameter. A name that starts with `/` is used as the whole OSC address.
     ParamFloat { name: String, value: f32 },
+    /// The same for a whole number.
     ParamInt { name: String, value: i32 },
+    /// The same for a switch.
     ParamBool { name: String, value: bool },
+    /// Shows text in the chat box of the VR app, at once and without opening the keyboard.
     Chatbox { text: String },
+    /// Walks and turns, each -1 to 1. It goes on until [`StopMove`](Self::StopMove).
     Move { forward: f32, strafe: f32, turn: f32 },
+    /// Stops walking and turning.
     StopMove,
+    /// Moves a body tracker; see [`valid_tracker_slot`] for the slots.
     TrackerPose { slot: String, pos: [f32; 3], rot: [f32; 3] },
 }
 
 /// Maps `script::EMOTIONS` labels to VRChat Expression integer indices.
+/// Returns 0 for a label it does not know.
 pub fn expression_index(emotion: &str) -> i32 {
     let key = emotion.trim().to_lowercase();
     EMOTIONS.iter().position(|&e| e == key).unwrap_or(0) as i32
 }
 
+/// Slots are "head" and "1" to "8".
 pub fn valid_tracker_slot(slot: &str) -> bool {
     slot == "head" || matches!(slot, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8")
 }
@@ -237,6 +300,7 @@ fn param_addr(name: &str) -> String {
 }
 
 impl AvatarCmd {
+    /// Short name for logs and events.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Expression { .. } => "expression",
@@ -253,6 +317,8 @@ impl AvatarCmd {
         }
     }
 
+    /// Whether only trusted input may cause this. Untrusted people can change her face, gestures
+    /// and gaze, but cannot move her, write in the chat box or set parameters.
     pub fn requires_trust(&self) -> bool {
         matches!(
             self,
@@ -265,6 +331,8 @@ impl AvatarCmd {
         )
     }
 
+    /// The OSC messages as address and arguments. Movement is limited to -1 to 1. Fails only for a
+    /// tracker slot that does not exist.
     pub fn to_osc_messages(&self) -> Result<Vec<(String, Vec<OscArg>)>> {
         Ok(match self {
             Self::Expression { emotion } => {
@@ -306,17 +374,23 @@ impl AvatarCmd {
         })
     }
 
+    /// The same messages, encoded and ready to send.
     pub fn to_osc_packets(&self) -> Result<Vec<Vec<u8>>> {
         Ok(self.to_osc_messages()?.into_iter().map(|(a, args)| encode_osc(&a, &args)).collect())
     }
 }
 
+/// Where avatar commands go.
 pub trait AvatarBackend: Send + Sync {
     // Recording every audio sample in the dry-run command history grows without bound.
+    /// Whether mouth movement is sent as well, about 50 times a second.
     fn streams_mouth(&self) -> bool { false }
+    /// Carries out one command and returns a short description for the log. It does not check
+    /// permissions: [`AvatarRig::apply`] does.
     fn send(&self, cmd: &AvatarCmd) -> BoxFuture<'_, Result<String>>;
 }
 
+/// Sends nothing and remembers every command. The default backend, also used in tests.
 #[derive(Default)]
 pub struct DryRunAvatar {
     commands: Mutex<Vec<AvatarCmd>>,
@@ -324,14 +398,17 @@ pub struct DryRunAvatar {
 }
 
 impl DryRunAvatar {
+    /// Starts with an empty record.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Every command so far, oldest first.
     pub fn recorded_commands(&self) -> Vec<AvatarCmd> {
         self.commands.lock().unwrap().clone()
     }
 
+    /// Every packet that would have been sent, oldest first.
     pub fn recorded_packets(&self) -> Vec<Vec<u8>> {
         self.packets.lock().unwrap().clone()
     }
@@ -350,12 +427,14 @@ impl AvatarBackend for DryRunAvatar {
     }
 }
 
+/// Sends commands as OSC over UDP. Nobody confirms UDP, so success only means "sent".
 pub struct OscAvatar {
     socket: UdpSocket,
     addr: String,
 }
 
 impl OscAvatar {
+    /// Opens a local socket. `osc_addr` is only looked up when something is sent.
     pub fn new(osc_addr: impl Into<String>) -> Result<Self> {
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         Ok(Self { socket, addr: osc_addr.into() })
@@ -377,6 +456,7 @@ impl AvatarBackend for OscAvatar {
     }
 }
 
+/// The backend named in the config. Fails for an unknown name or when no socket can be opened.
 pub fn backend_from_config(cfg: &AvatarConfig) -> Result<Arc<dyn AvatarBackend>> {
     match cfg.backend.as_str() {
         "dry-run" => Ok(Arc::new(DryRunAvatar::new())),
@@ -385,32 +465,42 @@ pub fn backend_from_config(cfg: &AvatarConfig) -> Result<Arc<dyn AvatarBackend>>
     }
 }
 
+/// What became of one command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AvatarDecision {
     pub allowed: bool,
+    /// "allowed", or why it was refused.
     pub reason: String,
+    /// What the backend said; empty when it was refused.
     pub result: String,
 }
 
+/// The gate in front of the backend: checks the on switch, the kill switch and trust, and reports
+/// every decision as AVATAR_STATE. Clones share one body.
 #[derive(Clone)]
 pub struct AvatarRig {
     backend: Arc<dyn AvatarBackend>,
     kill: KillSwitch,
     bus: Bus,
     enabled: bool,
+    // The line being spoken. Mouth frames of any other line are ignored.
     speech: Arc<tokio::sync::Mutex<Option<CancelToken>>>,
 }
 
 impl AvatarRig {
+    /// `kill` is shared with the computer actions, so that one switch stops both.
     pub fn new(backend: Arc<dyn AvatarBackend>, kill: KillSwitch, bus: Bus) -> Self {
         Self { backend, kill, bus, enabled: true, speech: Default::default() }
     }
 
+    /// Used to turn the avatar off from the config.
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
+    /// Sends one command if it is allowed. A refusal is an `Ok` with `allowed: false`; an error
+    /// means that the backend failed.
     pub async fn apply(&self, cmd: &AvatarCmd, trusted: bool) -> Result<AvatarDecision> {
         let deny = |reason: &str| {
             let d = AvatarDecision { allowed: false, reason: reason.into(), result: String::new() };
@@ -444,6 +534,8 @@ impl AvatarRig {
         Ok(d)
     }
 
+    /// Call when a spoken line begins. `token` names the line until
+    /// [`end_speech`](Self::end_speech).
     pub(crate) async fn start_speech(&self, token: &CancelToken) {
         let mut active = self.speech.lock().await;
         *active = Some(token.clone());
@@ -453,6 +545,7 @@ impl AvatarRig {
         }
     }
 
+    /// Shows one mouth pose. Ignored when `token` is not the current line or was cancelled.
     pub(crate) async fn speech_frame(&self, token: &CancelToken, frame: Viseme) {
         let active = self.speech.lock().await;
         if !active.as_ref().is_some_and(|t| t.ptr_eq(token)) { return; }
@@ -471,6 +564,7 @@ impl AvatarRig {
         voice.and(jaw).map(|_| ())
     }
 
+    // Skips the kill switch on purpose: stopping must always work.
     async fn stop_command(&self, cmd: AvatarCmd, reason: &str) -> Result<()> {
         if !self.enabled { return Ok(()); }
         let result = self.backend.send(&cmd).await?;
@@ -481,12 +575,14 @@ impl AvatarRig {
         Ok(())
     }
 
+    // Closes the mouth even when the speaking command fails.
     async fn silence(&self, reason: &str) -> Result<()> {
         let mouth = self.mouth(Viseme::NEUTRAL).await;
         let speaking = self.stop_command(AvatarCmd::Speaking { on: false }, reason).await;
         mouth.and(speaking)
     }
 
+    /// Closes the mouth, unless a newer line has already begun.
     pub(crate) async fn end_speech(&self, token: &CancelToken) {
         let mut active = self.speech.lock().await;
         if active.as_ref().is_some_and(|t| t.ptr_eq(token)) {
@@ -495,12 +591,14 @@ impl AvatarRig {
         }
     }
 
-    /// Serialize resets with frame delivery so no old pose can follow a stop.
+    /// Cancels the current line, closes the mouth and stops walking. It works with the kill switch
+    /// on. The speech lock is held throughout, so no old pose can follow the stop.
     pub async fn emergency_stop(&self) -> Result<()> {
         self.stop(false).await
     }
 
     /// A spawned barge-in reset must not interrupt a newer, uncancelled turn.
+    /// Stops only when the current line is already cancelled.
     pub(crate) async fn stop_cancelled(&self) -> Result<()> {
         self.stop(true).await
     }

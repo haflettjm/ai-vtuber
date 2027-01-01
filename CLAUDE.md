@@ -63,7 +63,7 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 ## Build & Test
 
 ```sh
-# Release build (Vulkan GPU Whisper enabled by default; add --no-default-features for CPU)
+# Release build (Whisper on the GPU through Vulkan; add --no-default-features for the processor only)
 cargo build --release --locked
 
 # Full test suite (serialize with --test-threads=1; see vt-8k9)
@@ -71,9 +71,18 @@ cargo test --release --locked -- --test-threads=1
 
 # Fast dev loop (unit tests only, serialized)
 cargo test --locked --lib -- --test-threads=1
+
+# Container image with GPU Whisper
+podman build --build-arg NOVA_FEATURES=gpu -t TAG .
 ```
 
 Why `--test-threads=1` (`vt-8k9`): parallel Vulkan Whisper GPU context creation and teardown segfaults inside `libdrm_amdgpu`. `tests/real_audio.rs` also guards GPU tests with a process-local mutex, and `--test-threads=1` prevents parallel teardown across test binaries.
+
+Things that are easy to miss:
+- **Studio**: after changing `studio/`, run `npm ci && npm run build` there. The output `src/ui/studio/studio.js` and `studio.css` is compiled into Nova and is committed.
+- **3D stage**: `stage/` is git-ignored. `scripts/build-stage.sh` makes it from `theater/`, and needs large files that are not in the repo. Without it `/stage` shows the plain avatar page.
+- **Image**: `.dockerignore` is an allow list. A new file under `persona/` that the code includes must be added there, or the image build fails.
+- **Config and routes**: a new key belongs in `docs/CONFIG.md`, a new route in `docs/HTTP.md`.
 
 Helper scripts:
 - `scripts/start-local-brain.sh [chat|vr|gaming|status|stop]`: runs local `llama-server` (`Qwen4-35B-A3B-Uncensored` Q4_K_M on `127.0.0.1:8080`).
@@ -81,14 +90,16 @@ Helper scripts:
 
 ## Architecture Overview
 
-Nova is a single-process Rust application (`vtuber`) built around an in-process `tokio::sync::broadcast` event bus (`src/events.rs`, capacity 4096). Subsystems communicate only by publishing and subscribing to `Event` records:
+Nova is a single-process Rust application (`vtuber`) built around an in-process `tokio::sync::broadcast` event bus (`src/events.rs`, capacity 4096). Most parts only publish and read `Event` records:
 
-1. Input (`audio` -> `vad` -> `asr`): PipeWire/ffmpeg 16 kHz capture (`src/audio.rs`) feeds Silero VAD on CPU (`src/vad.rs`) and Vulkan Whisper ASR (`src/asr.rs`), emitting `VOICE_START`, `PARTIAL_TEXT`, `FINAL_TEXT`, and `VOICE_END`.
-2. Cognition (`brain`): `src/brain.rs` assembles turns, drops self-echo (`ECHO_DROPPED`), handles barge-in (`TURN_CANCEL`), runs the fast JSON `Speaker` LLM call (`src/llm.rs`, `src/persona.rs`, `src/script.rs`), and updates the shared board, mood, facts, opinions, goals, and episode summaries in the background `Thinker`.
-3. Output (`voice` / `avatar` / `computer`): `src/voice.rs` streams ElevenLabs TTS PCM to `pw-play` with alignment-based cancel truncation; `src/avatar.rs` sends safety-gated OSC/dry-run commands; `src/computer.rs` enforces Tier 0..4 `Policy` and `KillSwitch` via `DryRunComputer` (`src/harness.rs`).
-4. Persistence (`memory` + `eventlog` + `ui`): `src/memory.rs` stores turns, facts, episodes, opinions, goals, `action_log`, and `self_state` in embedded Turso (`data/memory.db`) with 384-dim `bge-small-en-v1.5` CPU embeddings (`src/embed.rs`); `src/eventlog.rs` writes `runs/*.jsonl`; `src/ui.rs` serves SSE and controls over `axum`.
+1. Input (`audio` -> `vad` -> `asr`): 16 kHz capture from the microphone or a call feeds Silero VAD, Smart Turn and laugh detection on the processor, and Whisper on the GPU.
+2. Cognition (`src/brain.rs`): collects a turn, drops her own echo, and asks the operator whether the line is for her. The `Speaker` is one streamed model call that answers in two plain lines (a `MOOD:` line, then her words), not JSON. The `Thinker` updates board, mood, facts, opinions, goals and topics in the background. `src/llm/brains.rs` switches between models.
+3. Output: `src/voice.rs` streams ElevenLabs speech to `pw-play`. `src/avatar.rs` sends avatar commands, `src/stage.rs` feeds the 3D stage, `src/moves.rs` makes new moves. `src/computer.rs` only does dry runs.
+4. Memory (`src/memory.rs`, `src/memory/`): turns, facts, people, diary and more in embedded Turso (`data/memory.db`). `src/eventlog.rs` writes `runs/*.jsonl`.
+5. Learning (`src/evolve/`, `src/emotes.rs`): suggests changes to skills and moves. The owner approves them.
+6. Pages (`src/ui.rs`, `src/ui/`): console, Studio, avatar, memory and learning, over `axum`.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module details, event tables, config keys, and roadmap status.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the details, [docs/CONFIG.md](docs/CONFIG.md) for every setting, [docs/HTTP.md](docs/HTTP.md) for every route, and [docs/README.md](docs/README.md) for the rest.
 
 ## Conventions & Patterns
 

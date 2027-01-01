@@ -7,6 +7,8 @@ use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
+/// Names of the 52 face shapes, in the order that the model gives them. An index into
+/// [`FaceExtras::morphs`] is a position in this list.
 pub const ARKIT_52_NAMES: [&str; 52] = [
     "eyeBlinkLeft",
     "eyeLookDownLeft",
@@ -62,6 +64,7 @@ pub const ARKIT_52_NAMES: [&str; 52] = [
     "tongueOut",
 ];
 
+/// Order of [`FaceExtras::emotions`].
 pub const NEURO_EMOTIONS: [&str; 7] = [
     "angry",
     "disgusted",
@@ -75,8 +78,11 @@ pub const NEURO_EMOTIONS: [&str; 7] = [
 /// High-dimensional facial channels carried alongside `Viseme` at 50 Hz.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FaceExtras {
+    /// Strength of each shape in [`ARKIT_52_NAMES`], 0 to 1.
     pub morphs: [f32; 52],
+    /// Strength of each emotion in [`NEURO_EMOTIONS`], 0 to 1.
     pub emotions: [f32; 7],
+    /// Small head movement as yaw, pitch and roll, each within about 0.22.
     pub head: [f32; 3],
 }
 
@@ -94,13 +100,18 @@ impl serde::Serialize for FaceExtras {
 /// One 20 ms (50 Hz) avatar facial frame aligned with `voice::SpeechFrames`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FaceFrame {
+    /// "aa", "ih", "ou", "ee", "oh" or "neutral".
     pub viseme: &'static str,
+    /// How far the mouth opens, 0 to 1.
     pub weight: f32,
+    /// Loudness of the frame, 0 to 1.
     pub rms: f32,
+    /// The whole face. None moves only the mouth.
     pub extras: Option<Arc<FaceExtras>>,
 }
 
 impl FaceFrame {
+    /// Mouth closed, no sound.
     pub const NEUTRAL: Self = Self {
         viseme: "neutral",
         weight: 0.0,
@@ -109,9 +120,13 @@ impl FaceFrame {
     };
 }
 
+/// Turns the sound of her voice into face movement.
 pub trait FacePolicy: Send + Sync {
+    /// For the log and the console.
     fn name(&self) -> &'static str;
     /// Generates 50 Hz (`20 ms` step) `FaceFrame`s for an s16le mono PCM buffer.
+    /// `emotion_hint` is the emotion of the spoken line. An unknown one counts as neutral. Never
+    /// fails.
     fn infer_pcm_s16le(&self, pcm: &[u8], sample_rate: u32, emotion_hint: &str) -> Vec<FaceFrame>;
 }
 
@@ -122,6 +137,7 @@ pub fn s16le_to_f32(pcm: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// Loudness from 0 to 1.
 pub fn compute_rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -130,6 +146,7 @@ pub fn compute_rms(samples: &[f32]) -> f32 {
     (sum / samples.len() as f32).sqrt().min(1.0)
 }
 
+/// Scales the samples so that the loudest is 1. Near silence stays as it is.
 pub fn normalize_peak(samples: &mut [f32]) {
     let peak = samples.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
     if peak > 1e-5 {
@@ -142,11 +159,13 @@ pub fn normalize_peak(samples: &mut [f32]) {
 
 // --- Polyphase Kaiser Resampler (24,000 Hz -> 88,200 Hz, ratio 147 / 40) ---
 
+// 88,200 / 24,000 = 147 / 40.
 const UP: usize = 147;
 const DOWN: usize = 40;
 const ZERO_CROSSINGS: usize = 32;
 const KAISER_BETA: f64 = 12.0;
 
+// The Bessel function that shapes the filter window.
 fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;
@@ -161,6 +180,7 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
+// Filter weights at 147 times the input rate, with the centre at `half_len`.
 struct ResamplerTable {
     half_len: usize,
     taps: Vec<f32>,
@@ -198,6 +218,7 @@ static KAISER_24K_TO_88K: LazyLock<ResamplerTable> = LazyLock::new(|| {
 
 /// Resamples mono f32 audio from `from_rate` to `88_200 Hz` using a high-stopband
 /// polyphase Kaiser filter (`beta = 12.0`, `32` zero-crossings).
+/// Other rates than 24,000 go through a simple linear step first.
 pub fn resample_to_88200(samples: &[f32], from_rate: u32) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
@@ -248,6 +269,8 @@ pub fn resample_to_88200(samples: &[f32], from_rate: u32) -> Vec<f32> {
     out
 }
 
+/// The mouth shape that fits the face best, and how far it opens. `rms` keeps the mouth moving when
+/// the face model shows little.
 pub fn derive_viseme(morphs: &[f32; 52], rms: f32) -> (&'static str, f32) {
     let jaw_open = morphs[17];
     let mouth_close = morphs[18];
@@ -378,6 +401,8 @@ const ZERO_COLUMNS: [usize; 20] = [
 /// Upper-face brow/squint indices shifted 5 frames (~83 ms) earlier for anticipation.
 const ANTICIPATE_COLS: [usize; 14] = [5, 6, 12, 13, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50];
 
+/// The NeuroSync model in two steps: sound to features, features to 68 values for each frame at 60
+/// per second. Falls back to [`HeuristicFacePolicy`] for clips it cannot handle.
 pub struct NeuroSyncOnnx {
     extractor: Mutex<ort::session::Session>,
     decoder: Mutex<ort::session::Session>,
@@ -389,6 +414,7 @@ pub struct NeuroSyncOnnx {
 }
 
 impl NeuroSyncOnnx {
+    /// Loads `audio_feature_extractor.onnx` and `neurosync.onnx` from `dir`.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self> {
         use ort::session::{builder::GraphOptimizationLevel, Session};
         let dir = dir.as_ref();
@@ -437,6 +463,7 @@ impl NeuroSyncOnnx {
         })
     }
 
+    /// Names and shapes of the model's inputs and outputs, to see what a new export expects.
     pub fn tensor_signature(&self) -> String {
         let ext = self.extractor.lock().unwrap();
         let dec = self.decoder.lock().unwrap();
@@ -449,6 +476,8 @@ impl NeuroSyncOnnx {
         )
     }
 
+    // Long clips run in windows of 128 frames that overlap by 32 and are blended there. Under 5,880
+    // samples, which is 4 frames, the result is empty.
     fn run_60hz(&self, audio_88k: &[f32]) -> Result<Vec<[f32; 68]>> {
         use ort::value::Tensor;
         if audio_88k.len() < 5880 {
@@ -565,7 +594,7 @@ impl FacePolicy for NeuroSyncOnnx {
 
         for (t, raw) in raw_60hz.iter().enumerate() {
             let ease = if t < 6 { (t + 1) as f32 / 6.0 } else { 1.0 };
-            // Extract subtle head RPY from channels 52..54 before zeroing them.
+            // Extract subtle head yaw, pitch and roll from channels 52..54 before zeroing them.
             let yaw = ((raw[52] / 100.0) * 0.25 * ease).clamp(-0.22, 0.22);
             let pitch = ((raw[53] / 100.0) * 0.25 * ease).clamp(-0.22, 0.22);
             let roll = ((raw[54] / 100.0) * 0.25 * ease).clamp(-0.22, 0.22);
@@ -688,6 +717,8 @@ impl FacePolicy for NeuroSyncOnnx {
     }
 }
 
+/// The policy named in the config. Never fails: without the model files it is the heuristic one.
+/// Only "neurosync" prints a warning then; "auto" stays quiet.
 pub fn from_config(cfg: &AvatarConfig) -> Arc<dyn FacePolicy> {
     match cfg.face_policy.trim().to_ascii_lowercase().as_str() {
         "heuristic" => Arc::new(HeuristicFacePolicy),

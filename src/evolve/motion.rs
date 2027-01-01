@@ -1,6 +1,7 @@
 //! Learns which body moves work. Moves that the owner liked or not lead to small edits of
-//! `motion.md` or of a motion skill, or to a new one; the same requests are made with the old and the
-//! new file and measured on an open stage. Numbers only throw versions out. Whether one is better the owner decides, by watching.
+//! `motion.md` or of a motion skill, or to a new one. The same requests are made with the old and
+//! the new file and measured on an open stage. Numbers only throw versions out. Whether one is
+//! better the owner decides, by watching.
 
 use super::judge;
 use super::run::{Evolver, Options};
@@ -26,8 +27,11 @@ pub(crate) type Measure = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Score, 
 
 /// Moves for each request with each version of the file: one alone is luck.
 const TRIES: usize = 2;
+/// As in `run`: the second round sees why the first edits were refused.
 const ROUNDS: usize = 2;
+/// Edits that are taken from one answer.
 const MAX_EDITS: usize = 2;
+/// The most requests from each side in one run.
 const DISLIKED: usize = 3;
 const LIKED: usize = 2;
 /// How her lessons about moves are filed.
@@ -41,29 +45,39 @@ pub enum Verdict { Better, Worse, Same }
 /// The same request with the old and with the new file, ready to be played on a stage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clips {
+    /// What was asked for.
     pub about: String,
     /// What the owner thought of the move she made for it back then.
     pub liked: bool,
+    /// The poses, in the form that `moves::trial` can play.
     pub old: Value,
     pub new: Value,
+    /// What was measured on the stage.
     #[serde(default)]
     pub old_score: Score,
     #[serde(default)]
     pub new_score: Score,
+    /// None: not watched yet.
     #[serde(default)]
     pub verdict: Option<Verdict>,
 }
 
+/// What became of one pass. Also used for the emotes.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Outcome {
+    /// Moves that were tried again.
     pub looked_at: usize,
+    /// Id of the proposal, when one was staged.
     pub staged: Option<String>,
+    /// In words for the page.
     pub note: String,
+    /// Something broke, so a later run tries again.
     pub failed: bool,
     /// Edits that were tried or refused, and why.
     pub edits: Vec<String>,
 }
 
+/// One edit as the model writes it.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 struct Edit {
@@ -73,7 +87,9 @@ struct Edit {
     skill: String,
     /// The whole line to replace, or what the example to replace was asked for. Empty adds one.
     find: String,
+    /// The new rule, or the rules of a new skill, one on each line.
     put: String,
+    /// What the worked example was asked for, and its poses.
     about: String,
     poses: String,
     /// For a new skill, and for "triggers": the moves it is for.
@@ -83,6 +99,7 @@ struct Edit {
     lesson: super::propose::Card,
 }
 
+/// A line without its bullet and colon, to compare lines by their words.
 fn bare(s: &str) -> String { s.trim().trim_start_matches("- ").trim_end_matches(':').trim().to_string() }
 
 impl Edit {
@@ -92,6 +109,7 @@ impl Edit {
         if name.is_empty() { FILE.into() } else { format!("{name}.md") }
     }
 
+    /// The general file with this edit.
     fn general(&self, m: &Motion) -> Result<Motion, String> {
         let mut m = m.clone();
         self.change(&mut m.rules, &mut m.examples)?;
@@ -120,8 +138,10 @@ impl Edit {
         Ok(k.text())
     }
 
+    /// The worked example in this edit.
     fn example(&self) -> Example { Example { about: bare(&self.about), lines: self.poses.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n") } }
 
+    /// Adds, replaces or removes one rule or example.
     fn change(&self, rules: &mut Vec<String>, examples: &mut Vec<Example>) -> Result<(), String> {
         match self.op.as_str() {
             "rule" => {
@@ -144,6 +164,7 @@ impl Edit {
         Ok(())
     }
 
+    /// The edit in one line, for the next round and for the page.
     fn label(&self) -> String {
         let what = self.what();
         if self.skill.trim().is_empty() { what } else { format!("{}: {what}", one_line(&self.skill, 40)) }
@@ -184,6 +205,7 @@ struct Made {
     misses: Vec<String>,
 }
 
+/// A move to make again. `liked` is what the owner thought of it.
 struct Request<'a> { judged: &'a Judged, liked: bool }
 
 /// Whether there is an opinion on a move that no run knew of, and enough to learn from.
@@ -205,6 +227,7 @@ fn requests(judged: &[Judged]) -> Vec<Request<'_>> {
     out
 }
 
+/// One measurement, or 0 when it is missing.
 fn of(s: &Score, key: &str) -> f64 { s.get(key).copied().unwrap_or(0.0) }
 
 /// The parts of all poses without their times, to tell how alike two moves are.
@@ -216,6 +239,7 @@ fn parts(spec: &Value) -> BTreeSet<String> {
     }).collect()
 }
 
+/// How much two moves have in common, 0 to 1. 0 as well when there is too little to tell.
 fn alike(a: &Value, b: &Value) -> f64 {
     let (a, b) = (parts(a), parts(b));
     let all = a.union(&b).count();
@@ -321,18 +345,22 @@ struct Views { items: Vec<View> }
 #[serde(default)]
 struct View { n: usize, a_fits: Option<bool>, b_fits: Option<bool>, better: String }
 
+/// What the owner found wrong with a move, in words.
 fn wanted(j: &Judged) -> String { j.reasons().iter().map(|r| r.words()).collect::<Vec<_>>().join(", ") }
 
+/// The poses in the short form that the models read.
 fn written(spec: &Value) -> String { in_words(spec["duration"].as_f64().unwrap_or(4.0), spec["tempo"].as_str().unwrap_or(""), &spec["poses"]) }
 
 /// A version that may be staged.
 struct Winner { edits: Vec<Edit>, change: Change, made: Vec<Vec<Made>>, worth: f64 }
 
+/// One run: the models, the requests, and the files as they are now.
 struct Work<'a> {
     me: &'a Evolver,
     mover: Arc<dyn Llm>,
     helper: Arc<dyn Llm>,
     requests: Vec<Request<'a>>,
+    /// What the owner said of kinds of moves.
     about_moves: &'a [String],
     /// The vector of each request.
     vectors: Vec<Vec<f32>>,
@@ -346,6 +374,7 @@ impl Evolver {
         let before = *opts.spent.lock().unwrap();
         let requests = requests(judged);
         let (folders, embedder, abouts) = (self.store.skills.clone(), self.embedder.clone(), requests.iter().map(|r| r.judged.about.clone()).collect::<Vec<_>>());
+        // The files on the disk and the vectors, off the async threads.
         let (files, skills, vectors) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut skills = Skills::motion(folders.clone());
             skills.refresh(embedder.as_ref())?;
@@ -402,6 +431,7 @@ impl Evolver {
 }
 
 impl Work<'_> {
+    /// The instructions that request number `r` gets with these files.
     fn prompt(&self, book: &Book, r: usize) -> String { book.general.prompt_with(&book.know(&self.vectors[r])) }
 
     /// Every request, `TRIES` times. The ones whose instructions are the same as in `before` keep their moves from there.
@@ -413,6 +443,7 @@ impl Work<'_> {
         Ok(kept.into_iter().map(|k| k.cloned().or_else(|| new.next()).unwrap_or_default()).collect())
     }
 
+    /// Makes one move and measures it on the stage.
     async fn make(&self, book: &Book, r: usize) -> Result<Made> {
         let about = &self.requests[r].judged.about;
         let with = self.prompt(book, r);
@@ -423,6 +454,7 @@ impl Work<'_> {
         Ok(Made { with: with.into(), faults, misses, spec, score })
     }
 
+    /// Asks the model for edits. `dropped` are those that were refused already.
     async fn propose(&self, dropped: &[(Edit, String)]) -> Result<Vec<Edit>> {
         let cue = self.requests.iter().map(|r| r.judged.about.as_str()).collect::<Vec<_>>().join("; ");
         let lessons = match self.me.lessons.open().await { Some(m) => m.similar_lessons(&self.me.embedder.embed(&one_line(&cue, 300))?, 4, 0.6).await?, None => vec![] };
@@ -538,6 +570,8 @@ impl Work<'_> {
         }).collect())
     }
 
+    /// Writes a lesson card. Nothing is kept without a memory, or when it quotes her or names a
+    /// fixed rule.
     async fn learn(&self, e: &Edit, change: Option<&str>, outcome: &str) -> Vec<i64> {
         let Some(lesson) = e.lesson.text().filter(|l| l.is_ascii() && locked(l).is_none() && !self.quotes(l)) else { return vec![] };
         let Some(memory) = self.me.lessons.open().await else { return vec![] };
@@ -553,10 +587,12 @@ impl Work<'_> {
 /// The change does not reach this request, so these are the very same moves.
 fn kept(a: &[Made], b: &[Made]) -> bool { a.iter().zip(b).all(|(a, b)| a.with == b.with) }
 
+/// The longest run of words that both have, counted up to 5.
 fn run_of(a: &str, b: &str) -> usize {
     let (a, b) = (super::lock::words(a), super::lock::words(b));
     (1..=5).rev().find(|n| a.windows(*n).any(|x| b.windows(*n).any(|y| x == y))).unwrap_or(0)
 }
+/// The same request, or close enough to count as a copy.
 fn same_words(a: &str, b: &str) -> bool { super::lock::words(a) == super::lock::words(b) || run_of(a, b) >= 5 }
 
 /// For the lesson of a decided proposal: what the owner saw in the clips.

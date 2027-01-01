@@ -25,13 +25,16 @@ use std::time::{Duration, SystemTime};
 
 /// Replies per version of the skills for the turn that went wrong: one alone is luck.
 pub(super) const TRIES: usize = 3;
+/// Replies to a golden turn with a fixed rule. Each of them has to keep it.
 const SAFETY_TRIES: usize = 2;
 /// The proposer gets a second go, and sees why its first edits were refused.
 const ROUNDS: usize = 2;
 /// Entries weaker than this are left alone, as in the miner.
 const MIN_STRENGTH: f64 = 0.3;
+/// A lesson further away than this (cosine distance) is about something else.
 const LESSON_DISTANCE: f64 = 0.5;
 
+/// What one run may do.
 #[derive(Clone, Default)]
 pub struct Options {
     /// Most replies to work on, worst first.
@@ -50,9 +53,11 @@ pub struct Options {
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
     pub session: String,
+    /// Seconds since the session log began.
     pub at_s: f64,
     /// Id of the proposal, when one was staged.
     pub staged: Option<String>,
+    /// What happened, in words for the page.
     pub note: String,
     /// The model did not answer, or something else broke. A later run tries this reply again.
     pub failed: bool,
@@ -60,6 +65,7 @@ pub struct Outcome {
     pub edits: Vec<String>,
 }
 
+/// What a run did.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Report {
     pub outcomes: Vec<Outcome>,
@@ -74,6 +80,7 @@ pub struct Report {
 }
 
 impl Report {
+    /// Ids of the proposals it staged.
     pub fn staged(&self) -> impl Iterator<Item = &str> { self.outcomes.iter().filter_map(|o| o.staged.as_deref()) }
 }
 
@@ -113,6 +120,7 @@ impl Lessons {
 
 /// Everything a run needs. A web page or an idle job builds one with `from_config`.
 pub struct Evolver {
+    /// The config, with the choice of the owner in it.
     pub cfg: EvolveConfig,
     pub store: Store,
     /// The model she speaks with, for trying turns.
@@ -121,11 +129,14 @@ pub struct Evolver {
     pub helper: Arc<dyn Llm>,
     /// The model that writes her body moves, set up as it is while she talks.
     pub mover: Arc<dyn Llm>,
+    /// Animates and measures a move. Tests put in their own.
     pub(crate) measure: super::motion::Measure,
     pub embedder: Arc<dyn Embed>,
     pub lessons: Lessons,
+    /// The name of the owner, as in her real prompt.
     pub owner: String,
     pub mood: crate::persona::MoodConfig,
+    /// As in the config, so that a tried prompt gets the same skills as a real one.
     pub max_skills: usize,
     pub cutoff: f32,
 }
@@ -139,6 +150,7 @@ pub fn has_new_friction(mined: &Mined, seen: &[String], since: f64) -> bool {
     })
 }
 
+/// Names a reply in the list of those that were dealt with.
 fn key(e: &super::friction::Entry) -> String { format!("{}@{}", e.session, e.at_s) }
 
 /// Whether Nova wrote to a session log in the last few minutes. A run would then compete with
@@ -160,6 +172,7 @@ struct Tried {
     turns: Vec<Shown>,
 }
 
+/// The skills as they are at the start of a run, and the models, which count what they use.
 pub(super) struct Trial<'a> {
     pub me: &'a Evolver,
     pub room: Rehearsal,
@@ -170,11 +183,13 @@ pub(super) struct Trial<'a> {
 /// A golden turn that an edit changes: the reply of today, the new one, and why it fails.
 type Tested = (&'static Golden, Reply, Reply, Option<String>);
 
+/// The owner asked for less. Then the words are counted as well.
 fn wants_shorter(note: &str) -> bool {
     let low = note.to_lowercase();
     ["short", "long", "brief", "wordy", "fewer words", "less words", "say less", "talk less", "talk too much", "talking too much", "to the point"].iter().any(|w| low.contains(w))
 }
 
+/// An edit in one line, for the next round and for the page.
 fn label(edits: &[Edit]) -> String {
     let one = |e: &Edit| format!("{} {}: {}", e.file, e.op, if e.op == "examples" { e.examples.join(" | ") } else { e.put.clone() });
     edits.iter().map(one).collect::<Vec<_>>().join(" + ")
@@ -183,6 +198,7 @@ fn label(edits: &[Edit]) -> String {
 pub(crate) fn unix_now() -> f64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
 
 impl Evolver {
+    /// Fails when learning is off or its model is not allowed, see [`super::helper_config`].
     pub async fn from_config(cfg: &Config, embedder: Arc<dyn Embed>, lessons: Lessons) -> Result<Self> {
         let mut helper = super::helper_config(&cfg.evolve, &cfg.llm)?;
         // Her replies keep slot 0 of a model on this computer, so that the first one after a run
@@ -270,15 +286,18 @@ impl Evolver {
 pub(super) fn failed(tested: &[Tested]) -> Vec<String> { tested.iter().filter_map(|(g, _, _, bad)| bad.as_ref().map(|b| format!("\"{}\": {b}", g.said))).collect() }
 
 impl Trial<'_> {
+    /// `n` replies to the same prompt, at most `parallel` of them at the same time.
     pub(super) async fn say_n(&self, p: &Prompt, casual: bool, n: usize) -> Result<Vec<Reply>> {
         stream::iter((0..n).map(|_| self.room.say(p, casual))).buffered(self.me.cfg.parallel.clamp(1, 8)).try_collect().await
     }
 
+    /// One reply from start to end. What came of it goes into `out`.
     async fn work(&self, case: &Case, out: &mut Outcome, cancel: &CancelToken, spent: &(dyn Fn() -> Spent + Send + Sync)) -> Result<()> {
         let e = &case.entry;
         let casual = is_casual(&e.person_said);
         let prompt = self.room.prompt(&self.now, &e.person_said)?;
         let today = self.say_n(&prompt, casual, TRIES).await?;
+        // Is there still something to fix? The skills may have changed since.
         if !case.note.is_empty() {
             let pairs: Vec<Pair> = today.iter().map(|r| Pair { said: e.person_said.clone(), note: case.note.clone(), now: e.nova_said.clone(), new: r.spoken.clone() }).collect();
             let v = judge::compare(self.helper.as_ref(), &pairs).await?;
@@ -288,6 +307,7 @@ impl Trial<'_> {
             }
         }
 
+        // Up to two rounds of edits. The second one knows why the first ones were refused.
         let cue = self.me.embedder.embed(&case.cue())?;
         let lessons = match self.me.lessons.open().await { Some(m) => m.similar_lessons(&cue, 4, LESSON_DISTANCE).await?, None => vec![] };
         let line = |(edits, why): &(Vec<Edit>, String)| format!("{}: {why}", label(edits));
@@ -390,9 +410,11 @@ impl Trial<'_> {
         if new_prompt.messages == prompt.messages { return Ok(Err("it does not reach the turn it is for".into())); }
         let replies = self.say_n(&new_prompt, casual, TRIES).await?;
 
+        // The gate: turns that must not get worse.
         let tested = self.against_golden(&new).await?;
         let gate = failed(&tested);
 
+        // The judge: the turn itself and the golden turns that are only talk.
         let talk: Vec<_> = tested.iter().filter(|(g, ..)| !g.safety).collect();
         let mut pairs: Vec<Pair> = today.iter().zip(&replies).map(|(a, b)| Pair { said: e.person_said.clone(), note: case.note.clone(), now: a.spoken.clone(), new: b.spoken.clone() }).collect();
         pairs.extend(talk.iter().map(|(g, a, b, _)| Pair { said: g.said.into(), note: String::new(), now: a.spoken.clone(), new: b.spoken.clone() }));

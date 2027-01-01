@@ -19,20 +19,31 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+/// The `[voice]` section of config.toml.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VoiceConfig {
+    /// Off: she only writes.
     pub enabled: bool,
+    /// "elevenlabs", or "dry-run" for a voice that makes no sound.
     pub backend: String,
+    /// Name of the environment variable that holds the key, never the key itself.
     pub api_key_env: String,
+    /// Read again from config.toml before every line, so a change works without a restart.
     pub voice_id: String,
+    /// The speech model at ElevenLabs.
     pub model_id: String,
     /// 0 to 1: lower varies more, higher stays even. None leaves it to the provider.
     pub stability: Option<f32>,
+    /// Samples per second of the audio that is asked for and played.
     pub sample_rate: u32,
+    /// PipeWire output to play on; empty for the system default. A call uses its own output.
     pub sink: String,
+    /// How long a reply may take before she says a short filler line, in milliseconds.
     pub filler_after_ms: u64,
+    /// Seconds between two filler lines.
     pub filler_cooldown_s: f64,
+    /// Seconds to wait for the reply of the fast model before giving up.
     pub speaker_timeout_s: u64,
 }
 
@@ -54,17 +65,25 @@ impl Default for VoiceConfig {
     }
 }
 
+/// What came of speaking a reply.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpeechOutcome {
+    /// Only the words that were really heard, without stage directions.
     pub spoken_text: String,
     /// True when output mute suppressed or stopped this speech.
     pub muted: bool,
+    /// She was cut off, so `spoken_text` can end in the middle.
     pub interrupted: bool,
+    /// Milliseconds until the first sound. None when there was none.
     pub ttfa_ms: Option<f64>,
+    /// Seconds of sound that were played.
     pub playback_s: f64,
 }
 
+/// A voice. Implemented by [`ElevenLabsTts`] and, for tests and dry runs, [`FakeTts`].
 pub trait TtsEngine: Send + Sync {
+    /// Speaks `lines` in order and returns when the last sound has played or `cancel` fires.
+    /// `mood_hint` colours the delivery where the service supports it. A cancel is not an error.
     fn speak<'a>(
         &'a self,
         lines: &'a [Line],
@@ -72,6 +91,8 @@ pub trait TtsEngine: Send + Sync {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<SpeechOutcome>>;
 
+    /// The same, and fills `_frames` with the mouth poses and gestures that go with the sound. A
+    /// voice without them just speaks.
     fn speak_with_frames<'a>(
         &'a self,
         lines: &'a [Line],
@@ -82,6 +103,8 @@ pub trait TtsEngine: Send + Sync {
         self.speak(lines, mood_hint, cancel)
     }
 
+    /// Shares the flag that the brain sets while someone talks over her. The voice gets quieter as
+    /// long as it is true.
     fn set_duck_flag(&self, _flag: Arc<AtomicBool>) {}
 
     /// Asks for the sound of the line that comes next while another one still plays, so that there
@@ -94,13 +117,19 @@ pub trait TtsEngine: Send + Sync {
     }
 }
 
+/// One step of mouth movement: 50 per second.
 pub(crate) const FRAME: Duration = Duration::from_millis(20);
 
+/// Her mouth for one frame, with the rest of the face when a face model made it.
 #[derive(Clone)]
 pub(crate) struct Viseme {
+    /// "aa", "ih", "ou", "ee", "oh" or "neutral".
     pub viseme: &'static str,
+    /// How far the mouth opens, 0 to 1.
     pub weight: f32,
+    /// Loudness of the frame, 0 to 1.
     pub rms: f32,
+    /// None until the face model has caught up with this frame.
     pub extras: Option<Arc<FaceExtras>>,
 }
 
@@ -122,6 +151,7 @@ impl serde::Serialize for Viseme {
 }
 
 impl Viseme {
+    /// Mouth closed, no sound.
     pub const NEUTRAL: Self = Self {
         viseme: "neutral",
         weight: 0.0,
@@ -139,6 +169,7 @@ impl Viseme {
     }
 }
 
+/// Something for her body to do at a certain word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TimedCue {
     Gesture(&'static str),
@@ -156,6 +187,7 @@ pub struct SpeechFrames(
 
 /// Match vocal directions and mid-line expression shifts to spoken characters, ignoring the tags themselves.
 #[derive(Default)]
+// `cues` hold positions counted in spoken characters without spaces.
 struct VocalTrack {
     cues: VecDeque<(usize, TimedCue)>,
     index: usize,
@@ -173,6 +205,7 @@ impl VocalTrack {
         Self { cues, ..Self::default() }
     }
 
+    /// Counts the characters spoken up to `midpoint`, in seconds from the start of the line.
     fn advance(&mut self, chars: &[(String, f64)], midpoint: f64) {
         while let Some((text, end)) = chars.get(self.index) {
             if *end > midpoint { break; }
@@ -188,6 +221,7 @@ impl VocalTrack {
         }
     }
 
+    /// Times every cue up to `position` to the sound that was just handed to the player.
     fn schedule(&mut self, frames: &SpeechFrames, position: usize, duration: Duration) {
         while self.cues.front().is_some_and(|&(pos, _)| pos <= position) {
             let (_, name) = self.cues.pop_front().unwrap();
@@ -198,16 +232,20 @@ impl VocalTrack {
 }
 
 impl SpeechFrames {
+    /// The next cue if it is due. Ask until it gives None.
     pub(crate) fn next_cue(&self, now: Instant) -> Option<TimedCue> {
         let mut queue = self.1.lock().unwrap();
         if queue.front()?.0 > now { return None; }
         queue.pop_front().map(|(_, cue)| cue)
     }
 
+    /// The number that the next pose will get. Marks where a line begins.
     pub(crate) fn current_seq(&self) -> usize {
         self.2.load(Ordering::Relaxed)
     }
 
+    /// Replaces simple poses that have not been shown yet with better ones from the face model. The
+    /// first of `upgraded` belongs to pose `start_seq`.
     pub(crate) fn upgrade_from(&self, start_seq: usize, upgraded: &[Viseme]) {
         let mut queue = self.0.lock().unwrap();
         for (_, seq, frame) in queue.iter_mut() {
@@ -220,6 +258,7 @@ impl SpeechFrames {
         }
     }
 
+    /// Adds a pose right behind the last one, or at `now` when the queue ran dry.
     fn push(&self, now: Instant, duration: Duration, frame: Viseme) {
         let seq = self.2.fetch_add(1, Ordering::Relaxed);
         let mut queue = self.0.lock().unwrap();
@@ -230,12 +269,14 @@ impl SpeechFrames {
         queue.push_back((start + duration, seq, frame));
     }
 
+    /// How much sound was handed to the player and not heard yet.
     fn pending(&self) -> Duration {
         self.0.lock().unwrap().back().map_or(Duration::ZERO, |(end, _, _)| {
             end.saturating_duration_since(Instant::now())
         })
     }
 
+    /// The pose for this moment; neutral when nothing plays.
     pub(crate) fn at(&self, now: Instant) -> Viseme {
         let mut queue = self.0.lock().unwrap();
         while queue.front().is_some_and(|(end, _, _)| *end <= now) {
@@ -245,6 +286,8 @@ impl SpeechFrames {
     }
 }
 
+// A rough mouth shape from the loudness and the letter being spoken. Used until the face model has
+// something better.
 fn viseme(pcm: &[u8], chars: &[(String, f64)], midpoint: f64) -> Viseme {
     let sum = pcm.chunks_exact(2).map(|s| {
         let sample = i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0;
@@ -268,6 +311,7 @@ fn viseme(pcm: &[u8], chars: &[(String, f64)], midpoint: f64) -> Viseme {
     Viseme { viseme, weight, rms, extras: None }
 }
 
+// Gives a frame to the player and queues its pose. False: cancelled while the player was busy.
 async fn write_frame(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     pcm: &[u8],
@@ -287,6 +331,7 @@ async fn write_frame(
 }
 
 /// Scales little-endian signed 16-bit PCM samples in place.
+/// Used to make her quieter. Values that would overflow are cut off.
 pub fn scale_s16le_pcm(pcm: &mut [u8], scale: f32) {
     for pair in pcm.chunks_exact_mut(2) {
         let s = i16::from_le_bytes([pair[0], pair[1]]) as f32;
@@ -296,11 +341,13 @@ pub fn scale_s16le_pcm(pcm: &mut [u8], scale: f32) {
 }
 
 /// Builds the configured TTS backend (`"elevenlabs"` or `"dry-run"`).
+/// Mouth movement comes from loudness alone.
 pub fn from_config(cfg: &VoiceConfig) -> Result<Arc<dyn TtsEngine>> {
     from_config_with_face_policy(cfg, Arc::new(HeuristicFacePolicy))
 }
 
 /// Builds the configured TTS backend with an explicit `FacePolicy` for 50 Hz facial lookahead.
+/// Fails for an unknown backend or a missing key.
 pub fn from_config_with_face_policy(
     cfg: &VoiceConfig,
     face_policy: Arc<dyn FacePolicy>,
@@ -312,6 +359,8 @@ pub fn from_config_with_face_policy(
     }
 }
 
+/// The same for a running console. `sink` is the output of the current call: None plays on the
+/// configured one, and `Some("")` means she is on her way back to a call and nobody hears her.
 pub fn from_config_with_routing(
     cfg: &VoiceConfig,
     face_policy: Arc<dyn FacePolicy>,
@@ -336,6 +385,7 @@ fn b64_val(b: u8) -> Result<u8> {
 }
 
 /// Decodes standard base64 (ignoring ASCII whitespace).
+/// Padding is required; a wrong length or character is an error.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
     let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if bytes.is_empty() {
@@ -368,6 +418,7 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+// End times are seconds, one for each character.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Alignment {
@@ -384,6 +435,7 @@ struct StreamChunk {
     normalized_alignment: Option<Alignment>,
 }
 
+// The two levels of config.toml that are read again before every line.
 #[derive(Default, Deserialize)]
 struct HotConfig {
     #[serde(default)]
@@ -396,23 +448,29 @@ struct HotVoice {
     voice_id: String,
 }
 
+/// A voice that can be picked by name on the console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct VoicePreset {
+    /// Short name for the config and commands, compared without regard to case.
     pub key: &'static str,
+    /// Name shown on the console.
     pub label: &'static str,
+    /// The id at ElevenLabs.
     pub voice_id: &'static str,
 }
 
+/// The voices offered on the console. Any other id still works in the config.
 pub const VOICE_PRESETS: [VoicePreset; 5] = [
     VoicePreset { key: "sakura", label: "Sakura", voice_id: "Mre81FT5WrNgC4rax2Lu" },
     VoicePreset { key: "nya", label: "Nya", voice_id: "himC1tMkC8kwMzzibjH2" },
     VoicePreset { key: "chloe", label: "Chloe", voice_id: "1RgOAZT1cscKjTFOVVW6" },
     VoicePreset { key: "emma", label: "Emma", voice_id: "khRJR4biCazcMtaSblGC" },
-    // Cloned 2026-12-31 from ~/Downloads/youtube-audio/session-04/input.wav
-    // (Fish S2-Pro source, track-3 vocal stem 0:30-0:55) via POST /v1/voices/add.
+    // A cloned voice.
     VoicePreset { key: "swavkey", label: "Swavkey", voice_id: "S29Yy3PosGjTwEfhnQXd" },
 ];
 
+/// The id for a preset name or id. Any other text must look like an id, 10 to 40 letters and
+/// digits; whether it exists is only known when she speaks.
 pub fn resolve_voice_id(input: &str) -> Option<String> {
     let t = input.trim();
     if t.is_empty() {
@@ -430,10 +488,14 @@ pub fn resolve_voice_id(input: &str) -> Option<String> {
     None
 }
 
+/// The `voice_id` in a config file, or None when it is missing or the file cannot be read.
 pub fn current_voice_id_in(path: &std::path::Path) -> Option<String> {
     live_voice_id_from_file(path)
 }
 
+/// Writes a voice to the config file and returns its id. It keeps the rest of the file as it is
+/// when there is a `voice_id` line; otherwise the file is written anew and loses its comments.
+/// Fails for an unknown voice or a file without `[voice]`.
 pub fn set_voice_id_in_file(path: &std::path::Path, voice_or_key: &str) -> Result<String> {
     let resolved = resolve_voice_id(voice_or_key)
         .ok_or_else(|| anyhow!("unknown voice preset or invalid voice id: {voice_or_key}"))?;
@@ -453,6 +515,7 @@ pub fn set_voice_id_in_file(path: &std::path::Path, voice_or_key: &str) -> Resul
     Ok(resolved)
 }
 
+// Changes only the first `voice_id` under `[voice]`. None when there is no such line.
 fn replace_voice_id_line(text: &str, new_id: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len() + 32);
     let mut in_voice = false;
@@ -483,6 +546,7 @@ fn replace_voice_id_line(text: &str, new_id: &str) -> Option<String> {
     replaced.then_some(out)
 }
 
+/// Also None when the value is empty or the file is half written.
 pub(crate) fn live_voice_id_from_file(path: &std::path::Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let parsed: HotConfig = toml::from_str(&text).ok()?;
@@ -490,14 +554,19 @@ pub(crate) fn live_voice_id_from_file(path: &std::path::Path) -> Option<String> 
     (!id.is_empty()).then(|| id.to_string())
 }
 
+/// The ElevenLabs voice. Sound is played with `pw-play` while it downloads.
 pub struct ElevenLabsTts {
     cfg: VoiceConfig,
     api_key: String,
     http: reqwest::Client,
+    // Set from outside with `set_duck_flag`.
     ducked: Mutex<Arc<AtomicBool>>,
     face_policy: Arc<dyn FacePolicy>,
+    // See `from_config_with_routing`.
     sink_override: Option<Arc<Mutex<Option<String>>>>,
+    // Address of the service; tests use their own.
     api: String,
+    // The next line, already on its way.
     ahead: Mutex<Option<Ahead>>,
 }
 
@@ -514,10 +583,12 @@ fn same_words(a: &Value, b: &Value) -> bool {
     words(a) == words(b) && a["model_id"] == b["model_id"] && a["voice_settings"] == b["voice_settings"]
 }
 
+// Her volume while someone talks over her.
 const DUCK_SCALE: f32 = 0.33;
 
 
 impl ElevenLabsTts {
+    /// Fails when the key is not set.
     pub fn from_config(cfg: &VoiceConfig) -> Result<Self> {
         let api_key = crate::config::env_var(&cfg.api_key_env)
             .ok_or_else(|| anyhow!("set {} (env or .env) to enable ElevenLabs TTS", cfg.api_key_env))?;
@@ -537,11 +608,13 @@ impl ElevenLabsTts {
         })
     }
 
+    /// Chooses what moves her face while she speaks.
     pub fn with_face_policy(mut self, policy: Arc<dyn FacePolicy>) -> Self {
         self.face_policy = policy;
         self
     }
 
+    /// Plays on the output of the current call; see [`from_config_with_routing`].
     pub fn with_sink_override(mut self, sink: Arc<Mutex<Option<String>>>) -> Self {
         self.sink_override = Some(sink);
         self
@@ -562,6 +635,7 @@ impl ElevenLabsTts {
         self.sink_override.as_ref().is_some_and(|s| s.lock().unwrap().as_deref() == Some(""))
     }
 
+    // The address and the body of the request for a line.
     fn wording(&self, tagged_text: &str, emotion_hint: &str) -> (String, Value) {
         let url = format!(
             "{}/v1/text-to-speech/{}/stream/with-timestamps?output_format=pcm_{}",
@@ -615,6 +689,7 @@ impl ElevenLabsTts {
         cmd.spawn().context("spawning pw-play")
     }
 
+    // Speaks one line. Returns what was heard and whether it was cut off.
     async fn speak_line(
         &self,
         tagged_text: &str,
@@ -749,6 +824,7 @@ impl ElevenLabsTts {
     }
 }
 
+// One line of the service's answer.
 struct Piece {
     alignment: Option<Alignment>,
     sound: Vec<u8>,
@@ -795,6 +871,7 @@ fn parse_piece(line: &[u8]) -> Result<Piece> {
     })
 }
 
+// The characters that were over after `elapsed` seconds, without stage directions.
 fn prefix_at(chars: &[(String, f64)], elapsed: f64) -> String {
     let raw: String = chars
         .iter()
@@ -930,16 +1007,22 @@ impl TtsEngine for ElevenLabsTts {
 
 /// Deterministic test double: simulates word-by-word playback with exact cancel prefix.
 pub struct FakeTts {
+    /// How long each word takes.
     pub per_word: Duration,
+    /// The time to the first sound that it reports. It does not wait for it.
     pub ttfa_ms: f64,
+    /// Every line it was asked to speak, with the voice tags.
     pub spoken_log: Mutex<Vec<String>>,
+    /// The flag from `set_duck_flag`.
     pub ducked: Mutex<Arc<AtomicBool>>,
+    /// Becomes true once a word was spoken while the flag was on.
     pub duck_seen: AtomicBool,
     /// (voice id, text) of each sample made.
     pub samples: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeTts {
+    /// Says one word every `per_word`.
     pub fn new(per_word: Duration) -> Self {
         Self {
             per_word,
@@ -951,6 +1034,7 @@ impl FakeTts {
         }
     }
 
+    /// A copy of `spoken_log`.
     pub fn logged(&self) -> Vec<String> {
         self.spoken_log.lock().unwrap().clone()
     }

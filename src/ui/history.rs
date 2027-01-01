@@ -6,9 +6,11 @@ use crate::memory::PastTurn;
 use crate::script::{performance, Script};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 
+/// Turns in a page when it does not say how many, and the most it can ask for.
 const PAGE: usize = 50;
 const MAX_PAGE: usize = 200;
 
+/// The saved talk as data, and the script that shows it.
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/conversation", get(conversation))

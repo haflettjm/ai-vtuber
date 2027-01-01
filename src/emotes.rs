@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use watch::{From, Watch};
 pub(crate) use words::{kind_of, label};
 
+/// The `[emotes]` part of the config.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EmoteConfig {
@@ -49,7 +50,9 @@ macro_rules! words {
 words!(/** The kind of moment, as far as code can tell it. */ #[derive(Default)] Moment {
     Greeting = "greeting", Joke = "joke", Comforting = "comforting", Teasing = "teasing", Hype = "hype", #[default] Calm = "calm",
 });
+// Who responded. `Nobody` stands in the rows about showing an emote and about silence.
 words!(Who { Owner = "owner", Others = "others", Nobody = "nobody" });
+// `Shown` is no response: it counts how often the emote was there to see.
 words!(What {
     Shown = "shown", Liked = "liked", Again = "again", Disliked = "disliked", Stop = "stop", Laugh = "laugh", Cheer = "cheer", TalkedOver = "talked_over", Silence = "silence",
 });
@@ -106,6 +109,8 @@ pub(crate) struct Row {
 }
 
 impl Row {
+    /// Reads a row of the database. `None` when a word in it is not known to this version, or a
+    /// number makes no sense.
     pub fn read(wall: f64, emote: &str, moment: &str, who: &str, what: &str, about: &str, n: f64) -> Option<Self> {
         if !words::known(emote) || !wall.is_finite() || !(0.0..=1.0).contains(&n) { return None; }
         Some(Self { wall, emote: emote.into(), moment: Moment::read(moment)?, who: Who::read(who)?, what: What::read(what)?, about: About::read(about)?, n })
@@ -133,22 +138,28 @@ const HALF_LIFE: f64 = 30.0 * DAY;
 const DAY: f64 = 24.0 * 3600.0;
 /// Older rows are down to a sixteenth and get deleted.
 const KEEP: f64 = 4.0 * HALF_LIFE;
+/// The most rows kept in memory. The oldest go first.
 const MAX_ROWS: usize = 20_000;
-/// Fewer responses, or weaker ones, change nothing.
+/// With fewer responses, or weaker ones, nothing changes.
 const LEAST_RESPONSES: f64 = 2.8;
 const LEAST_EVIDENCE: f64 = 1.0;
+/// From this score on, or below the negative of it, an emote has a verdict.
 const CLEAR_SCORE: f64 = 0.25;
 /// Every so often a resting gesture gets another chance, or nobody could change their mind.
 const RETRY: usize = 4;
+/// How many emotes the hint names at most.
 const MOST_LIKED: usize = 3;
 const MOST_RESTING: usize = 2;
 
+/// What people make of an emote: it lands, it should rest, or it is too early to tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Verdict { Lands, Rests, Open }
 
+/// What all responses to one emote come to. Every number has faded with time.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Tally {
+    /// How often it was shown.
     pub shown: f64,
     /// Responses other than silence.
     pub responses: f64,
@@ -160,6 +171,7 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
+    /// Adds a row, faded to what it is worth at `now`.
     fn add(&mut self, r: &Row, now: f64) {
         let left = 0.5f64.powf((now - r.wall).max(0.0) / HALF_LIFE);
         match r.what {

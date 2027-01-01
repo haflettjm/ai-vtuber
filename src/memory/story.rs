@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 const KEY: &str = "story";
+/// The id of the last turn that is in the diary, in `self_state`. Every turn after it waits.
 const MARK: &str = "last_summarized_turn";
 /// Below this there is no room for an older part and one entry.
 const LEAST_CHARS: usize = 1000;
@@ -26,6 +27,7 @@ struct Older {
     episodes: Vec<i64>,
 }
 
+/// The story as it is shown now.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Story {
     /// What is left of the older talks, oldest first.
@@ -61,12 +63,14 @@ pub fn day(wall: f64) -> String {
     format!("{year:04}-{month:02}-{:02}", doy - (153 * mp + 2) / 5 + 1)
 }
 
+/// One diary entry as a line of the story: day, summary and up to four open ends.
 fn line(ep: &EpisodeRow) -> String {
     let open: Vec<String> = ep.open_threads.iter().take(4).map(|t| one_line(t, THREAD_CHARS)).filter(|t| !t.is_empty()).collect();
     let open = if open.is_empty() { String::new() } else { format!(" (Still open: {})", open.join("; ")) };
     format!("{}: {}{open}", day(ep.wall), one_line(&ep.summary, DIARY_CHARS))
 }
 
+/// The length of some lines in the prompt. The 3 is for "- " and the line break.
 fn chars(lines: &[String]) -> usize { lines.iter().map(|l| l.chars().count() + 3).sum() }
 
 impl Story {
@@ -91,12 +95,14 @@ impl Story {
 }
 
 impl Memory {
+    /// The stored older part, with its raw text so that a later save can see whether it changed.
     async fn older(conn: &turso::Connection) -> Result<(Option<String>, Older)> {
         let raw = Self::state(conn, KEY).await?;
         let older = raw.as_deref().and_then(|r| serde_json::from_str(r).ok()).unwrap_or_default();
         Ok((raw, older))
     }
 
+    /// Like [`Self::get_state`], for a caller that holds the lock already.
     async fn state(conn: &turso::Connection, key: &str) -> Result<Option<String>> {
         let mut rows = conn.query("SELECT value FROM self_state WHERE key = ?1", (key,)).await.map_err(e)?;
         Ok(match rows.next().await.map_err(e)? { Some(r) => Some(as_text(&r.get_value(0).map_err(e)?)), None => None })
@@ -146,8 +152,8 @@ impl Memory {
         Ok((!add.is_empty()).then_some(Compaction { older: older.lines, add, raw, covered: older.episodes }))
     }
 
-    /// Replaces the older part. Returns false, and changes nothing, when an entry was edited or
-    /// forgotten since `work` was read.
+    /// Replaces the older part with `lines`. Returns false, and changes nothing, when an entry was
+    /// edited or forgotten since `work` was read.
     pub async fn save_story(&self, work: &Compaction, lines: Vec<String>) -> Result<bool> {
         let conn = self.conn.lock().await;
         if Self::older(&conn).await?.0 != work.raw { return Ok(false); }
@@ -175,6 +181,7 @@ impl Memory {
 
     // ---------- turns that wait for their diary entry ----------
 
+    /// Turns up to this id are in the diary. 0 before the first entry.
     async fn mark(conn: &turso::Connection) -> Result<i64> {
         Ok(Self::state(conn, MARK).await?.and_then(|s| s.parse().ok()).unwrap_or(0))
     }

@@ -1,3 +1,5 @@
+//! Tests for what Nova knows about her own state and how she takes being corrected.
+
 use super::*;
 
 fn secs(n: u64) -> Duration { Duration::from_secs(n) }

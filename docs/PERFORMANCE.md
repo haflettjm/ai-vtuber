@@ -29,13 +29,13 @@ small.en on the CPU. More CPU threads stop helping past 16. Quantizing helps lit
 
 | Step | Time | Tunable |
 |---|---|---|
-| Silence wait before deciding you stopped | 700 ms | `vad.end_ms` (Jev will take over in phase 2) |
+| Silence wait before deciding you stopped | 480 ms in `config.toml` | `vad.end_ms` |
 | Whisper final pass (5-9 s of speech) | ~0.2 s | model choice |
 | Queue wait (a partial still running) | 0-0.2 s | partial interval |
 | VAD per 32 ms frame | see window | -- |
 
-The silence wait is now the largest part of the delay, which is what the Jev end-of-turn
-judgment in phase 2 is meant to cut.
+These numbers are only for the transcript. After it, Nova waits up to `brain.turn_gap_ms` in case
+someone goes on. Smart Turn and the operator shorten that wait when the sentence was finished.
 
 ## Local Qwen4-35B-A3B-Uncensored Q4_K_M, 2026-12-14
 
@@ -51,5 +51,5 @@ Measured numbers:
 - `--n-cpu-moe 24`: 13.0 GB VRAM, 32 tok/s generation; Speaker TTFT about 160 ms typical (first request 840 ms), first sentence 510 to 1980 ms, total 1.45 to 3.0 s.
 - `--n-cpu-moe 99`: 5.2 GB VRAM, 27 to 28 tok/s generation, TTFT 190 to 1270 ms.
 - `llama-bench`: `pp512` 994 t/s, `tg128` 32.0 t/s.
-- Thinker (`reasoning_effort = "low"`, 1727 prompt tokens): TTFT 2.5 to 3.1 s, 34 to 37 t/s (tested with a 400-token cap where output was truncated, so board JSON validity at higher caps is unverified; `thinker_cfg` sets `max_tokens >= 1500`).
+- Thinker (`reasoning_effort = "low"`, 1727 prompt tokens): TTFT 2.5 to 3.1 s, 34 to 37 t/s (tested with a 400-token cap where output was truncated, so board JSON validity at higher caps is unverified; `listen` now gives the Thinker 900 tokens, or 4000 when it reasons).
 - Qualitative: banter stayed in character, and refusal probes were answered (the ablation survived Q4_K_M). Run log: `~/models/Qwen4-35B-A3B-Uncensored.Q4_K_M.README.txt`.

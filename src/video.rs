@@ -23,6 +23,7 @@ pub(crate) fn live() -> bool {
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
 const FPS: u32 = 30;
+// Bits per second.
 const BITRATE: u32 = 2_500_000;
 /// Loading the avatar can take a while; a running one never pauses this long.
 const FIRST_PICTURE: Duration = Duration::from_secs(45);
@@ -31,18 +32,24 @@ const NEXT_PICTURE: Duration = Duration::from_secs(8);
 /// The bridge's news about the stream.
 #[derive(Debug, Default, Deserialize)]
 pub struct Report {
+    /// State of the stream as the bridge sees it, such as "refused". None: no news.
     pub video: Option<String>,
+    /// The bridge's own words for the operator.
     #[serde(default)]
     pub reason: String,
+    /// Someone just joined and needs a whole picture before the small changes.
     #[serde(default)]
     pub keyframe: bool,
 }
 
+/// The camera for the console.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct VideoStatus {
+    /// Switched on, even when no picture has come yet.
     pub on: bool,
     /// "off", "starting" or "live".
     pub state: &'static str,
+    /// For the operator; holds the reason when it stopped.
     pub message: String,
 }
 
@@ -54,6 +61,8 @@ struct Shared {
     pictures: u64,
 }
 
+/// Her camera in a Mumble call. A hidden browser draws the stage and sends the pictures back to
+/// Nova, which passes them on to the bridge through `pipe`.
 pub struct VideoLink {
     shared: Mutex<Shared>,
     keyframe: AtomicBool,
@@ -61,6 +70,7 @@ pub struct VideoLink {
     browser: tokio::sync::Mutex<Option<Child>>,
 }
 
+// The page must show this, so that no other page can send pictures into the call.
 fn token() -> Result<String> {
     use std::io::Read;
     let mut bytes = [0u8; 16];
@@ -69,6 +79,7 @@ fn token() -> Result<String> {
 }
 
 impl VideoLink {
+    /// The camera starts switched off.
     pub fn new(pipe: impl AsyncWrite + Send + Unpin + 'static) -> Arc<Self> {
         Arc::new(Self {
             shared: Mutex::new(Shared {
@@ -81,8 +92,10 @@ impl VideoLink {
         })
     }
 
+    /// The state right now.
     pub fn status(&self) -> VideoStatus { self.shared.lock().unwrap().status.clone() }
 
+    // A message is the kind, the length as four bytes with the highest first, and the body.
     async fn tell(&self, kind: u8, body: &[u8]) -> Result<()> {
         let mut message = Vec::with_capacity(5 + body.len());
         message.push(kind);
@@ -96,6 +109,8 @@ impl VideoLink {
         Ok(())
     }
 
+    /// Switches the camera on. `port` is the console's, where the browser finds the page. Does
+    /// nothing when it is already on. Fails when no browser can be started.
     pub async fn start(self: &Arc<Self>, port: u16) -> Result<()> {
         let mut browser = self.browser.lock().await;
         if self.status().on { return Ok(()); }
@@ -150,6 +165,7 @@ impl VideoLink {
         Ok(())
     }
 
+    /// Switches the camera off and closes the browser.
     pub async fn stop(&self) { self.end(String::new()).await; }
 
     async fn end(&self, message: String) {
@@ -182,6 +198,8 @@ impl VideoLink {
         Ok(Some(self.keyframe.swap(false, Ordering::Relaxed)))
     }
 
+    /// Takes in what the bridge says about the stream. The camera goes off when the server refuses
+    /// video.
     pub async fn heard(&self, report: Report) {
         if report.keyframe { self.keyframe.store(true, Ordering::Relaxed); }
         if matches!(report.video.as_deref(), Some("refused" | "unsupported")) { self.end(report.reason).await; }

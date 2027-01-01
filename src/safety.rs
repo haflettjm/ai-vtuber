@@ -1,5 +1,7 @@
-//! Fail-closed pre-air output safety gate and tag-safe clause chunker.
+//! The last check on her words before they are spoken or shown, and a splitter that cuts text into
+//! clauses without breaking stage directions. When in doubt the text is replaced.
 
+// Beginnings of API keys. Compared with capitals, anywhere in the text.
 const SECRET_PREFIXES: &[&str] = &[
     "sk_",
     "ghp_",
@@ -10,22 +12,31 @@ const SECRET_PREFIXES: &[&str] = &[
     "PRIVATE KEY",
 ];
 
+// Home folders carry the name of a person.
 const PATH_PREFIXES: &[&str] = &["/home/", "/Users/"];
 
+/// The answer of [`SafetyGate::check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SafetyVerdict {
+    /// Fine to say. Holds the text without spaces at the ends.
     Pass(String),
+    /// Say `replacement` instead.
     Filtered {
         replacement: String,
+        /// "empty_or_control", "secret_leak", "path_leak" or "blocked_term".
         reason: &'static str,
     },
 }
 
+/// The `[safety]` section of config.toml.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SafetyConfig {
+    /// Off: nothing is checked, not even for keys.
     pub enabled: bool,
+    /// Words she must not say. Capitals do not matter, and parts of longer words count too.
     pub blocked_terms: Vec<String>,
+    /// Said in place of a blocked line.
     pub replacement: String,
 }
 
@@ -39,6 +50,7 @@ impl Default for SafetyConfig {
     }
 }
 
+/// The check itself. The default one blocks keys and home folders but no extra words.
 #[derive(Debug, Clone)]
 pub struct SafetyGate {
     pub enabled: bool,
@@ -57,6 +69,7 @@ impl Default for SafetyGate {
 }
 
 impl SafetyGate {
+    /// Takes over the settings of the config.
     pub fn from_config(cfg: &SafetyConfig) -> Self {
         Self {
             enabled: cfg.enabled,
@@ -65,6 +78,7 @@ impl SafetyGate {
         }
     }
 
+    /// Checks one line. Empty text and control characters are blocked as well.
     pub fn check(&self, text: &str) -> SafetyVerdict {
         let trimmed = text.trim();
         if !self.enabled {
@@ -108,6 +122,9 @@ fn has_control_spam(text: &str) -> bool {
         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
+/// Cuts text into pieces that can be spoken one by one, at the end of sentences and at commas once
+/// a piece has six words. Text in `[...]` and `<...>` is never cut. Every dot ends a piece, also
+/// the one in "3.5".
 pub fn split_clauses(text: &str) -> Vec<String> {
     let mut clauses = Vec::new();
     let mut start = 0;
@@ -140,6 +157,7 @@ pub fn split_clauses(text: &str) -> Vec<String> {
     clauses
 }
 
+// Returns whether `ch` belongs to a tag itself.
 fn update_tag_depth(ch: char, rest: &str, square: &mut usize, angle: &mut usize) -> bool {
     if *angle == 0 && ch == '[' {
         *square += 1;
@@ -160,6 +178,7 @@ fn update_tag_depth(ch: char, rest: &str, square: &mut usize, angle: &mut usize)
     false
 }
 
+// `<` is only a tag when a name and `>` follow without a space, so "a < b" is not one.
 fn is_angle_tag_open(rest: &str) -> bool {
     let mut chars = rest.chars();
     let Some(first) = chars.next() else {

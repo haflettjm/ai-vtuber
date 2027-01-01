@@ -12,14 +12,19 @@ const DIR: &str = "data/mumble";
 /// Longest line accepted from the bridge; a full call of long names is far below this.
 const LINE_MAX: usize = 64 * 1024;
 
+/// How to reach the server. Saved in `data/mumble/settings.json`, readable by this user only.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct MumbleSettings {
     pub host: String,
     pub port: u16,
+    /// Name she goes by in the call.
     pub username: String,
+    /// Channel to join; empty for the one the server chooses.
     pub channel: String,
+    /// Certificate file to check the server with; empty for the system's own list.
     pub ca_file: String,
+    /// Do not check the server's certificate. Cannot be combined with `ca_file`.
     pub insecure: bool,
 }
 
@@ -30,8 +35,11 @@ impl Default for MumbleSettings {
 }
 
 impl MumbleSettings {
+    /// A missing file gives the defaults; a broken one is an error.
+    ///
     /// Settings intentionally contain no password; that remains in memory only.
     pub fn load() -> Result<Self> { Self::load_from(Path::new(DIR)) }
+    /// Saves for the next start.
     pub fn save(&self) -> Result<()> { self.save_to(Path::new(DIR)) }
 
     fn load_from(dir: &Path) -> Result<Self> {
@@ -64,6 +72,7 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     result.with_context(|| format!("writing {}", path.display()))
 }
 
+// Makes names of temporary files unique.
 fn nonce() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
 }
@@ -123,6 +132,7 @@ async fn identity(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((cert, key))
 }
 
+// The first line from the bridge: devices when it worked, an error when not.
 #[derive(Deserialize)]
 struct Ready {
     source: Option<String>,
@@ -163,11 +173,16 @@ async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<
     }
 }
 
+/// A running bridge program, with Nova in the call.
 pub struct MumbleConnection {
+    /// PipeWire device with what the others say.
     pub source: String,
+    /// PipeWire device that plays into the call.
     pub sink: String,
+    /// Her camera in this call.
     pub video: std::sync::Arc<crate::video::VideoLink>,
     child: Option<Child>,
+    // What the bridge writes, until `report_to` takes it.
     lines: Option<BufReader<ChildStdout>>,
     /// Set when someone removed Nova from the server, with what they said.
     removed: Arc<Mutex<Option<String>>>,
@@ -246,10 +261,12 @@ impl MumbleConnection {
         Self { video: crate::video::VideoLink::new(tokio::io::sink()), source: "fake_source".into(), sink: "fake_sink".into(), child: Some(child), lines, removed: Default::default() }
     }
 
+    /// Whether the bridge program is still alive. It ends when the call does.
     pub fn is_running(&mut self) -> bool {
         self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
 
+    /// Leaves the call. The bridge gets 8 seconds to clean up and is then killed.
     pub async fn stop(mut self) {
         self.video.stop().await;
         if let Some(mut child) = self.child.take() {
@@ -262,6 +279,7 @@ impl MumbleConnection {
     }
 }
 
+// Asks the program to end, so that it can remove its audio devices.
 fn signal_child(child: &mut Child) {
     if !matches!(child.try_wait(), Ok(None)) { return; }
     if let Some(id) = child.id() {

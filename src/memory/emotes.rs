@@ -10,6 +10,7 @@ pub(super) const TABLE: &str = "CREATE TABLE IF NOT EXISTS emote_responses (id I
    moment TEXT NOT NULL, who TEXT NOT NULL, response TEXT NOT NULL, about TEXT NOT NULL, amount REAL NOT NULL)";
 
 impl Memory {
+    /// Saves the rows together or not at all.
     pub(crate) async fn add_emote_rows(&self, rows: &[Row]) -> Result<()> {
         if rows.is_empty() { return Ok(()); }
         let conn = self.conn.lock().await;

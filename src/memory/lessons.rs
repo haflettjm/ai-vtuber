@@ -12,6 +12,7 @@ pub(super) const TABLE: &str = "CREATE TABLE IF NOT EXISTS skill_lessons (id INT
 
 const PART_CHARS: usize = 160;
 
+/// One thing she learned from trying a change to her skills.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Lesson {
@@ -19,9 +20,13 @@ pub struct Lesson {
     pub skill_name: String,
     /// The kind of moment it is about, in general words. Lessons are found by this.
     pub cue: String,
+    /// The card itself, as [`card`] writes it.
     pub lesson: String,
+    /// The turn that showed it, when there was one.
     pub evidence_turn_id: Option<i64>,
+    /// What was changed, as text. [`Memory::lessons`] leaves it empty to keep the list small.
     pub diff: String,
+    /// Unix time.
     pub created: f64,
     /// staged, approved, rejected, undone, or "failed: why".
     pub outcome: String,
@@ -39,6 +44,8 @@ pub fn card(when: &str, avoid: &str, instead: &str) -> String {
 }
 
 impl Memory {
+    /// Saves a card and returns its id. `id` and `created` of `l` are ignored; `cue_emb` is the
+    /// vector of its cue.
     pub async fn add_lesson(&self, l: &Lesson, cue_emb: &[f32]) -> Result<i64> {
         let turn = l.evidence_turn_id.map(Value::from).unwrap_or(Value::Null);
         let conn = self.conn.lock().await;
@@ -96,6 +103,7 @@ impl Memory {
         Ok(self.conn.lock().await.execute("DELETE FROM skill_lessons WHERE id = ?1", (id,)).await.map_err(e)? > 0)
     }
 
+    /// Updates what became of the edit. See [`Lesson::outcome`].
     pub async fn set_lesson_outcome(&self, id: i64, outcome: &str) -> Result<()> {
         self.conn.lock().await.execute("UPDATE skill_lessons SET outcome = ?1 WHERE id = ?2", (outcome, id)).await.map_err(e)?;
         Ok(())

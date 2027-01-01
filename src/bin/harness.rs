@@ -143,6 +143,7 @@ fn print_metrics(label: &str, m: &audit::Metrics) {
     }
 }
 
+// Compares two routing cutoffs on labeled turns. Changes nothing.
 fn run_audit_replay(cfg_path: &PathBuf, old_cutoff: Option<f32>, new_cutoff: Option<f32>) -> Result<()> {
     let cfg = config::load(cfg_path)?;
     let embedder: Arc<dyn Embed> = match Bge::load(MODEL_DIR) {
@@ -195,6 +196,7 @@ fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
 }
 
+// Runs brain, queue, policy and avatar with fake models and prints what happens.
 async fn run_demo() -> Result<()> {
     let db_path = std::env::temp_dir().join(format!("vtuber-harness-demo-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&db_path);

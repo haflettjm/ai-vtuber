@@ -33,6 +33,7 @@ pub async fn run(path: &Path, mut rx: Receiver<Event>) -> Result<()> {
     Ok(())
 }
 
+/// Reads a log back. One line that is not an event makes the whole call fail.
 pub fn read(path: &Path) -> Result<Vec<Event>> {
     let text = std::fs::read_to_string(path)?;
     text.lines()

@@ -1,3 +1,5 @@
+//! Tests for learning how to make better moves.
+
 use super::*;
 use crate::evolve::store::tests::folder;
 use crate::evolve::{run::Lessons, EvolveConfig};

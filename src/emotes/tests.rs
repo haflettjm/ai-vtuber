@@ -1,3 +1,5 @@
+//! Tests for what Nova learns from how people respond to her emotes.
+
 use super::*;
 use crate::speaker_id::SpeakerTag;
 

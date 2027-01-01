@@ -4,6 +4,7 @@
 
 use super::one_line;
 
+/// Words that say nothing about what a fact is about.
 const FILLER: &[&str] = &[
     "a", "an", "the", "is", "are", "was", "were", "be", "been", "am", "to", "of", "in", "on", "at", "as", "and", "or", "for", "with", "via", "by", "from",
     "it", "its", "that", "this", "they", "them", "their", "he", "him", "his", "she", "her", "you", "your", "i", "me", "my", "we", "our", "user", "s",
@@ -11,6 +12,7 @@ const FILLER: &[&str] = &[
     // How it was said, not what was said.
     "claim", "claims", "claimed", "say", "says", "said", "self", "identifies", "identify", "identified", "describes", "calls", "called", "named", "name", "considers", "thinks", "apparently", "reportedly", "himself", "herself", "themselves",
 ];
+/// Words that turn a fact around. One side having any of them means that it changed.
 const NEGATIVE: &[&str] = &["not", "no", "never", "longer", "hate", "hates", "hated", "dislike", "dislikes", "avoids", "quit", "stopped", "left", "former", "formerly", "anymore", "cannot",
     "dont", "doesnt", "isnt", "arent", "cant", "wont", "didnt", "wasnt"];
 /// Taste and denial are compared by [`NEGATIVE`], not as words of the matter itself.
@@ -55,6 +57,7 @@ pub fn says_name(said: &[String], key: &str) -> bool {
 pub struct Names { by_key: std::collections::HashMap<String, i64>, longest: usize }
 
 impl Names {
+    /// Takes pairs of a name, as [`name_key`], and an id. Empty names are left out.
     pub fn new(names: impl Iterator<Item = (String, i64)>) -> Self {
         let by_key: std::collections::HashMap<String, i64> = names.filter(|(k, _)| !k.is_empty()).collect();
         Self { longest: by_key.keys().map(|k| k.split(' ').count()).max().unwrap_or(0), by_key }
@@ -76,6 +79,7 @@ impl Names {
     }
 }
 
+/// Cuts common English endings, so that "plays" and "playing" match. Short words stay whole.
 fn stem(w: &str) -> String {
     if w.chars().count() <= 3 { return w.into(); }
     for end in ["ing", "ed", "es", "s", "e"] {
@@ -84,6 +88,7 @@ fn stem(w: &str) -> String {
     w.into()
 }
 
+/// The stems of the words that matter, each once, in the order of the text.
 fn kept(text: &str, names: &[String], also_drop: &[&str]) -> Vec<String> {
     let own: Vec<&str> = names.iter().flat_map(|n| n.split(' ')).collect();
     let mut out: Vec<String> = vec![];
@@ -101,16 +106,19 @@ pub fn content(text: &str, names: &[String]) -> Vec<String> { kept(text, names, 
 
 fn has(text: &str, list: &[&str]) -> bool { tokens(text).iter().any(|w| list.contains(&w.as_str())) }
 
+/// How two facts relate. See [`compare`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Same {
     /// The same thing in other words.
     Repeat,
     /// The same matter, but what it says has changed.
     Changed,
+    /// They are about different things.
     No,
 }
 
-/// `names`: of the one both facts are about. `close`: the distance at which the embedding alone is enough.
+/// Compares two facts about the same one. `names`: of the one both are about. `distance`: between
+/// their embeddings. `close`: the distance at which the embedding alone is enough.
 pub fn compare(old: &str, new: &str, names: &[String], distance: f64, close: f64) -> Same {
     if one_line(old, 999).eq_ignore_ascii_case(&one_line(new, 999)) { return Same::Repeat; }
     let relatives = |t: &str| tokens(t).iter().filter_map(|w| RELATIVES.iter().find(|r| w == *r || w.strip_suffix('s') == Some(r))).copied().collect::<Vec<_>>();

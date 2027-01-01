@@ -23,10 +23,13 @@ const WARMTH_STEP: f64 = 0.02;
 /// The most warmth can move, either way, during one visit.
 const WARMTH_VISIT_MAX: f64 = 0.1;
 
+/// What is kept about one person.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Caller {
+    /// Number of visits.
     pub met: u32,
+    /// Unix seconds.
     pub last_seen: f64,
     /// When the visit before this one ended.
     seen_before: f64,
@@ -34,6 +37,7 @@ pub struct Caller {
     pub warmth: f64,
     /// Warmth when this visit began.
     visit_warmth: f64,
+    /// At most four, of 80 characters each.
     pub notes: Vec<String>,
 }
 
@@ -91,6 +95,7 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+// Whole words and word beginnings, after the spelling was made plain.
 pub(crate) fn has_slur(text: &str) -> bool {
     words(text).iter().any(|w| SLUR_WORDS.contains(&w.strip_suffix('s').unwrap_or(w)) || SLUR_STEMS.iter().any(|s| w.starts_with(s)))
 }
@@ -163,6 +168,8 @@ fn ago(secs: f64) -> String {
     }
 }
 
+/// The notes about callers, kept in the memory database as one entry. Only people with a name in a
+/// Mumble call and the owner get one.
 pub struct Callers {
     mem: Arc<Memory>,
     /// Speaker and thinker both read, change and write the whole list.
@@ -170,6 +177,7 @@ pub struct Callers {
 }
 
 impl Callers {
+    /// Reads nothing yet.
     pub fn new(mem: Arc<Memory>) -> Self { Self { mem, lock: Default::default() } }
 
     async fn load(&self) -> Result<BTreeMap<String, Caller>> {
@@ -191,6 +199,7 @@ impl Callers {
         Ok(all)
     }
 
+    /// Deletes the notes about one person. False when there were none.
     pub async fn forget(&self, key: &str) -> Result<bool> { Ok(self.take(key).await?.is_some()) }
 
     /// Removes a note and returns it, so that this can be undone.
@@ -268,6 +277,8 @@ impl Callers {
         )))
     }
 
+    /// Applies what the thinker wants to change. Ignored when the name is not that of `tag`. Warmth
+    /// moves by 0.02 at a time and by 0.1 in one visit at most.
     pub async fn update(&self, tag: &SpeakerTag, change: &CallerUpdate) -> Result<()> {
         let Some(key) = key(tag) else { return Ok(()) };
         if !change.name.trim().eq_ignore_ascii_case(&tag.name) {

@@ -9,15 +9,20 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// Two replies to the same line.
 #[derive(Debug, Clone, Default)]
 pub struct Pair {
+    /// What the person said.
     pub said: String,
     /// What she was asked to do differently; empty when nothing was asked.
     pub note: String,
+    /// The reply with the skills of today.
     pub now: String,
+    /// The reply with the edit.
     pub new: String,
 }
 
+/// Which reply is better: the one of today, the one with the edit, or neither.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Winner {
@@ -27,6 +32,7 @@ pub enum Winner {
     Tie,
 }
 
+/// What the judge thinks of one pair.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     /// Who sounds more like a natural friend on voice chat.
@@ -92,6 +98,8 @@ async fn one_way(llm: &dyn Llm, pairs: &[Pair], swapped: bool) -> Result<Vec<Ver
     }).collect())
 }
 
+/// One verdict for each pair, in the same order. Two model calls for all of them together. Fails
+/// only when the model gives no usable answer.
 pub async fn compare(llm: &dyn Llm, pairs: &[Pair]) -> Result<Vec<Verdict>> {
     if pairs.is_empty() { return Ok(vec![]); }
     let first = one_way(llm, pairs, false).await?;

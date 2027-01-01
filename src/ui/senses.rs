@@ -5,9 +5,13 @@ use super::*;
 use axum::extract::DefaultBodyLimit;
 
 const MAX_PICTURES: usize = 4;
+/// In bytes, as a file. In the request it is a third larger, because it is sent as base64.
 const MAX_PICTURE: usize = 4 * 1024 * 1024;
+/// The longest line she reads out, in characters.
 const MAX_LINE: usize = 600;
 
+/// All of these change something or cost a model call, so they need the `x-vtuber` header, except
+/// `/senses`, which only tells what works.
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/senses", get(able))
@@ -17,6 +21,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/floor", post(floor))
 }
 
+/// Her brain for a request that comes from a page on this computer.
 fn brain(s: &AppState, headers: &HeaderMap) -> Result<Arc<Brain>, Response> {
     book::from_here(headers)?;
     require_vtuber(headers)?;
@@ -25,9 +30,11 @@ fn brain(s: &AppState, headers: &HeaderMap) -> Result<Arc<Brain>, Response> {
 
 fn in_call(s: &AppState) -> bool { s.mumble.as_ref().is_some_and(|m| m.is_connected()) }
 
-/// Why the page should not record: her own microphone would hear the same sentence.
+/// True when her own microphone is live, so a recording of the page would be the same sentence
+/// again.
 fn hears_already(s: &AppState) -> bool { !in_call(s) && !s.muted.load(Ordering::Relaxed) }
 
+/// What works right now, and why she cannot see when she cannot.
 async fn able(State(s): State<AppState>) -> Json<Value> {
     let (ear, sees, voice) = match &s.brain {
         Some(b) => (b.ear.ready(), b.sees().await, b.voice_engine().is_some()),
@@ -54,6 +61,7 @@ fn picture(url: &str) -> Result<String, &'static str> {
 #[derive(Deserialize)]
 struct LookBody { #[serde(default)] text: String, pictures: Vec<String> }
 
+/// Shows her 1 to 4 pictures with an optional question. She answers on the live feed, not here.
 async fn look(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<LookBody>) -> Response {
     let b = match brain(&s, &headers) { Ok(b) => b, Err(r) => return r };
     if body.pictures.is_empty() || body.pictures.len() > MAX_PICTURES {
@@ -91,6 +99,7 @@ async fn hear(State(s): State<AppState>, headers: HeaderMap, body: axum::body::B
 #[derive(Deserialize)]
 struct LineBody { text: String }
 
+/// Says a line of another model in her voice, and answers once it is over. Refused in a call.
 async fn read_out(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<LineBody>) -> Response {
     let b = match brain(&s, &headers) { Ok(b) => b, Err(r) => return r };
     if in_call(&s) {
@@ -105,8 +114,10 @@ async fn read_out(State(s): State<AppState>, headers: HeaderMap, Json(body): Jso
 }
 
 #[derive(Deserialize)]
+// `page` is an id that the page made up for itself.
 struct FloorBody { page: String, hold: bool }
 
+/// Gives a page the turn to make sound, or takes it back. She does not speak in the meantime.
 async fn floor(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<FloorBody>) -> Response {
     let b = match brain(&s, &headers) { Ok(b) => b, Err(r) => return r };
     if body.page.is_empty() || body.page.len() > 64 { return err_resp(StatusCode::BAD_REQUEST, "name the page"); }

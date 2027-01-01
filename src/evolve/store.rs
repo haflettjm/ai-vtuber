@@ -15,20 +15,24 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+/// Where a proposal stands. Only a staged one can be approved, and only an approved one undone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
+    /// Waits for the owner.
     Staged,
     /// Written down just before the skill file changes. After a crash the file itself says
     /// whether it happened, see `settled`.
     Approving,
     Approved,
     Rejected,
+    /// As `Approving`, on the way back.
     Undoing,
     Undone,
 }
 
 impl State {
+    /// The word for it in the lessons and in messages.
     pub fn as_str(self) -> &'static str {
         match self {
             State::Staged => "staged",
@@ -45,6 +49,7 @@ impl State {
 pub const SKILL: &str = "skill";
 pub const MOTION: &str = "motion";
 
+/// For proposals from before there were kinds.
 fn skill_kind() -> String { SKILL.into() }
 
 /// What she says to one line, today and with the edit.
@@ -59,18 +64,21 @@ pub struct Shown {
     pub judge: Option<super::judge::Winner>,
 }
 
+/// One change that the owner can say yes or no to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proposal {
     pub id: String,
     /// Unix time.
     pub created: f64,
     pub state: State,
+    /// [`SKILL`] or [`MOTION`].
     #[serde(default = "skill_kind")]
     pub kind: String,
     /// Name of the file in the folder of its kind.
     pub file: String,
     /// None: the edit adds this file.
     pub before: Option<String>,
+    /// The whole new file.
     pub after: String,
     /// Set when it is approved: she had her own copy before, so undo puts `before` back into it.
     /// Otherwise undo takes the file away.
@@ -79,8 +87,11 @@ pub struct Proposal {
     /// The built-in skill at that time, to notice when a new version of Nova changes it.
     #[serde(default)]
     pub built_in: Option<String>,
+    /// As [`diff`] gives it. It is compared again before the change is written.
     pub diff: String,
+    /// For the owner, in the words of the model.
     pub why: String,
+    /// The lessons as they were saved.
     pub lesson: String,
     /// Rows in `skill_lessons`.
     pub lesson_ids: Vec<i64>,
@@ -88,6 +99,7 @@ pub struct Proposal {
     pub owner_wants: String,
     /// The reply that went wrong. Private talk: it stays on this computer.
     pub evidence: Entry,
+    /// What she said before and with the edit.
     pub turns: Vec<Shown>,
     pub scores: Scores,
     /// Edits for the same reply that were not staged, and why.
@@ -102,7 +114,8 @@ pub struct Proposal {
     pub learned_from: Vec<String>,
 }
 
-/// The changed lines, by the longest run of lines that both have.
+/// The changed lines: "- " for an old one and "+ " for a new one. Based on the longest run of lines
+/// that both have.
 pub fn diff(old: Option<&str>, new: &str) -> String {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.unwrap_or("").lines().collect(), new.lines().collect());
     let mut same = vec![vec![0usize; b.len() + 1]; a.len() + 1];
@@ -118,7 +131,8 @@ pub fn diff(old: Option<&str>, new: &str) -> String {
     out.join("\n")
 }
 
-/// The file is either the old or the new one, never a part of it.
+/// Writes a file so that it is either the old or the new one, never a part of it. `mode` is for a
+/// new file; one that is there keeps its own.
 pub(super) fn write_whole(path: &Path, text: &str, mode: u32) -> Result<()> {
     let dir = path.parent().context("no folder")?;
     let tmp = dir.join(format!(".{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
@@ -135,6 +149,7 @@ pub(super) fn write_whole(path: &Path, text: &str, mode: u32) -> Result<()> {
     done.with_context(|| format!("writing {}", path.display()))
 }
 
+/// The text of a file, or None when there is no such file.
 pub(super) fn read(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(t) => Ok(Some(t)),
@@ -146,10 +161,13 @@ pub(super) fn read(path: &Path) -> Result<Option<String>> {
 /// Proposals, and the two folders of skills. Only her own folder is ever written.
 #[derive(Clone)]
 pub struct Store {
+    /// The folder of the proposals.
     dir: PathBuf,
+    /// The built-in skills and her own ones.
     pub skills: SkillFolders,
     /// Her own folder for `motion.md`.
     motion: PathBuf,
+    /// The file of the persona. Nothing is ever written next to it.
     pub persona: PathBuf,
 }
 
@@ -167,6 +185,7 @@ pub struct OwnSkill {
 }
 
 impl Store {
+    /// With the folders from the config.
     pub fn new(cfg: &crate::config::Config) -> Self { Self { dir: (&cfg.evolve.dir).into(), skills: cfg.brain.skill_folders(), motion: crate::moves::motion::folder(), persona: (&cfg.brain.persona_path).into() } }
 
     /// Her own folders are next to `dir`.
@@ -176,6 +195,7 @@ impl Store {
         Self { dir, motion, skills: SkillFolders::new(skills, own), persona: persona.into() }
     }
 
+    /// The folder of the proposals.
     pub fn dir(&self) -> &Path { &self.dir }
 
     /// One change at a time, also between the command line and the web page.
@@ -186,6 +206,7 @@ impl Store {
         Ok(f)
     }
 
+    /// The file of a proposal. The id may come from a web page, so it is checked.
     fn path(&self, id: &str) -> Result<PathBuf> {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { bail!("{id:?} is not the id of a proposal"); }
         Ok(self.dir.join(format!("{id}.json")))
@@ -203,6 +224,7 @@ impl Store {
         if kind == MOTION { lock::motion_path(own, &self.persona, file) } else { lock::skill_path(own, &self.persona, file) }
     }
 
+    /// The folder of hers for this kind of file.
     fn own(&self, kind: &str, file: &str) -> Result<&PathBuf> {
         match kind { MOTION if file_ok(file) => Ok(&self.skills.own), SKILL => Ok(&self.skills.own), MOTION => Ok(&self.motion), other => bail!("refused: {other:?} is no kind of change that she can learn") }
     }
@@ -216,6 +238,7 @@ impl Store {
         read(&self.own_path(kind, file)?)
     }
 
+    /// The file as it came with Nova, when there is one.
     fn built_in_text(&self, kind: &str, file: &str) -> Option<String> {
         if kind == MOTION && !file_ok(file) { return Some(crate::moves::motion::BUILT_IN.into()); }
         if !lock::plain_name(file) { return None; }
@@ -256,6 +279,7 @@ impl Store {
     /// The skills in her own folder, and whether the built-in ones moved on since.
     pub fn own_files(&self) -> Vec<OwnSkill> { self.own_skills().into_iter().chain(self.own_motion()).collect() }
 
+    /// The same for `motion.md`.
     fn own_motion(&self) -> Option<OwnSkill> {
         let file = crate::moves::motion::FILE;
         let text = self.own_text(MOTION, file).ok()??;
@@ -267,6 +291,7 @@ impl Store {
         })
     }
 
+    /// Her own copies of skills. Empty when both folders are the same one.
     pub fn own_skills(&self) -> Vec<OwnSkill> {
         if self.skills.own.canonicalize().is_ok_and(|o| self.skills.built_in.canonicalize().is_ok_and(|b| b == o)) { return vec![]; }
         let hers = SkillFolders::new("", &self.skills.own).files();
@@ -285,6 +310,8 @@ impl Store {
         }).collect()
     }
 
+    /// One proposal. Fails when it is missing, damaged or of a kind that this version does not
+    /// know.
     pub fn load(&self, id: &str) -> Result<Proposal> {
         let text = read(&self.path(id)?)?.with_context(|| format!("there is no proposal {id}"))?;
         let v: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("proposal {id} is damaged"))?;
@@ -302,7 +329,7 @@ impl Store {
         out
     }
 
-    /// Puts a new proposal down. It changes no skill.
+    /// Puts a new proposal down, after the same checks as before approval. It changes no skill.
     pub fn stage(&self, p: &Proposal) -> Result<()> {
         let _one = self.locked()?;
         self.verify(p)?;
@@ -334,6 +361,9 @@ impl Store {
         Ok(path)
     }
 
+    /// Writes the change into her own folder. Fails, and writes nothing, when the file has changed
+    /// since the proposal was made, when a check refuses it, or when a change to how she moves was
+    /// not watched.
     pub fn approve(&self, id: &str) -> Result<Proposal> {
         let _one = self.locked()?;
         let mut p = self.load(id)?;
@@ -355,7 +385,7 @@ impl Store {
         Ok(p)
     }
 
-    /// What the owner says after watching pair number `pair`.
+    /// Keeps what the owner says after watching pair number `pair`, counted from 0.
     pub fn watched(&self, id: &str, pair: usize, verdict: Verdict) -> Result<Proposal> {
         let _one = self.locked()?;
         let mut p = self.load(id)?;
@@ -365,6 +395,7 @@ impl Store {
         Ok(p)
     }
 
+    /// Turns a staged proposal down. It stays in the list.
     pub fn reject(&self, id: &str) -> Result<Proposal> {
         let _one = self.locked()?;
         let mut p = self.load(id)?;
@@ -375,7 +406,7 @@ impl Store {
     }
 
     /// Puts her folder back exactly as it was: the text she had there, or no file, so that the
-    /// built-in skill counts again.
+    /// built-in skill counts again. Fails when the file was changed after the approval.
     pub fn undo(&self, id: &str) -> Result<Proposal> {
         let _one = self.locked()?;
         let mut p = self.load(id)?;
@@ -402,6 +433,7 @@ impl Store {
         read(&self.dir.join("seen.list")).ok().flatten().map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default()
     }
 
+    /// Adds a reply to [`Self::seen`].
     pub fn mark_seen(&self, key: &str) -> Result<()> {
         let _one = self.locked()?;
         let mut all = self.seen();

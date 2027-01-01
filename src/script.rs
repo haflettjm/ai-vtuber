@@ -1,5 +1,10 @@
 //! Performance scripts from the actor pass: parse, keep only Orpheus's sound tags and
 //! known emotion labels, and fall back to plain text so a reply is never lost.
+//!
+//! A reply arrives as `MOOD: emotion | happiness | energy | label | reason`, then the words, or as
+//! JSON. The words carry three kinds of marks: `{gesture:nod}` moves the body, `[laughs]` and
+//! `<laugh>` are sounds for the voice, and everything else is spoken. `performance` takes the body
+//! cues out, [`to_elevenlabs_text`] prepares the sounds, and [`plain_text_str`] leaves only words.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,30 +16,43 @@ pub const AUDIO_TAGS: [&str; 25] = [
     "sarcastic", "excited", "curious", "coughs", "groans", "yawns", "deadpan", "pause",
     "warmly", "softly", "mischievously", "annoyed", "angry", "sad", "surprised", "nervous", "shouts",
 ];
+/// The emotions a line can have. The first one stands in for anything unknown.
 pub const EMOTIONS: [&str; 10] =
     ["neutral", "happy", "excited", "teasing", "sad", "annoyed", "surprised", "shy", "angry", "calm"];
 
+/// A piece of a reply that is spoken in one emotion.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Line {
+    /// One of [`EMOTIONS`].
     pub emotion: String,
+    /// The words, still with their marks.
     pub text: String,
 }
 
+/// A whole reply, ready to perform.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Script {
+    /// In the order they are spoken. [`parse`] never returns an empty list.
     pub lines: Vec<Line>,
+    /// How the reply changes her mood, if it says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mood: Option<crate::persona::MoodChange>,
 }
 
+/// What had to be repaired in a model's answer. It goes to the event log.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Validation {
+    /// Marks that nothing can perform. They were dropped.
     pub removed_tags: Vec<String>,
+    /// Emotions outside [`EMOTIONS`] that became `neutral`.
     pub fixed_emotions: usize,
+    /// The answer could not be read, so its plain words are used.
     pub fallback: bool,
 }
 
-/// Keeps known `<tag>` and `[audio_tag]` markers, dropping unknown or malformed brackets.
+/// Keeps known `<tag>` and `[audio_tag]` markers, dropping unknown or malformed brackets. A model
+/// that puts a swear word in brackets means it as a word, so that is kept without them. Returns the
+/// text and what was dropped.
 pub fn clean_tags(text: &str) -> (String, Vec<String>) {
     let mut out = String::with_capacity(text.len());
     let mut removed = vec![];
@@ -103,6 +121,7 @@ pub fn clean_tags(text: &str) -> (String, Vec<String>) {
     (collapse_ws(&out), removed)
 }
 
+/// Whether a bracket holds up to four words with a swear word or slang among them.
 fn is_spoken_bracket_word(inner: &str) -> bool {
     let words: Vec<&str> = inner.split_whitespace().collect();
     if words.is_empty() || words.len() > 4 {
@@ -146,6 +165,7 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The ElevenLabs name for a sound tag of Orpheus.
 fn map_legacy_tag(tag: &str) -> Option<&'static str> {
     match tag {
         "laugh" => Some("laughs"),
@@ -159,18 +179,23 @@ fn map_legacy_tag(tag: &str) -> Option<&'static str> {
     }
 }
 
+/// A body cue, and how many spoken characters (without spaces) come before it. The stage turns that
+/// into a time.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Cue {
     Gesture(&'static str, usize),
     Expression(&'static str, usize),
+    /// True to look away, false to look back at the camera.
     LookAway(bool),
 }
 
+/// The gestures that are built into the stage.
 const GESTURES: [&str; 19] = [
     "present", "dismiss", "wave", "nod", "shake", "shrug", "bow", "point", "laugh", "think", "sigh", "scoff", "gasp",
     "stretch", "laugh_hard", "victory", "cheer", "slump", "dance",
 ];
 
+/// The gesture that a model means by a word, or `None`.
 fn map_gesture_synonym(raw: &str) -> Option<&'static str> {
     let g = raw.trim().to_ascii_lowercase();
     if let Some(&exact) = GESTURES.iter().find(|&&x| x == g) {
@@ -198,6 +223,7 @@ pub(crate) fn built_in_cue(word: &str) -> bool {
         || matches!(word, "sarcasm" | "eyeroll")
 }
 
+/// The emotion that a model means by a word, or `None`.
 fn map_emotion_synonym(raw: &str) -> Option<&'static str> {
     let e = raw.trim().to_ascii_lowercase();
     if let Some(&exact) = EMOTIONS.iter().find(|&&x| x == e) {
@@ -217,8 +243,9 @@ fn map_emotion_synonym(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Preserve vocal tags for the synthesizer, but never speak stage directions,
-/// including unsupported values. Only literal allowlisted cues can drive the rig.
+/// Takes the body cues out of a text and returns what is left with the cues in order. Vocal tags
+/// are kept for the synthesizer, but stage directions are never spoken, unsupported ones included.
+/// Only cues on fixed lists, and moves she learned, can drive the body.
 pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
     let mut cues = Vec::new();
     let mut spoken_chars = 0;
@@ -385,6 +412,9 @@ fn normalize_emotion(raw: &str, v: &mut Validation) -> String {
     }
 }
 
+/// Reads a mood line: `MOOD: emotion | happiness | energy | label | reason`, or the short form
+/// `MOOD: emotion | happiness | label`. A number that cannot be read counts as 0. `None` when it is
+/// not a mood line.
 pub fn parse_mood_header(header_line: &str) -> Option<(String, crate::persona::MoodChange, Validation)> {
     let header = header_line.trim();
     let rest = if header.len() >= 5 && header[..5].eq_ignore_ascii_case("MOOD:") {
@@ -462,16 +492,19 @@ pub fn split_mood_note(cleaned: &str) -> Option<(String, &str)> {
     Some((line.trim().to_string(), body))
 }
 
+/// The first part of a reply that is still being written, so that the voice can start early.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EarlyClause {
     pub emotion: String,
     pub mood: crate::persona::MoodChange,
+    /// The words of it, cleaned but still with their marks.
     pub clause_text: String,
     pub validation: Validation,
-    /// Byte offset into the post-newline raw body where the remaining text begins.
+    /// Byte offset into the raw body after the mood note, where the remaining text begins.
     pub body_rest_offset: usize,
 }
 
+/// Every bracket that was opened is closed, so a cut here does not split a mark.
 fn has_balanced_tags(s: &str) -> bool {
     let mut sq = 0usize;
     let mut cu = 0usize;
@@ -490,7 +523,8 @@ fn has_balanced_tags(s: &str) -> bool {
     sq == 0 && cu == 0 && an == 0
 }
 
-/// Extract the earliest complete, speakable prefix once the next clause starts.
+/// Extract the earliest complete, speakable prefix once the next clause starts. It has at least
+/// three spoken words. `None` while the mood line, or such a prefix, is not complete.
 pub fn split_early_clause(streamed_raw: &str) -> Option<EarlyClause> {
     let trimmed = streamed_raw.trim_start();
     if trimmed.starts_with("<think>") && !trimmed.contains("</think>") {
@@ -528,6 +562,7 @@ pub fn split_early_clause(streamed_raw: &str) -> Option<EarlyClause> {
     None
 }
 
+/// Reads the form with a `MOOD:` line. The lines after it become one line of speech.
 fn parse_compact(raw: &str) -> Option<(Script, Validation)> {
     let (header, body) = split_mood_note(raw)?;
     let (emotion, mood, mut v) = parse_mood_header(&header)?;

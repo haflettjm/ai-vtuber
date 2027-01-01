@@ -24,11 +24,14 @@ const MAX_TRIGGER: usize = 110;
 /// Files of this kind, built-in ones included.
 const MAX_FILES: usize = 24;
 
+/// One motion skill, read from its file. [`Self::text`] gives back exactly the same file.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct KnowHow {
     pub name: String,
     pub description: String,
+    /// Descriptions of moves that it is for, the `examples` of the header.
     pub triggers: Vec<String>,
+    /// Each one is a line that starts with "- ".
     pub rules: Vec<String>,
     pub examples: Vec<Example>,
 }
@@ -37,6 +40,8 @@ pub(crate) struct KnowHow {
 pub(crate) fn file_ok(file: &str) -> bool { file.starts_with(PREFIX) && crate::evolve::lock::plain_name(file) }
 
 impl KnowHow {
+    /// Reads a whole file. Fails when writing it again would not give the same text, so nothing can
+    /// hide between the parts.
     pub fn parse(text: &str) -> Result<Self, String> {
         let s = parse_skill(text).filter(|s| s.motion).ok_or("it is not a motion skill")?;
         let me = Self::read(&s)?;
@@ -44,6 +49,7 @@ impl KnowHow {
         Ok(me)
     }
 
+    /// Takes the rules and examples out of the text of a skill, and checks how many and how long.
     fn read(s: &Skill) -> Result<Self, String> {
         let (rules, examples) = s.body.split_once("\n\n").unwrap_or((&s.body, ""));
         let rules: Vec<String> = rules.lines().map(str::to_string).collect();
@@ -127,12 +133,15 @@ impl Shelf {
     }
 }
 
+/// At most two skills above [`CUTOFF`], the best one first.
 pub(crate) fn best(skills: &Skills, about: &[f32]) -> Vec<KnowHow> {
     let scored = skills.score_all(about);
     let top = scored.first().map_or(0.0, |s| s.1);
     scored.into_iter().take(MOST).filter(|(_, x)| *x >= CUTOFF && *x >= top - NEAR).filter_map(|(s, _)| KnowHow::read(s).map_err(|e| eprintln!("{}: {e}", s.name)).ok()).collect()
 }
 
+/// The motion skills of the running program. `None` until [`use_skills`]; then moves are made
+/// without them.
 static SHELF: Mutex<Option<Arc<Shelf>>> = Mutex::new(None);
 
 /// Lets her use motion skills from these folders. They are read in the background, so the first move does not wait.

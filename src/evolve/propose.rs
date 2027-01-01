@@ -11,9 +11,12 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// Edits that are taken from one answer.
 pub const MAX_EDITS: usize = 2;
+/// Trigger examples in one edit, and their length in characters.
 const MAX_EXAMPLES: usize = 5;
 const EXAMPLE_CHARS: usize = 80;
+/// The longest rule, in characters.
 const RULE_CHARS: usize = 220;
 /// This many words in a row from the recorded talk are a quote, and private.
 const QUOTE_WORDS: usize = 5;
@@ -52,17 +55,22 @@ impl Case {
     pub fn cue(&self) -> String { one_line(&format!("{} {}", self.entry.person_said, self.note), 300) }
 }
 
+/// One edit as the model writes it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Edit {
     /// "examples", "rule" or "new".
     pub op: String,
+    /// Name of the skill file, such as `gaming.md`.
     pub file: String,
     /// For a rule: the exact words to replace; empty adds a line.
     pub find: String,
+    /// The new rule.
     pub put: String,
+    /// Only for "new".
     pub description: String,
     pub examples: Vec<String>,
+    /// One sentence for the owner.
     pub why: String,
     pub lesson: Card,
 }
@@ -85,6 +93,7 @@ impl Card {
     }
 }
 
+/// One line of text that is not too long. `what` names it in the error.
 fn line(s: &str, max: usize, what: &str) -> Result<String, String> {
     let s = s.trim();
     if s.is_empty() || s.chars().count() > max || s.contains(['\n', '\r']) { return Err(format!("{what} must be one line of at most {max} characters")); }
@@ -92,6 +101,7 @@ fn line(s: &str, max: usize, what: &str) -> Result<String, String> {
 }
 
 impl Edit {
+    /// The trigger examples. A `|` would split one in two in the file.
     fn triggers(&self) -> Result<Vec<String>, String> {
         if self.examples.is_empty() || self.examples.len() > MAX_EXAMPLES { return Err(format!("1 to {MAX_EXAMPLES} trigger examples")); }
         self.examples.iter().map(|e| line(e, EXAMPLE_CHARS, "an example").and_then(|e| if e.contains('|') { Err("an example cannot contain |".into()) } else { Ok(e) })).collect()
@@ -140,6 +150,7 @@ impl Edit {
     }
 }
 
+/// Lower case words without punctuation.
 fn plain(s: &str) -> Vec<String> {
     s.to_lowercase().replace(['\'', '\u{2019}'], "").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
@@ -173,7 +184,8 @@ Return only JSON: {\"edits\":[...]}.";
 #[serde(default)]
 struct Answer { edits: Vec<Edit> }
 
-/// `loaded` are the skills that this turn gets today, `refused` the edits already tried for it.
+/// Asks for edits for one reply. `loaded` are the skills that this turn gets today, `refused` the
+/// edits already tried for it. Nothing of the answer is checked yet, see [`Edit::checked`].
 pub async fn propose(llm: &dyn Llm, case: &Case, now: &SkillSet, loaded: &[String], lessons: &[Lesson], refused: &[String]) -> Result<Vec<Edit>> {
     let e = &case.entry;
     let q = |s: &str| one_line(s, 600);

@@ -1,6 +1,21 @@
 //! Lets Nova learn from past sessions, after they end. `friction` finds the replies that went
 //! wrong, `run` turns them into small, tested edits of her skill files, and `store` keeps those
 //! until the owner says yes. Nothing here runs while she answers.
+//!
+//! The way of a lesson:
+//! * `learner` starts a run, from the /learning page or by itself after a quiet time. The `evolve`
+//!   program runs the same steps by hand. `lock` lets only one of them work at a time.
+//! * `friction` reads the saved logs for replies that went wrong, and `banter` tells an insult in
+//!   fun from a complaint.
+//! * `propose` asks a model for a small edit of one skill file, and `compose` builds her prompt
+//!   with that edit in it.
+//! * `replay` answers the same turns with both prompts, `judge` compares the answers, and `golden`
+//!   is the fixed set of turns that may not get worse.
+//! * `store` keeps what passed until the owner approves or rejects it, and `explain` puts it into
+//!   plain words for the page.
+//!
+//! `motion` and `emotes` do the same for how she moves and which emotes she uses. `settings` holds
+//! what the owner chose on the page, and `skillset` which skills can be taught.
 
 pub mod banter;
 pub mod compose;
@@ -23,6 +38,7 @@ use crate::llm::LlmConfig;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer};
 
+/// The `[evolve]` part of the config.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct EvolveConfig {
@@ -31,8 +47,9 @@ pub struct EvolveConfig {
     pub base_url: String,
     /// Empty: learning is off.
     pub model: String,
-    /// Empty: the one from [llm] when it is the same provider.
+    /// Name of the variable with the key. Empty: the one from `[llm]` when it is the same provider.
     pub api_key_env: String,
+    /// As in `[llm]`. "off" turns thinking off.
     pub reasoning_effort: String,
     /// Apply an edit that passed everything without asking.
     pub auto_apply: bool,
@@ -49,7 +66,7 @@ pub struct EvolveConfig {
     pub idle_after_min: f64,
     /// Least hours from one such run to the next.
     pub idle_every_h: f64,
-    /// Most tokens that these runs may use in 24 hours.
+    /// Most tokens that runs by itself may use in 24 hours.
     pub idle_daily_tokens: u64,
 }
 
@@ -72,6 +89,7 @@ impl Default for EvolveConfig {
     }
 }
 
+/// Reads `[evolve]` so that a mistake in it only turns learning off and does not stop the program.
 pub(crate) fn lenient<'de, D: Deserializer<'de>>(d: D) -> Result<EvolveConfig, D::Error> {
     let v = toml::Value::deserialize(d)?;
     Ok(v.try_into().unwrap_or_else(|e| {
@@ -89,7 +107,8 @@ fn place(url: &str) -> Result<(String, Option<u16>)> {
     Ok((host, u.port_or_known_default()))
 }
 
-/// The model that proposes and judges. Refuses any place that would be new to recorded talk.
+/// The model that proposes and judges. Fails when learning is off, and for any place that would be
+/// new to recorded talk: only this computer and the provider in `speaker` are allowed.
 pub fn helper_config(cfg: &EvolveConfig, speaker: &LlmConfig) -> Result<LlmConfig> {
     if cfg.model.trim().is_empty() { bail!("learning is off: set model (and base_url) under [evolve] in the config"); }
     if speaker.backend == "api" { place(&speaker.base_url)?; }

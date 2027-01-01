@@ -9,14 +9,18 @@ use tokio::process::{Child, Command};
 
 const DIR: &str = "data/discord";
 
+/// Where to join. Saved in `data/discord/settings.json`; the bot token never is.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiscordSettings {
+    /// Id of the server, a number as Discord shows it.
     pub guild_id: String,
+    /// Id of the voice channel.
     pub channel_id: String,
 }
 
 impl DiscordSettings {
+    /// Checks the form of the ids, not whether they exist.
     pub fn validate(&self) -> Result<()> {
         for (label, id) in [("guild", &self.guild_id), ("voice channel", &self.channel_id)] {
             if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) || id.parse::<u64>().ok().filter(|n| *n > 0).is_none() {
@@ -25,7 +29,9 @@ impl DiscordSettings {
         }
         Ok(())
     }
+    /// A missing file gives the defaults; a broken one is an error.
     pub fn load() -> Result<Self> { Self::load_from(Path::new(DIR)) }
+    /// Saves for the next start, readable by this user only.
     pub fn save(&self) -> Result<()> { self.save_to(Path::new(DIR)) }
 
     fn load_from(dir: &Path) -> Result<Self> {
@@ -58,8 +64,11 @@ impl DiscordSettings {
 #[derive(Deserialize)]
 struct Ready { source: Option<String>, sink: Option<String>, error: Option<String> }
 
+/// A running bridge program, with Nova in the voice channel.
 pub struct DiscordConnection {
+    /// PipeWire device with what the others say.
     pub source: String,
+    /// PipeWire device that plays into the call.
     pub sink: String,
     child: Option<Child>,
 }
@@ -100,9 +109,11 @@ impl DiscordConnection {
             Err(e) => { connection.stop().await; Err(e) }
         }
     }
+    /// Whether the bridge program is still alive. It ends when the call does.
     pub fn is_running(&mut self) -> bool {
         self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
+    /// Leaves the call. The bridge gets 8 seconds to clean up and is then killed.
     pub async fn stop(mut self) {
         if let Some(mut child) = self.child.take() {
             signal_child(&mut child);
@@ -114,6 +125,7 @@ impl DiscordConnection {
     }
 }
 
+// Asks the program to end, so that it can remove its audio devices.
 fn signal_child(child: &mut Child) {
     if !matches!(child.try_wait(), Ok(None)) { return; }
     if let Some(id) = child.id() {

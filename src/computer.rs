@@ -8,43 +8,64 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// How much harm an action can do. Higher tiers need more permission; see [`Policy::evaluate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Tier {
+    /// Her own expression.
     Tier0 = 0,
+    /// Reading: the clock, the active window, her memory.
     Tier1 = 1,
+    /// Bridges to other programs: avatar parameters and OBS scenes.
     Tier2 = 2,
+    /// Keys, text and clicks in a window.
     Tier3 = 3,
+    /// Files and shell commands.
     Tier4 = 4,
 }
 
 impl Tier {
+    /// For events and JSON.
     pub fn as_u8(self) -> u8 {
         self as u8
     }
 
+    /// For the action log in the database.
     pub fn as_i64(self) -> i64 {
         self as i64
     }
 }
 
+/// Something the model asks the computer to do. The JSON form is tagged with `op`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ComputerAction {
+    /// Show an emotion.
     Emote { emotion: String },
+    /// Tell the time.
     Clock,
+    /// Name the window in front.
     ActiveWindow,
+    /// Look something up in her memory.
     Recall { query: String },
+    /// Set an avatar parameter over OSC.
     OscParam { name: String, value: f32 },
+    /// Switch the OBS scene.
     ObsScene { scene: String },
+    /// Press a key in the named window.
     KeyTap { window: String, key: String },
+    /// Type into the named window.
     TypeText { window: String, text: String },
+    /// Click in the named window, in its own pixels.
     MouseClick { window: String, x: i32, y: i32 },
+    /// Open a file or folder.
     OpenPath { path: String },
+    /// Propose a shell command. No backend runs it.
     ShellNote { cmd: String },
 }
 
 impl ComputerAction {
+    /// The tier is fixed per action; neither model nor config can lower it.
     pub fn tier(&self) -> Tier {
         match self {
             Self::Emote { .. } => Tier::Tier0,
@@ -55,6 +76,7 @@ impl ComputerAction {
         }
     }
 
+    /// The same name as `op` in the JSON, for logs and events.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Emote { .. } => "emote",
@@ -71,6 +93,8 @@ impl ComputerAction {
         }
     }
 
+    /// What the action touches: the allow lists are compared with this. Empty for the clock and the
+    /// active window.
     pub fn target(&self) -> &str {
         match self {
             Self::Emote { emotion } => emotion,
@@ -87,14 +111,21 @@ impl ComputerAction {
     }
 }
 
+/// The `[computer]` section of config.toml.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ComputerConfig {
+    /// Off: only tier 0 is allowed.
     pub enabled: bool,
+    /// Only "dry-run" exists.
     pub backend: String,
+    /// Allow tier 2, for the names in `allow_targets`.
     pub allow_tier2_bridges: bool,
+    /// Exact parameter and scene names for tier 2.
     pub allow_targets: Vec<String>,
+    /// Allow tier 3, for the windows in `allow_windows`.
     pub allow_tier3_input: bool,
+    /// Exact window names for tier 3.
     pub allow_windows: Vec<String>,
 }
 
@@ -111,27 +142,38 @@ impl Default for ComputerConfig {
     }
 }
 
+/// The answer of the policy. The texts say why, for the log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PolicyDecision {
+    /// Run it.
     Allow,
+    /// Never run it under this config.
     Deny(String),
+    /// Do not run it now: the owner would have to say yes.
     NeedsApproval(String),
 }
 
+/// Decides which actions may run. Plain rules without a model, so the same question always gets the
+/// same answer.
 #[derive(Debug, Clone)]
 pub struct Policy {
     cfg: ComputerConfig,
 }
 
 impl Policy {
+    /// The config is fixed from here on; a change needs a restart.
     pub fn new(cfg: ComputerConfig) -> Self {
         Self { cfg }
     }
 
+    /// The config it judges by.
     pub fn config(&self) -> &ComputerConfig {
         &self.cfg
     }
 
+    /// Judges one action. `stimulus_trusted` says whether the person behind it is trusted, which
+    /// tier 2 and up need. `killed` is the state of the kill switch and refuses everything. Tier 4
+    /// is never allowed, only marked as needing approval.
     pub fn evaluate(&self, action: &ComputerAction, stimulus_trusted: bool, killed: bool) -> PolicyDecision {
         if killed {
             return PolicyDecision::Deny("kill switch active".into());
@@ -166,46 +208,59 @@ impl Policy {
     }
 }
 
+/// Stops every action at once until it is cleared. Clones share the same switch.
 #[derive(Debug, Clone, Default)]
+// The channel only wakes those who wait; the flag is the truth.
 pub struct KillSwitch(Arc<AtomicBool>, tokio::sync::watch::Sender<()>);
 
 impl KillSwitch {
+    /// Starts cleared: actions may run.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Wakes up each time the switch is thrown.
     pub(crate) fn trips(&self) -> tokio::sync::watch::Receiver<()> {
         self.1.subscribe()
     }
 
+    /// Stops all actions. Throwing it twice is fine and wakes the waiting ones again.
     pub fn trip(&self) {
         self.0.store(true, Ordering::SeqCst);
         self.1.send_replace(());
     }
 
+    /// Allows actions again. What was refused in the meantime does not run later.
     pub fn clear(&self) {
         self.0.store(false, Ordering::SeqCst);
     }
 
+    /// Whether actions are stopped right now.
     pub fn is_tripped(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
 }
 
+/// Carries out actions that the policy allowed.
 pub trait ComputerBackend: Send + Sync {
+    /// Runs one action and returns its result as text. Permission was checked by the caller,
+    /// [`ActionRunner`](crate::harness::ActionRunner).
     fn execute(&self, action: &ComputerAction) -> BoxFuture<'_, Result<String>>;
 }
 
+/// Changes nothing on the computer. Only the clock gives a real answer; the rest is recorded.
 #[derive(Default)]
 pub struct DryRunComputer {
     recorded: Mutex<Vec<ComputerAction>>,
 }
 
 impl DryRunComputer {
+    /// Starts with an empty record.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Actions so far, oldest first, without the clock and the active window.
     pub fn recorded(&self) -> Vec<ComputerAction> {
         self.recorded.lock().unwrap().clone()
     }

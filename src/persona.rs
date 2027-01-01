@@ -1,4 +1,8 @@
 //! Personality (persona/actor.md), skills (skills/*.md) and mood.
+//!
+//! Skills are short instructions that go into the prompt when they fit what was said. Each one is
+//! found by comparing the embedding of the turn with those of its description and examples. The
+//! mood is two numbers that drift back to a baseline, plus a label and a reason for it.
 
 use crate::embed::{cosine, Embed};
 use anyhow::Result;
@@ -9,19 +13,24 @@ use std::time::SystemTime;
 
 // ---------- personality ----------
 
-/// Re-read every turn, so edits to the file apply on the next reply.
+/// Reads the personality. It is read again every turn, so edits to the file apply on the next
+/// reply. A file that cannot be read gives [`DEFAULT_PERSONA`].
 pub fn load_persona(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|_| DEFAULT_PERSONA.to_string())
 }
 
+/// The personality that is built into the program.
 pub const DEFAULT_PERSONA: &str = include_str!("../persona/actor.md");
 
 // ---------- skills ----------
 
+/// One skill file.
 #[derive(Debug, Clone, Serialize)]
 pub struct Skill {
     pub name: String,
+    /// What the skill is for, in one sentence. Turns are matched against it as well.
     pub description: String,
+    /// In every prompt, whatever was said.
     pub always: bool,
     /// Example things a person might say when this skill applies (`examples: a | b | c`).
     pub examples: Vec<String>,
@@ -29,13 +38,15 @@ pub struct Skill {
     pub motion: bool,
     /// Only for a talking skill: body moves that suit it (`moves: a | b`), see `moves::suits`.
     pub moves: Vec<String>,
+    /// The instructions themselves, without the header.
     pub body: String,
     /// One vector per example (plus the description); a turn matches on the closest one.
     #[serde(skip)]
     pub embs: Vec<Vec<f32>>,
 }
 
-/// Parses `---\nname: x\ndescription: y\nalways: true\n---\nbody`.
+/// Parses `---\nname: x\ndescription: y\nalways: true\n---\nbody`. `None` without a header, a name
+/// or a description. Unknown keys are ignored.
 pub fn parse_skill(text: &str) -> Option<Skill> {
     let rest = text.trim_start().strip_prefix("---")?;
     let (front, body) = rest.split_once("\n---")?;
@@ -71,6 +82,7 @@ pub fn parse_skill(text: &str) -> Option<Skill> {
 /// outlives a new version. In her own, a file with the same name takes the place of the built-in one.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SkillFolders {
+    /// The folder that ships with Nova. She never writes there.
     pub built_in: PathBuf,
     /// Empty: she has none.
     pub own: PathBuf,
@@ -84,6 +96,7 @@ impl<P: Into<PathBuf>> From<P> for SkillFolders {
 type Stamp = Vec<(PathBuf, Option<SystemTime>, u64)>;
 
 impl SkillFolders {
+    /// Both folders. An empty `own` means that she has none.
     pub fn new(built_in: impl Into<PathBuf>, own: impl Into<PathBuf>) -> Self { Self { built_in: built_in.into(), own: own.into() } }
 
     /// The skill files in one folder. In her own folder a link is not followed, as nothing there
@@ -98,6 +111,7 @@ impl SkillFolders {
         out
     }
 
+    /// What the files look like now, to notice a change without reading them.
     fn stamp(&self) -> Stamp {
         [false, true].iter().flat_map(|own| self.paths(*own)).map(|p| {
             let m = std::fs::metadata(&p).ok();
@@ -123,15 +137,18 @@ impl SkillFolders {
     }
 }
 
+/// The skills of one kind, loaded from the files and ready to match.
 pub struct Skills {
     from: SkillFolders,
     /// Which kind it holds: how she moves, or how she talks.
     motion: bool,
     stamp: Stamp,
+    /// The skills as they were at the last [`Self::refresh`].
     pub list: Vec<Skill>,
 }
 
 impl Skills {
+    /// The talking skills. The list stays empty until [`Self::refresh`].
     pub fn new(from: impl Into<SkillFolders>) -> Self {
         Self { from: from.into(), motion: false, stamp: vec![], list: vec![] }
     }
@@ -139,7 +156,8 @@ impl Skills {
     /// The motion skills instead of the talking ones, from the same folders.
     pub fn motion(from: impl Into<SkillFolders>) -> Self { Self { motion: true, ..Self::new(from) } }
 
-    /// Reloads only if a skill file changed in either folder. Texts that stayed keep their vector.
+    /// Reloads only if a skill file changed in either folder, and says whether it did. Texts that
+    /// stayed keep their vector. When an embedding fails, the old list stays in use.
     pub fn refresh(&mut self, embedder: &dyn Embed) -> Result<bool> {
         let stamp = self.from.stamp();
         if stamp == self.stamp && !self.list.is_empty() {
@@ -177,6 +195,7 @@ impl Skills {
 
 // ---------- mood ----------
 
+/// How she feels. Made by [`Mood::apply`] and kept between replies.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Mood {
@@ -184,7 +203,9 @@ pub struct Mood {
     pub valence: f32,
     /// 0 (calm, tired) .. 1 (excited)
     pub energy: f32,
+    /// One word for it, such as `flirty`.
     pub label: String,
+    /// What caused it. Empty when nothing in particular did.
     pub reason: String,
     /// Unix time of the last change.
     pub updated: f64,
@@ -192,6 +213,8 @@ pub struct Mood {
     pub session: String,
 }
 
+/// A push to the mood, as a model writes it. The deltas are held to [`MoodConfig::max_step`] when
+/// it is applied. An empty label or reason keeps the old one.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct MoodChange {
@@ -201,10 +224,13 @@ pub struct MoodChange {
     pub reason: String,
 }
 
+/// The `[mood]` part of the config.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MoodConfig {
+    /// The mood she drifts back to.
     pub baseline_valence: f32,
+    /// From 0 to 1.
     pub baseline_energy: f32,
     pub baseline_label: String,
     /// Time for happiness to drift halfway back to baseline.
@@ -230,6 +256,7 @@ impl MoodChange {
 }
 
 impl Mood {
+    /// How she feels when nothing happened.
     pub fn baseline(cfg: &MoodConfig, now: f64) -> Self {
         Self {
             valence: cfg.baseline_valence,
@@ -284,6 +311,7 @@ impl Mood {
         }
     }
 
+    /// The mood for the prompt and the console: label, numbers and reason.
     pub fn describe(&self) -> String {
         let r = self.reason.trim();
         if r.is_empty() || r == "default" {

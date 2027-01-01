@@ -6,8 +6,8 @@
 //!
 //! Feature extraction follows Pipecat's BSD-2-Clause `_whisper_features.py`,
 //! derived in part from Hugging Face Transformers (Apache-2.0):
-//! https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/audio/turn/smart_turn/_whisper_features.py
-//! https://github.com/pipecat-ai/smart-turn (BSD-2-Clause).
+//! <https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/audio/turn/smart_turn/_whisper_features.py>
+//! <https://github.com/pipecat-ai/smart-turn> (BSD-2-Clause).
 use anyhow::{Context, Result};
 use ort::{session::{builder::GraphOptimizationLevel, Session}, value::Tensor};
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
@@ -21,6 +21,7 @@ const HOP: usize = 160;
 const FRAMES: usize = N / HOP;
 const MELS: usize = 80;
 
+// Turns sound into the 80 mel bands that the model reads. They must match what it was trained on.
 struct Features {
     fft: Arc<dyn Fft<f64>>,
     window: Vec<f64>,
@@ -82,12 +83,14 @@ impl Features {
     }
 }
 
+/// The model that hears whether someone has finished speaking, on the CPU.
 pub struct SmartTurn {
     session: Session,
     features: Features,
 }
 
 impl SmartTurn {
+    /// Fails when the file is missing or is not an ONNX model.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let session = Session::builder()?

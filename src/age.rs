@@ -17,6 +17,8 @@ impl Young {
         if says_minor(text) { *self.0.lock().unwrap() = (Some(now), false); }
     }
 
+    /// Takes over a saved moment after a restart. A newer one that is already known wins. Times are
+    /// Unix seconds.
     pub fn restore(&self, at: f64) { self.0.lock().unwrap().0.get_or_insert(at); }
 
     /// The moment to save, once.
@@ -27,6 +29,7 @@ impl Young {
         s.0
     }
 
+    /// Whether safe mode applies now. It lasts four hours from the last time it was said.
     pub fn here(&self, now: f64) -> bool { self.0.lock().unwrap().0.is_some_and(|at| now - at < LASTS) }
 }
 
@@ -86,6 +89,7 @@ pub fn says_minor(text: &str) -> bool {
     words.windows(4).any(|w| matches!(w[0], "im" | "i") && w[2].strip_suffix("th").is_some_and(|g| g.parse::<u32>().is_ok_and(|g| g <= 12)) && w[3].starts_with("grade"))
 }
 
+// The number for a spelled age, "five" to "seventeen".
 pub(crate) fn spelled(word: &str) -> Option<u32> {
     ["five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen"].iter().position(|w| *w == word).map(|i| i as u32 + 5)
 }

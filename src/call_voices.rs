@@ -15,9 +15,12 @@ const NAME_MAX: usize = 32;
 /// Far more than a busy call makes in KEEP; a broken bridge must not fill the memory.
 const HEARD_MAX: usize = 20_000;
 
+/// Someone in the call, as the bridge reports them.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Person {
+    /// Chosen by the person, so it proves nothing. Cut to 32 characters here.
     pub name: String,
+    /// The channel they are in.
     #[serde(default)]
     pub room: String,
     /// The server said that they share video. False proves nothing.
@@ -28,24 +31,31 @@ pub struct Person {
 /// How loud one person was since the last report.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Heard {
+    /// Name as in [`Person`].
     pub name: String,
+    /// The channel they are in.
     #[serde(default)]
     pub room: String,
+    /// Loudness added up over the report, to compare people with each other. Not in decibels.
     pub level: f64,
 }
 
 /// One line from the bridge.
 #[derive(Debug, Default, Deserialize)]
 pub struct Report {
+    /// None means that nobody came or left since the last report.
     pub people: Option<Vec<Person>>,
+    /// Who was heard since the last report.
     #[serde(default)]
     pub heard: Vec<Heard>,
 }
 
+/// Someone in the call, for the console.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct InCall {
     pub name: String,
     pub room: String,
+    /// Heard within the last 700 ms.
     pub talking: bool,
 }
 
@@ -56,6 +66,8 @@ struct Inner {
     heard: VecDeque<(Instant, Heard)>,
 }
 
+/// Who is in the call and who was heard when. Filled by the bridge, read by the brain, the speech
+/// recognition and the console.
 #[derive(Default)]
 pub struct CallVoices(Mutex<Inner>);
 
@@ -66,6 +78,7 @@ fn plain_name(raw: &str) -> String {
 }
 
 impl CallVoices {
+    /// Takes in a report. At most 100 entries of each list are used.
     pub fn report(&self, report: Report) { self.report_at(report, Instant::now()) }
 
     fn report_at(&self, report: Report, now: Instant) {
@@ -96,6 +109,7 @@ impl CallVoices {
     /// Who shares video, as far as the server told.
     pub fn sharing(&self) -> Vec<String> { self.0.lock().unwrap().people.iter().filter(|p| p.video).map(|p| p.name.clone()).collect() }
 
+    /// Everyone in the call and whether they talk right now.
     pub fn people(&self) -> Vec<InCall> {
         let inner = self.0.lock().unwrap();
         let recent = |name: &str| {

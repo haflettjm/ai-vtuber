@@ -25,6 +25,7 @@ const NEAR_MISS: f64 = 0.03;
 /// Unexplained loss of happiness that is more than drift and rounding.
 const MOOD_DROP: f32 = 0.08;
 
+/// What went wrong with a reply.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -35,6 +36,7 @@ pub enum Kind {
     Interrupted,
     /// She needed a filler because the reply was late.
     Late,
+    /// Her mood fell further than it drifts by itself.
     MoodDrop,
     /// She was wrong about her own state; the program knew better.
     WrongState,
@@ -42,6 +44,7 @@ pub enum Kind {
     SkillNearMiss,
 }
 
+/// Who a line came from. `Unknown` also stands for a voice that nobody confirmed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Who {
@@ -52,6 +55,7 @@ pub enum Who {
     Unknown,
 }
 
+/// One sign that a reply went wrong.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Signal {
     pub kind: Kind,
@@ -62,6 +66,7 @@ pub struct Signal {
     pub wall: f64,
     /// The words that make up the signal (the correction, the interruption); may be empty.
     pub said: String,
+    /// What the log showed, in words.
     pub evidence: String,
 }
 
@@ -90,9 +95,11 @@ pub struct Entry {
     pub who: Who,
     /// What she was answering; empty when she spoke on her own.
     pub person_said: String,
+    /// Who said it.
     pub person: Who,
     /// Her whole reply, also when she was cut off before the end.
     pub nova_said: String,
+    /// She spoke on her own, without being asked.
     pub proactive: bool,
     /// Skills in her prompt for this reply.
     pub skills: Vec<String>,
@@ -122,6 +129,7 @@ pub struct Skipped {
     pub someone_under_18: usize,
 }
 
+/// What [`mine`] found.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Mined {
     pub sessions: usize,
@@ -130,6 +138,7 @@ pub struct Mined {
     pub skipped: Skipped,
 }
 
+/// What [`mine`] looks for.
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Entries weaker than this are left out.
@@ -145,8 +154,9 @@ impl Default for Options {
     }
 }
 
-/// Mines every `*.jsonl` in `runs`. `audit_db` is the audit database (`[audit] db_path`), for
-/// logs from before the skill scores were in them.
+/// Mines every `*.jsonl` in `runs`. `audit_db` is the audit database (`[audit] db_path`), for logs
+/// from before the skill scores were in them. Fails when the folder or the database cannot be read;
+/// a broken line in a log is only counted.
 pub async fn mine(runs: &Path, audit_db: Option<&Path>, opts: &Options) -> Result<Mined> {
     let audited = match audit_db {
         Some(p) => {
@@ -175,7 +185,8 @@ pub async fn mine(runs: &Path, audit_db: Option<&Path>, opts: &Options) -> Resul
     Ok(out)
 }
 
-/// Reads what it can: a broken line is counted, a missing time takes the one before it.
+/// The events of one log, and how many lines could not be read. A missing time takes the one before
+/// it.
 pub fn parse_log(text: &str) -> (Vec<Event>, usize) {
     let (mut out, mut bad, mut wall) = (vec![], 0, 0.0);
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -189,6 +200,7 @@ pub fn parse_log(text: &str) -> (Vec<Event>, usize) {
 
 /// A finished line from a person.
 struct Heard {
+    /// The number of the utterance. None for typed lines and in old logs.
     uid: Option<u64>,
     text: String,
     who: Who,
@@ -202,7 +214,9 @@ struct Turn {
     text: String,
     who: Who,
     wall: f64,
+    /// When a filler was said because the reply was late.
     filler: Option<f64>,
+    /// The model was loading, failed or timed out, so the wait says nothing about her skills.
     model_trouble: bool,
     /// When she started to answer, or the turn was dropped.
     settled: Option<f64>,
@@ -212,6 +226,7 @@ struct Turn {
 /// One thing she said (or was about to).
 #[derive(Default)]
 struct Spoken {
+    /// The place in the list of turns. None when she spoke on her own.
     turn: Option<usize>,
     text: String,
     replied: bool,
@@ -228,17 +243,20 @@ struct Spoken {
     /// The log has the skill scores, so the audit database is not needed.
     scored: bool,
     near_miss: Option<Signal>,
+    /// Seconds of speech that were played.
     played_s: f64,
     signals: Vec<Signal>,
 }
 
 #[derive(Clone)]
+// What cut her off. `Line` is a place in the list of finished lines.
 enum Cutter {
     Line(usize),
     /// Heard so far; the finished line comes later.
     Partial(Option<u64>, String),
 }
 
+/// Reads who spoke from the speaker tag of an event. In doubt it is not the owner.
 pub(crate) fn who(tag: &Value, voice_match: f32) -> Who {
     let owner = tag["role"] == "owner" && tag["trusted"] == true;
     match tag["channel"].as_str().unwrap_or_default() {
@@ -252,6 +270,7 @@ pub(crate) fn who(tag: &Value, voice_match: f32) -> Who {
     }
 }
 
+/// Where `x` lies between `from` and `to`, 0 to 1.
 fn share(x: f64, from: f64, to: f64) -> f64 {
     ((x - from) / (to - from)).clamp(0.0, 1.0)
 }
@@ -269,6 +288,8 @@ fn mine_session(session: &str, events: &[Event], audited: &[TurnRecord], opts: &
     // They may still be here after a restart, which begins a new log.
     let mut with_minor = young.is_some_and(|at| start - at < crate::age::LASTS);
 
+    // First pass: put the events together into turns and her replies, with the signals that are
+    // plain at once.
     for e in events {
         let d = &e.data;
         if matches!(e.kind.as_str(), FINAL_TEXT | TYPED_TEXT | USER_TURN | CHAT_MESSAGE) && crate::age::says_minor(e.text()) {
@@ -407,6 +428,8 @@ fn mine_session(session: &str, events: &[Event], audited: &[TurnRecord], opts: &
         }
     }
 
+    // Second pass: signals that need the whole session, such as an interruption whose words came
+    // later.
     for s in &mut said {
         interruption(s, &heard, out);
     }
@@ -432,6 +455,7 @@ fn mine_session(session: &str, events: &[Event], audited: &[TurnRecord], opts: &
         }
     }
 
+    // Keep the replies with signals that are strong enough together.
     for mut s in said {
         if s.signals.is_empty() { continue; }
         // She has another persona then, and nobody tunes her skills on those talks.
@@ -478,6 +502,7 @@ fn begin(said: &mut Vec<Spoken>, turns: &mut [Turn], wall: f64) -> usize {
     said.len() - 1
 }
 
+/// Gives a signal to her reply to this turn, or to an empty one when there was none.
 fn attach(said: &mut Vec<Spoken>, turn: usize, t: &Turn, signal: Signal) {
     match said.iter_mut().find(|s| s.turn == Some(turn)) {
         Some(s) => s.signals.push(signal),
@@ -506,6 +531,7 @@ fn mood_drop(last: &mut Option<Mood>, data: &Value, opts: &Options, s: &mut Spok
     *last = Some(now);
 }
 
+/// Turns what cut her off into a signal. A laugh or a "yeah" is none.
 fn interruption(s: &mut Spoken, heard: &[Heard], out: &mut Mined) {
     let Some((reason, wall, by)) = s.cut.take() else { return };
     // The rest are mutes, lost audio and the person simply adding more.
@@ -549,6 +575,7 @@ fn interruption(s: &mut Spoken, heard: &[Heard], out: &mut Mined) {
     s.signals.push(Signal { kind: Kind::Interrupted, strength, who, wall, said: text, evidence });
 }
 
+/// The skill that almost fitted, from the audit database. For logs without scores.
 fn near_miss(session: &str, t: &Turn, audited: &[TurnRecord]) -> Option<Signal> {
     let said = words(&t.text);
     let rec = audited
@@ -568,6 +595,7 @@ fn near_miss_in(candidates: &[Value], t: &Turn) -> Option<Signal> {
     missed(top["name"].as_str()?, similarity, cutoff, t)
 }
 
+/// A signal when the score is at most [`NEAR_MISS`] under the cutoff.
 fn missed(name: &str, similarity: f64, cutoff: f64, t: &Turn) -> Option<Signal> {
     let margin = cutoff - similarity;
     (margin > 0.0 && margin <= NEAR_MISS).then(|| Signal {
@@ -600,7 +628,9 @@ const LEAD: [&str; 28] = [
     "nova", "hey", "ok", "okay", "please", "can", "could", "you", "just", "no", "yo", "bro", "dude", "but", "and", "cool", "well", "also",
     "so", "alright", "um", "uh", "oh", "yeah", "wait", "girl", "seriously", "then",
 ];
+// Ways to begin a wish, which are taken off before the comparison.
 const ASK: [&str; 5] = ["i want you to ", "i need you to ", "need to ", "should ", "try to "];
+// Said after the point.
 const TAIL: [&str; 9] = ["please", "nova", "okay", "ok", "thanks", "bro", "dude", "next", "time"];
 /// The whole sentence, once the words around it are gone.
 const WHOLE: [&str; 33] = [
@@ -610,18 +640,21 @@ const WHOLE: [&str; 33] = [
     "talk normally", "talk normal", "speak normally", "talk like a normal person", "answer the question", "answer my question",
     "be more natural", "talk less", "get to the point",
 ];
+// The sentence begins with this, once the words around it are gone.
 const STARTS: [&str; 25] = [
     "stop talking like", "dont talk like", "stop sounding like", "dont sound like", "stop acting like", "dont act like", "stop saying",
     "dont say", "quit saying", "never say", "stop repeating", "dont repeat", "quit repeating", "stop calling me", "dont call me",
     "stop being so", "dont be so", "stop apologizing", "dont apologize", "stop asking", "stop narrating",
     "dont have to call me", "have a real conversation", "have a normal conversation", "be more",
 ];
+// Enough anywhere in the sentence.
 const ANYWHERE: [&str; 20] = [
     "you talk too much", "youre talking too much", "you keep saying", "you keep repeating", "you keep asking", "you already said",
     "you said that already", "you didnt answer", "youre not listening", "you arent listening", "not what i asked", "not what i meant",
     "not what i said", "youre repeating yourself", "you repeated yourself", "your answers are too long", "your replies are too long",
     "you didnt do it right", "youre not doing it right", "youre doing it wrong",
 ];
+// Said after "you sound" and the like.
 const MACHINE: [&str; 9] = ["assistant", "robot", "bot", "ai", "chatbot", "chatgpt", "machine", "robotic", "support"];
 
 /// How clearly a line tells her to talk differently. Plain phrases on purpose: a missed
@@ -630,6 +663,7 @@ fn correction(text: &str) -> Option<f64> {
     text.split(['.', '!', '?', ';', '\n']).filter_map(sentence_correction).reduce(f64::max)
 }
 
+/// From 0.6 to 0.8, how clearly this one sentence is a correction.
 fn sentence_correction(sentence: &str) -> Option<f64> {
     let all = words(sentence);
     if all.is_empty() || all.len() > 25 { return None; }

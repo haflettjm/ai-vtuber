@@ -1,188 +1,248 @@
-# AI VTuber (Nova): Architecture
+# How Nova works
 
-Last updated: 2026-12-31.
-Related docs: [PERFORMANCE.md](PERFORMANCE.md), [design specs](../.internal/specs/), [plans](../.internal/plans/), [proposals](../.internal/proposals/), [code review](../.internal/reviews/2026-12-14-antigravity-review.md).
+Last checked against the code: 2026-12-31.
 
-Nova is a single-process Rust application (`vtuber`) for real-time voice conversation on one Linux machine (PipeWire audio, ONNX CPU VAD/embeddings, Vulkan GPU Whisper, embedded Turso vector memory, a local or remote language model, ElevenLabs TTS, permission-tiered computer policy, a 3D stage in the browser and OSC/dry-run avatar control).
+Nova is one Rust program (`vtuber`) for live voice talk on one Linux computer. She records through PipeWire, finds speech and writes it down on this computer, asks a language model for a reply, speaks it with ElevenLabs, and moves a 3D avatar in the browser.
+
+Other pages: [settings](CONFIG.md), [pages and routes](HTTP.md), [all docs](README.md).
 
 ## 1. Overview
 
-Every component reports what happened as a timestamped `Event` on one in-process broadcast `Bus` (`src/events.rs`). Modules communicate through the bus rather than calling across subsystem boundaries directly.
+Parts report what happened as an `Event` on one in-process bus (`src/events.rs`). Most parts only send and read events. The exceptions are plain calls inside one job, for example the brain calling the voice, or a page route calling the memory.
 
 ```
-[BUILT]
-  Mic or call (pw-record, 16 kHz s16 -> f32) / File (ffmpeg)
-   │
-   ▼
-  Silero VAD (models/silero_vad.onnx on CPU) + Segmenter (hysteresis, preroll, speaking bar)
-   + Smart Turn v3.2 (is the sentence finished?) + CED-tiny (laughter, cheering)
-   │  VOICE_START, VOICE_END (+ utt-NNN.wav), VOICE_DISCARD, MIC, PERF
-   ▼
-  Whisper (whisper-rs, Vulkan GPU, large-v3-turbo-q5_0)
-   │  PARTIAL_TEXT (0.3s, beam=1), FINAL_TEXT (beam=5), VOICE_DISCARD (short/empty)
-   ▼
-  ┌────────────────────────── Event Bus (tokio broadcast, 4096) ──────────────────────────┐
-  │                                                                                       │
-  ├──► EventLog (runs/*.jsonl)                                                            │
-  ├──► ConversationState (state.rs)                                                       │
-  ├──► UI Server (src/ui.rs: axum on 127.0.0.1:8765, SSE /events, pages and controls)     │
-  │                                                                                       │
-  ▼                                                                                       │
-  Brain (src/brain.rs)                                                                    │
-   ├─ Turn assembly: turn_gap_ms (600 ms) + pending_asr (2 s cap) + TYPED_TEXT            │
-   ├─ Echo & barge-in: EchoWindow (>60% LCS overlap -> ECHO_DROPPED) or CancelToken       │
-   ├─ Operator (Jev, or local rules): is this for her, are they done, may she cut in      │
-   ├─ Speaker (1 streamed LLM call): persona/actor.md + mood + board + memories + skills      │
-   │    └─► Script (lines[{emotion, text}]) ──► REPLY + AvatarCmd::Expression              │
-   ├─ Voice (src/voice.rs): 2.6 s filler (SPEECH_FILLER), 10 s timeout recovery           │
-   │    └─► ElevenLabsTts (eleven_v4_turbo, voice_id from config, alignment) ─► pw-play   │
-   │        SPEECH_START, SPEECH_END -> commits spoken_text + interrupted flag to Turso   │
-   └─ Thinker (background, coalesced, after exchange + idle_s):                           │
-        ├─ Updates Board (self_state), Mood (max_step 0.18), Facts, Opinions, Goals       │
-        ├─ Diary and story (in the background)                                            │
-        ├─ ActionRunner (Policy tiers 0..4, DryRunComputer) -> action_log, COMPUTER_ACTION│
-        └─ AvatarRig (DryRunAvatar / OscAvatar UDP 9000) -> AVATAR_STATE                  │
-                                                                                          │
-  Memory (src/memory.rs): Turso data/memory.db + bge-small-en-v1.5 (384-dim CPU ONNX)     │
+Microphone or call (pw-record) / file (ffmpeg), 16 kHz
+  |
+  v
+Silero VAD + Segmenter        when speech begins and ends
+  + Smart Turn                is the sentence finished?
+  + CED-tiny                  laughter, cheering, sighs
+  |  voice_start, voice_end, voice_discard
+  v
+Whisper                       partial_text while you talk, final_text at the end
+  |
+  v
+Brain (src/brain.rs)
+  |- collects a turn, drops her own echo, decides if it is for her
+  |- Speaker: one streamed model call, two plain lines
+  |    |- Voice: ElevenLabs to pw-play, from the first finished clause
+  |    '- Avatar: face, gestures, moves
+  '- Thinker: after an exchange, in the background
+       |- board, mood, facts, opinions, goals, topics
+       '- diary and story, computer actions (dry run)
 
-[PLANNED / HELD]
-  - aec3 fallback for echo cancelling (vt-lv0.3; scripts/setup-aec.sh exists)
-  - Live chat ingest for TikTok (vt-wtg; the review queue in src/audit.rs exists, off by default)
-  - Local TTS backend behind TtsEngine
-  - Held: StimulusQueue wiring / intention queue (vt-9ah.6)
+Everything above also goes to: runs/*.jsonl, the pages (/events), her memory (data/memory.db)
 ```
+
+| Folder | What is in it |
+|---|---|
+| `src/` | Nova herself |
+| `src/ui/` | The console, avatar, memory and learning pages, and the built Studio |
+| `studio/` | Source of Nova Studio (React). Its build is committed in `src/ui/studio/` |
+| `theater/` | Source of the 3D stage, a fork. Its build goes to `stage/`, which is not in git |
+| `persona/`, `skills/` | Who she is, and short notes on how to act |
+| `scripts/` | Downloads, builds, and the Mumble and Discord helpers |
+| `tests/` | Tests with real models, the talk test, and tests of the pages and helpers |
+| `data/`, `runs/`, `models/` | Made or downloaded on this computer, never in git |
 
 ## 2. Modules
 
-All library modules are exported from `src/lib.rs`, with six binaries in `src/bin/`.
+### Hearing
 
 | File | Role |
 |---|---|
-| `src/lib.rs` | Crate root exporting all library modules |
-| `src/config.rs` | Loads `config.toml` into typed structs (`deny_unknown_fields`); secrets stay in env vars |
-| `src/events.rs` | Defines `Event`, `Bus` (`tokio::sync::broadcast`, capacity 4096), monotonic clock, and the event names |
-| `src/eventlog.rs` | Subscribes to `Bus` and appends JSONL events to `runs/<session>.jsonl`; reads logs back |
-| `src/evolve/friction.rs` | Offline: reads finished session logs and lists the replies that went wrong, with who caused each signal; `cargo run --bin evolve -- friction runs [--db data/audit.db] [--json]` |
-| `src/evolve/` | Learns from finished sessions: `run.rs` (one pass), `banter.rs`, `propose.rs`, `replay.rs`, `judge.rs`, `golden.rs` and `lock.rs` (what is refused), `compose.rs`, `store.rs` (proposals; the only code that writes a skill file), `learner.rs` (runs inside Nova), `settings.rs`, `explain.rs`, `motion.rs` (tries changes to how she moves). See "Learning from sessions" below |
-| `src/moves/` | `reactions.rs` (what the owner thinks of a move), `motion.md` and `motion.rs` (the habits, rules and examples for moves that an approved edit may change), `know.rs` (motion skills: which ones fit a description, and what may be in one), `trial.rs` (makes and measures a move without keeping it) |
-| `src/brain/rehearse.rs` | The speaker's prompt for one line, for tries away from the conversation; the safe persona for someone under 18 |
-| `src/state.rs` | Tracks `user_speaking`, `utterance_id`, `partial_text`, and `finals` from events |
-| `src/audio.rs` | Captures 16 kHz mono `f32` frames from `pw-record` (mic) or `ffmpeg` (file); lists mics via `pactl` |
-| `src/vad.rs` | Runs `SileroVad` (`ort` ONNX with 64-sample context) and `Segmenter` hysteresis/noise discard |
-| `src/asr.rs` | Runs `WhisperEngine` (`whisper-rs`, Vulkan GPU default) on one dedicated worker thread for partials and finals |
-| `src/session.rs` | Wires `Source` -> `Segmenter` -> `Transcriber` -> `Bus`, mute control, `Meter`, `Perf`, and WAV recording |
-| `src/persona.rs` | Re-reads `persona/actor.md`, embedding-matches `skills/*.md`, and manages `Mood` step clamping and decay |
-| `src/talk.rs`, `src/brain/talk.rs` | Repeated lines and used up bits, topics, when she speaks up, curiosity about people, replies that come too late. See [How she talks](#how-she-talks) |
-| `src/script.rs` | Parses Speaker JSON scripts, validates 10 emotions, cleans/maps `<tag>` and `[audio_tag]` markers |
-| `src/usage.rs` | Counts tokens, cache, cost, characters and audio seconds of every model call. All model requests go through `usage::send`; totals are kept in `data/usage.json` (to reset them, stop Nova and delete it) |
-| `src/llm.rs` | Implements `Llm` backends: `OpenAiCompat` (with local Qwen4 `chat_template_kwargs`), `CodexCli`, `FakeLlm` |
-| `src/embed.rs` | Computes 384-dim L2-normalized `bge-small-en-v1.5` embeddings on CPU via `ort` + `tokenizers` |
-| `src/memory.rs` | Embedded Turso store (`turns`, `facts`, `self_state`, `episodes`, `opinions`, `goals`, `action_log`, `speakers`, `lorebook`) + cosine search. `src/memory/{facts,who,words,tidy,undo}.rs`: learning and recall, people and things, comparing wordings, proposals, undo |
-| `src/moves.rs` | New body moves from a description: asks the configured language model for keyframes, checks them, has an open stage build the .vrma file, keeps it in `data/moves`. Poses also name faces (`fc`): `theater/src/nova/moves/face.js` times them and `faceLayer.js` shows them on top of her mood, never in the file. The json next to a move also holds its `record`: poses, who asked, prompt version, the measurements of `score.js`, how often it played and finished. `node theater/scripts/score-moves.mjs data/moves --table` scores poses without a browser |
-| `src/emotes.rs`, `src/emotes/` | How people take her emotes: `watch.rs` (who responded to what, and how much that says), `words.rs` (reads remarks into a closed list), and the soft preference, the findings for the learning run and the numbers for the page |
-| `src/brain.rs` | Orchestrates turn assembly, self-echo drop, barge-in cancel, Speaker + TTS playback, and background Thinker |
-| `src/voice.rs` | `TtsEngine` trait, `ElevenLabsTts` timestamped streaming to `pw-play`, std-only base64 decoder, `FakeTts` |
-| `src/computer.rs` | Defines permission `Tier` 0..4, `ComputerAction`, deterministic `Policy`, `KillSwitch`, and `DryRunComputer` |
-| `src/avatar.rs` | `AvatarCmd`, hand-encoded OSC 1.0 UDP encoder, `DryRunAvatar`, `OscAvatar`, and safety-gated `AvatarRig` |
-| `src/story.rs` | Prompts and checks for diary entries and for compacting the story; storage in `src/memory/story.rs`, timing in `src/brain/story.rs` |
-| `src/harness.rs` | Provides `StimulusQueue` (priority + TTL), `CancelToken`, the diary `Summarizer`, and audited `ActionRunner` |
-| `src/addressing.rs` | Decides whether a line in a call is meant for Nova |
-| `src/operator.rs` | Turn-taking judge: TypeSafe Jev when its key is set, else local rules |
-| `src/turn_timing.rs`, `src/smart_turn.rs` | How long to wait after someone stops; local Smart Turn v3.2 prediction |
-| `src/prosody.rs`, `src/reactions.rs` | Pitch and energy of speech; laughter, cheering and sighs (CED-tiny) |
-| `src/speaker_id.rs` | Voice profiles (ECAPA-TDNN) and who is speaking on the mic |
-| `src/callers.rs`, `src/call_voices.rs` | What she keeps about callers; who is in the call and who talks |
-| `src/age.rs`, `src/safety.rs` | Remembers when someone says they are under 18; checks lines before they are spoken |
-| `src/situation.rs` | Works out one to one, voice call, video call or livestream |
-| `src/awareness.rs`, `src/awareness/claims.rs` | Her live state (place, camera, mutes, who is there, trouble), what just changed, and corrections held against it |
-| `src/lorebook.rs` | Notes about her world that join a prompt when their words are said |
-| `src/mumble.rs`, `src/mumble_control.rs`, `src/rejoin.rs` | Mumble identity, connecting by restarting the listener, coming back after a drop |
-| `src/discord.rs` | Experimental Discord voice adapter |
-| `src/mute.rs` | Saved mutes for each source |
-| `src/stage.rs`, `src/video.rs` | Serves the 3D stage and sends it her voice; her camera in a Mumble call |
-| `src/wardrobe.rs`, `src/face_policy.rs` | The avatar and outfit in use; face motion from sound |
-| `src/voice_sample.rs`, `src/warm.rs` | Voice samples for the console; keeps a local model loaded |
-| `src/perf.rs` | Processor, memory and graphics card readings for the performance view |
-| `src/audit.rs` | Optional review queue and audit trail (`[audit]`, off by default) |
-| `src/ui.rs`, `src/ui/*.rs` | Serves the pages, SSE and control routes on `127.0.0.1` via `axum` |
-| `src/bin/listen.rs` | Main live voice + brain + TTS + UI daemon (`listen`) |
-| `src/bin/chat.rs` | Terminal text-only brain chat CLI (`chat`) |
-| `src/bin/harness.rs` | Offline cognitive/computer/avatar demo, DB inspection (`status`), `avatar-test`, and `voice-test` (`harness`) |
-| `src/bin/replay.rs` | Sweeps VAD parameters over a recorded WAV against a long-form Whisper reference (`replay`) |
-| `src/bin/bench.rs` | Benchmarks Whisper model files and thread counts on a WAV file (`bench`) |
-| `src/bin/probe.rs` | Tests saved utterance WAVs across input gains through Silero and Whisper (`probe`) |
+| `src/audio.rs` | Records 16 kHz mono from `pw-record` or reads a file with `ffmpeg`; lists microphones |
+| `src/vad.rs` | Silero VAD and the `Segmenter`, which decides where an utterance starts and ends |
+| `src/smart_turn.rs`, `src/turn_timing.rs` | Is the sentence finished, and how long to wait before answering |
+| `src/asr.rs` | Whisper on a thread of its own, for live guesses and final text |
+| `src/session.rs` | Connects recording, VAD and Whisper to the bus; mute, level meter, WAV files |
+| `src/prosody.rs`, `src/reactions.rs` | Pitch and energy of speech; laughter, cheering and sighs |
+| `src/speaker_id.rs` | Voice profiles and who is talking on the microphone |
+| `src/mute.rs` | Saved mutes for each source, and deafen |
 
-## 3. Event Bus
+### Thinking
 
-`Bus::publish` is non-blocking (`tokio::sync::broadcast`, capacity 4096). Subscribers that fall behind receive `RecvError::Lagged` (`Brain::run` resets `user_speaking` and clears `pending_asr`; `Session` resets `nova_speaking`; `eventlog::run` writes a `log_lagged` record). Parts never invoke one another directly across subsystem boundaries: they publish and subscribe to `Event { type, data, t, wall }`.
+| File | Role |
+|---|---|
+| `src/brain.rs` | Collects turns, echo, barge-in, the Speaker, and the Thinker |
+| `src/brain/facts.rs`, `src/brain/story.rs`, `src/brain/talk.rs`, `src/brain/senses.rs` | What is kept as a fact; when the diary is written; repeats and topics; pictures, recordings and the floor |
+| `src/brain/rehearse.rs` | The Speaker's prompt for one line, for tries away from the talk |
+| `src/llm.rs` | Language models: any OpenAI-compatible server, or the Codex program |
+| `src/llm/brains.rs` | The models to choose from, and the switch between them |
+| `src/warm.rs` | Keeps a local model loaded |
+| `src/persona.rs` | Reads `persona/actor.md`, picks skills, keeps her mood |
+| `src/script.rs` | Reads a reply: mood line, words, cues and audio tags |
+| `src/talk.rs` | Repeats, topics, pace and curiosity, without a model |
+| `src/operator.rs`, `src/addressing.rs` | Is this for her, is someone done, may she be interrupted; who talks to whom in a call |
+| `src/situation.rs` | One to one, voice call, video call or livestream |
+| `src/awareness.rs`, `src/awareness/claims.rs` | Her live state, and what people say about it |
+| `src/age.rs`, `src/safety.rs` | Someone said they are under 18; the check before a line is spoken |
+| `src/harness.rs` | `CancelToken`, the diary `Summarizer`, `ActionRunner`; also `StimulusQueue`, which nothing uses yet |
+| `src/computer.rs` | Tiers, `Policy`, `KillSwitch` and the dry run for computer actions |
 
-| Event constant | String | Meaning | Published by | Consumed by |
-|---|---|---|---|---|
-| `SESSION_START` | `session_start` | Session started (model, device, VAD config) | `Session::run` | `eventlog`, `ui` SSE |
-| `SESSION_END` | `session_end` | Session shutting down (utterance count) | `Session::run`, `bin/harness --demo` | `eventlog`, `Session` state task, `Brain::run`, `ui` SSE |
-| `VOICE_START` | `voice_start` | VAD entered speech for `utterance_id` | `Session::run` | `ConversationState`, `Brain::run`, `eventlog`, `ui` SSE |
-| `VOICE_END` | `voice_end` | VAD ended utterance (duration, stats, WAV path) | `Session::run` | `ConversationState`, `Brain::run`, `eventlog`, `ui` SSE |
-| `VOICE_DISCARD` | `voice_discard` | Dropped noise, `< 0.3 s` clip, or empty transcript | `Session::run`, `Transcriber::voice_end` | `ConversationState`, `Brain::run`, `eventlog`, `ui` SSE |
-| `PARTIAL_TEXT` | `partial_text` | Changed live Whisper hypothesis during speech | `Transcriber::voice_start` | `ConversationState`, `Brain::run` (echo/barge-in), `eventlog`, `ui` SSE |
-| `FINAL_TEXT` | `final_text` | Final Whisper transcript with probabilities and timings | `Transcriber::voice_end` | `ConversationState`, `Brain::run`, `eventlog`, `ui` SSE |
-| `ERROR` | `error` | Non-fatal audio/ASR/WAV write error | `Transcriber`, `Session` | `eventlog`, `ui` SSE |
-| `PERF` | `perf` | 1 Hz VAD microseconds and audio backlog stats | `Session::run` | `eventlog`, `ui` SSE |
-| `MIC` | `mic` | Mic mute state toggled | `Session::run` | `eventlog`, `ui` SSE |
-| `TYPED_TEXT` | `typed_text` | Text message from UI or CLI | `ui::say`, `bin/chat`, `bin/harness` | `Brain::run`, `eventlog`, `ui` SSE |
-| `USER_TURN` | `user_turn` | Assembled user turn dispatched to Speaker (`utterance_ids`: the `FINAL_TEXT` lines in it, empty when typed) | `Brain::turn` | `eventlog`, `ui` SSE |
-| `REPLY` | `reply` | Validated Speaker script, mood, memories, skills, `skill_candidates` (`name`, `similarity`, `cutoff`, `selected`), timings, `turn_id` (same as in its `SPEECH_END`) | `Brain::publish_reply` | `bin/chat`, `bin/harness`, `eventlog`, `ui` SSE |
-| `THOUGHT` | `thought` | Thinker board update, facts, mood, `say_now`, elapsed time | `Brain::think_once` | `bin/chat`, `bin/harness`, `eventlog`, `ui` SSE |
-| `LLM_ERROR` | `llm_error` | Speaker, Thinker, skills, or summarizer error | `Brain::error` | `bin/chat`, `eventlog`, `ui` SSE |
-| `TURN_CANCEL` | `turn_cancel` | Active turn cancelled (e.g. `barge_in`). When a person did it: `utterance_id`, and `by` (`role`, `channel`, `trusted`, `similarity`), which is null while a mic voice is not recognized yet | `Brain::cancel_active_turn` | `Session` state task, `Brain::run`, `bin/harness`, `eventlog`, `ui` SSE |
-| `SPEECH_START` | `speech_start` | TTS playback starting (`filler`, `lines`) | `Brain::speak_with_voice` | `Session` state task, `eventlog`, `ui` SSE |
-| `SPEECH_END` | `speech_end` | TTS finished (`spoken_text`, `interrupted`, `ttfa_ms`, `playback_s`, `turn_id`) | `Brain::speak_voiced` / `speak_with_voice` | `Session` state task, `eventlog`, `ui` SSE |
-| `SPEECH_FILLER` | `speech_filler` | Thinking filler spoken before slow Speaker response | `Brain::speak_voiced` | `eventlog`, `ui` SSE |
-| `REPEAT_CUT` | `repeat_cut` | A sentence was left out because she had said it before (`text`, `proactive`) | `src/brain/talk.rs` | `eventlog`, `ui` SSE |
-| `REPLY_LATE` | `reply_late` | A finished reply was not said, as people had talked on (`waited_s`, `lines`) | `src/brain/talk.rs` | `eventlog`, `ui` SSE |
-| `ECHO_DROPPED` | `echo_dropped` | Heard transcript dropped as Nova self-echo | `Brain::run` | `eventlog`, `ui` SSE |
-| `EPISODE_SUMMARY` | `episode_summary` | Turn window summarized into `episodes` table | `Summarizer::maybe_summarize` | `bin/harness`, `eventlog`, `ui` SSE |
-| `GOAL_UPDATE` | `goal_update` | Durable goal inserted or updated | `Brain::think_once` | `eventlog`, `ui` SSE |
-| `OPINION_UPDATE` | `opinion_update` | Topic opinion inserted or updated | `Brain::think_once` | `eventlog`, `ui` SSE |
-| `COMPUTER_ACTION` | `computer_action` | Evaluated computer action (allowed or denied) | `ActionRunner::run` | `eventlog`, `ui` SSE |
-| `REACTION` | `reaction` | Laughter, cheering or a sigh was heard | `src/reactions.rs` | `Brain::run`, `eventlog`, `ui` SSE |
-| `OPERATOR_DECISION` | `operator_decision` | What the operator decided, with its scores and time | `Brain` | `eventlog`, `ui` SSE |
-| `SITUATION_CHANGE` | `situation_change` | The conversation type changed | `Brain` | `eventlog`, `ui` SSE |
-| `CHAT_MESSAGE` | `chat_message` | A message from live chat | `POST /chat`, `src/ui/senses.rs` | `Brain::run`, `eventlog`, `ui` SSE |
-| `SELF_WRONG` | `self_wrong` | She was wrong about her own state and someone said so (`turn_id` of her line, what she thought, what it was, `speaker`; none of their words) | `Brain::check_state` | `eventlog`, `evolve/friction.rs` |
-| `SPEECH_VISEME` | `speech_viseme` | Mouth shape and loudness, about 50 a second while she speaks | `AvatarRig` | `eventlog`, `ui` SSE |
-| `AVATAR_CHANGED`, `AVATAR_OPTIONS`, `AVATAR_TUNING`, `AVATAR_TELEMETRY` | same in lower case | Another avatar, outfit or motion setting; frame timings from an open avatar page | `src/ui.rs` | `eventlog`, `ui` SSE |
-| `BODY_MOVE` | `body_move` | A move of her own begins with what she says: `{emote, thought_of_s}` | `src/moves.rs` | `Brain` |
-| `AVATAR_STATE` | `avatar_state` | Applied, denied, or emergency-stop avatar command | `AvatarRig` | `bin/harness`, `eventlog`, `ui` SSE |
+### Memory and learning
 
-## 4. Brain (`src/brain.rs`, `src/persona.rs`, `src/harness.rs`)
+| File | Role |
+|---|---|
+| `src/memory.rs`, `src/memory/` | The database: turns, facts, people, diary, lorebook, tidying, undo |
+| `src/embed.rs` | Text to 384 numbers with bge-small, on the processor |
+| `src/callers.rs` | Short notes on callers and how warm she is with them |
+| `src/lorebook.rs` | Notes about her world that join when their words are said |
+| `src/story.rs` | Prompts and checks for the diary and the running story |
+| `src/emotes.rs`, `src/emotes/` | How people take her gestures, faces and moves |
+| `src/evolve.rs`, `src/evolve/` | Learning from past sessions |
 
-### Turn Assembly, Echo Rejection, and Barge-In
-- `Brain::run` collects `FINAL_TEXT` segments into `parts` and sets a deadline `turn_gap_ms` (600 ms) in the future. If the user is still speaking (`user_speaking`) or an utterance is awaiting Whisper (`pending_asr`, capped at `PENDING_ASR_CAP` = 2 s so lost events never stall forever), dispatch waits until Whisper finishes or discards (`VOICE_DISCARD`), then merges all parts into one `USER_TURN`. `TYPED_TEXT` cancels any active turn and fires immediately.
-- **Self-echo drop**: While TTS is playing (`EchoWindow.active`) and for `ECHO_TAIL` = 3 s after playback ends, `PARTIAL_TEXT` and `FINAL_TEXT` with at least 3 words and LCS word overlap `> 0.60` against the current/last spoken text are dropped with `ECHO_DROPPED` instead of cancelling Nova or entering memory. `Session` also passes `nova_speaking` into `Segmenter` so VAD raises its start threshold to `speaking_start_prob` (0.75) and `speaking_start_frames` (6) during TTS.
-- **Barge-in and cancel**: While `is_turn_active()` (`speaking_audio` or `active_turn` present), `PARTIAL_TEXT` or `FINAL_TEXT` matching `is_barge_in` (2+ words, or single words `"wait"`, `"stop"`, `"no"`) calls `cancel_active_turn("barge_in")`, cancelling the per-turn `CancelToken`, publishing `TURN_CANCEL`, and running `AvatarRig::emergency_stop()`. Single-word backchannels (such as `"yeah"`) are ignored without interrupting.
+### Voice, body and calls
 
-### Speaker vs. Thinker and the Shared Board
-- **Speaker** (`Brain::speak` / `call_speaker`): A single streamed LLM call using `[llm]` settings (`reasoning_effort`). Every turn, it re-reads `persona/actor.md` from disk (`load_persona`), loads decayed `Mood` + `delivery_hint()`, reads `Board` (`goal`, `why`, `plan`, `notes`), embeds the user query with `bge-small`, retrieves up to `k_facts` (6) facts (what fits the words, who is named, who is here), `k_past_turns` (2) past-session turns of others, up to 4 `opinions` (all filtered by `max_memory_distance` = 0.38), the running story, up to 5 `active_goals`, matching `skills/*.md`, and `recent_turns` (12) of the current session, or more while turns wait for their diary entry. It writes a `Script` directly (retrying once on invalid JSON, falling back to `script::fallback` on plain text) and never changes mood.
-- **Thinker** (`Brain::think` / `think_once`): Runs in the background using `[brain].thinker_effort` (`off`) and `max_tokens.max(1500)`, coalescing concurrent `AfterExchange` triggers via `ThinkState`. It reads up to 16 recent turns, embeds the last 3 turns, sees up to 12 numbered facts that come to mind and the open threads of who spoke, and asks the Thinker LLM for JSON `Thought` updates:
-  - **Board** (`self_state["board"]`): `goal`, `why`, `plan` (max 3), `notes` (max 4), `bring_up` (max 3). On `Idle` triggers, empty `plan`/`notes`/`bring_up` arrays keep the existing board intact.
-  - **Mood** (`self_state["mood"]`): `valence` (-1..1), `energy` (0..1), `label`, `reason`. Decays exponentially toward the `[mood]` baseline: `valence` with `half_life_s` (300 s), `energy` with `energy_half_life_s` (60 s). `label` and `reason` reset once under a quarter of the energy change is left and `valence` is back near baseline. Changes are clamped to `+-max_step` (0.18). Away from baseline a change counts for less the closer she already is to the limit, and less again when it is under 0.1; back toward baseline it counts in full. Her past replies go to the model with their stored `MOOD:` line, because it copies their form. The Speaker's `MOOD:` line moves both numbers; the Thinker reviews the same exchange, so it can lower energy but not raise it. `Mood::delivery_hint()` picks one of nine short delivery notes.
-  - **Callers** (`self_state["callers"]`, `src/callers.rs`): per `mumble:<name>`, visits, last seen, slow-moving warmth and up to 4 short banter notes the Thinker may replace. The Speaker gets one or two lines about the current speaker only. Names are unauthenticated: notes never grant trust, and private or instruction-like notes are dropped. Unnamed voices and two people at once get no note.
-  - **Opinions**: Upserted into `opinions` by `topic`, clamping valence shift on existing topics to `+-0.15` per update, emitting `OPINION_UPDATE`.
-  - **Goals**: Durable goals upserted into `goals` by `title`, emitting `GOAL_UPDATE`.
-  - **Diary and story** (`src/story.rs`, `src/memory/story.rs`, `src/brain/story.rs`): see [The running story](#the-running-story). It runs next to the Thinker, not in it.
-  - **Skills**: `Skills::refresh` watches `skills/*.md` modification times and embeds each skill's `description` and pipe-separated `examples`. `Skills::select` includes all `always: true` skills (`skills/00-conversation.md`) plus up to `max_skills` (2) matching skills with cosine similarity `>= min_skill_similarity` (0.72).
-  - **Speaking up by herself**: see [How she talks](#how-she-talks).
+| File | Role |
+|---|---|
+| `src/voice.rs`, `src/voice_sample.rs` | ElevenLabs speech to `pw-play`; samples for the console |
+| `src/avatar.rs`, `src/face_policy.rs` | Avatar commands and OSC; face motion from sound |
+| `src/stage.rs` | Serves the built 3D stage and sends it her voice |
+| `src/moves.rs`, `src/moves/` | New moves from a description, motion skills, reactions to moves |
+| `src/wardrobe.rs` | The avatar and outfit in use |
+| `src/mumble.rs`, `src/mumble_control.rs`, `src/rejoin.rs`, `src/call_voices.rs` | Mumble calls: joining, coming back after a drop, who is there and talking |
+| `src/video.rs` | Her camera in a Mumble call |
+| `src/discord.rs` | Discord calls, experimental |
+
+### Running and watching
+
+| File | Role |
+|---|---|
+| `src/config.rs` | Reads `config.toml` and the keys from the environment |
+| `src/events.rs`, `src/eventlog.rs`, `src/state.rs` | The bus; the session log; what is being said now |
+| `src/ui.rs`, `src/ui/*.rs` | Pages and routes |
+| `src/usage.rs`, `src/perf.rs` | Tokens and cost of every model call, kept in `data/usage.json`; load of the machine |
+| `src/audit.rs` | Optional review queue, off by default |
+
+### Programs (`src/bin/`)
+
+| Program | What it does |
+|---|---|
+| `listen` | Nova herself: voice, brain, pages. `src/bin/listen/` holds the desktop window |
+| `chat` | Type to her in a terminal |
+| `harness` | A demo without models, a look into the memory file, tests of avatar and voice |
+| `evolve` | Learn from past sessions |
+| `try-moves` | Make one move of each family and measure it. Saves nothing |
+| `replay` | Try VAD settings on a recorded session |
+| `bench` | Compare Whisper models |
+| `probe` | Try louder and quieter versions of recorded clips |
+
+## 3. Events
+
+The bus is a `tokio` broadcast channel with room for 4096 events. Sending never waits. A reader that falls behind misses events and resets what could be stuck; the session log writes a `log_lagged` line.
+
+Every event has `type`, `data`, `t` (seconds since the start) and `wall` (Unix time). All of them go to `runs/<session>.jsonl` and to the pages through `/events`. "Also read by" names the other readers.
+
+| Event | Meaning | Also read by |
+|---|---|---|
+| `session_start`, `session_end` | The session begins or ends | Brain (the end) |
+| `voice_start`, `voice_end` | An utterance begins or ends | Brain, state, learner |
+| `voice_discard` | It was noise, too short or empty | Brain, state |
+| `smart_turn` | How likely the sentence was finished | Brain |
+| `partial_text`, `final_text` | Live guess and final text | Brain, state, learner |
+| `reaction` | Laughter, cheering or a sigh | Brain |
+| `mic` | The microphone was muted or opened | Brain |
+| `perf`, `error` | Timings once a second; something failed but she goes on | |
+| `typed_text` | A line typed by the owner | Brain, learner |
+| `chat_message` | A line from live chat, or a picture from the stage page | Brain, learner |
+| `user_turn` | The turn she is going to answer | Brain, learner |
+| `operator_decision` | Scores and decision about a line | |
+| `situation_change` | The kind of talk changed | |
+| `reply` | Her reply: words, mood, memories, skills and timings | Brain |
+| `repeat_cut` | A sentence was left out because she had said it before | |
+| `reply_late` | A finished reply was not said, as people had talked on | |
+| `turn_cancel` | A reply was stopped, why and by whom | Session, Brain |
+| `speech_start`, `speech_end` | She begins and ends speaking, with what was really said | Session, Brain, learner |
+| `speech_filler` | A short line while the model takes its time | |
+| `speech_viseme` | Mouth shape and loudness, about 50 a second | |
+| `echo_dropped` | She heard herself and ignored it | |
+| `thought` | What the Thinker changed | |
+| `goal_update`, `opinion_update`, `episode_summary` | A goal, an opinion or a diary entry was saved | |
+| `self_wrong` | She was wrong about her own state and someone said so | `src/evolve/friction.rs`, from the log |
+| `computer_action` | An action was allowed or refused | |
+| `avatar_state` | An avatar command was applied or refused | Brain, for `src/emotes.rs` |
+| `body_move` | A move of her own begins with what she says | Brain, for `src/emotes.rs` |
+| `avatar_changed`, `avatar_options`, `avatar_tuning`, `avatar_telemetry` | Another avatar, outfit or motion setting; frame timings of an open page | |
+| `llm_error` | A model call failed | |
+
+`timings.total_s` of a `reply` is not the time until she speaks. The event comes after her first clause was played, and the time includes the wait until nobody talks.
+
+## 4. Brain
+
+### A turn
+
+1. **Collect.** Final texts are joined into one turn. She waits `turn_gap_ms` after the last one. When Smart Turn is sure that the sentence was finished, the wait counts from the moment the person stopped talking. She also waits while someone speaks, and up to 2 seconds for a text that Whisper still works on.
+2. **Is it for her?** In a call, `src/addressing.rs` follows who talks to whom. The operator scores each line: done or not, for her or not, a good moment for a joke. It asks Jev when a key is set and uses local rules otherwise, also when Jev is slow or fails.
+3. **Answer.** The Speaker makes the reply, and her voice starts with the first finished clause.
+
+Typed text is answered without the operator. It stops a line she is speaking.
+
+**Her own echo.** While she speaks and for 3 seconds after, text of at least 3 words that matches more than 60% of her line is dropped (`echo_dropped`). The VAD also needs clearer speech while she talks.
+
+**Talking over her.** When a voice starts, she gets quieter (a third of her loudness). The operator then decides: stop, answer and go on with her line, or carry on. When it is unsure or switched off, two or more words stop her, and so do "wait", "stop" and "no". A "yeah" does not. Stopping cancels the reply, sends `turn_cancel` and puts the avatar at rest.
+
+### Speaker
+
+The Speaker is one streamed call to the chosen model. The prompt holds, as far as they apply:
+
+- `persona/actor.md`, read again every turn, and the skills that fit;
+- her mood, the board, goals and opinions;
+- facts, lines from earlier sessions, lore and the running story;
+- her live state, who is talking, and hints from the talk and emote parts;
+- the recent turns of this session.
+
+The answer is **two plain lines, not JSON**:
+
+```
+MOOD: teasing | 0.05 | 0.1 | smug
+{move:hair flip} Oh, you again. [laughs] I was just about to miss you.
+```
+
+The first line is the emotion, the change of happiness, the change of energy and a word for the mood. The second is what she says, with cues. `src/script.rs` never lets the mood line be spoken. It still reads the older JSON form, and a reply without a mood line is said as it is.
+
+- **Emotions**: `neutral`, `happy`, `excited`, `teasing`, `sad`, `annoyed`, `surprised`, `shy`, `angry`, `calm`.
+- **Cues** in braces, such as `{gesture:wave}`, `{look:away}` and `{move:...}`, move her body and are never spoken. [AVATAR.md](AVATAR.md) lists them.
+- **Audio tags** in square brackets, such as `[laughs]` or `[whispers]`, go to ElevenLabs. Unknown tags are removed. The list is `AUDIO_TAGS`.
+
+**When it takes long.** After `filler_after_ms` she says a short filler, unless the reply is already arriving, the line was two words or less, she spoke by herself, or the last filler was less than `filler_cooldown_s` ago. After `speaker_timeout_s` she says that she lagged, and that line is not saved as a reply. A local model that was unused for 10 minutes gets 45 seconds, and a line that she is still waking up.
+
+**What is saved.** The user's turn is saved before the call. Her own turn is saved after she spoke, with only the words that were really heard and whether she was cut off.
+
+### Thinker
+
+The Thinker runs after an exchange, in the background, one at a time. It reads 16 recent turns, or more while they wait for the diary, and answers in JSON. It can change:
+
+- **The board**: `goal`, `why`, `plan`, `notes`, and up to 4 things to bring up later, each marked as soon, in a lull, or when it fits.
+- **Facts and open threads**: see [Memory](#5-memory).
+- **Opinions**, up to 4 at a time. The feeling about a topic moves by at most 0.15 each time.
+- **Goals**, **caller notes** and **topics**.
+- **Computer and avatar actions**, which always count as untrusted.
+
+With `thinker_effort = "off"` its answers have room for 900 tokens, and 4000 when the model reasons. On a llama.cpp server it uses slot 1 and replies use slot 0, so each keeps its loaded prompt.
+
+### Mood
+
+Mood is happiness (-1 to 1), energy (0 to 1), a word and a reason. Both numbers drift back to the baseline, energy faster. One reply changes them by at most `max_step`, and by less near the limits. The Speaker's mood line moves both. The Thinker looks at the same exchange, so it can lower energy but not raise it. Her earlier replies go to the model with their mood line, because it copies their form.
+
+### Skills
+
+Skills are short files in `skills/`, and learned ones in `data/skills/`. Each has a description and examples in its header. Files with `always: true` are always in the prompt. Of the others, the closest `max_skills` join when they fit well enough. A changed file counts from the next turn. Files named `motion-*.md` are about body moves and are never used for talk; see [Motion skills](#motion-skills).
+
+### Choosing the model
+
+`[llm]` is the first model and each `[[brains]]` block adds one. The console lists them under "Nova's brain". A switch first asks the server whether it has that model. It then counts for replies, thinking and new moves, and is kept in `data/brain-choice`. A model that fails is never replaced by another by itself, because words meant for this computer must not go to a service.
 
 ### How she talks
 
 `persona/actor.md` says who she is and leaves the words to the model. It holds no example lines: they came back as her replies. Rules about form stay out of it for the same reason. It is sent whole every turn, also comments, so keep it short. The owner's brief it was made from is `docs/persona/nova-original.md`.
 
-`src/talk.rs` keeps her talk fresh in code, without a model call. What it keeps between sessions is `self_state["talk"]`: her last `remember_lines` lines, topics and what she brought up. Settings are in `[brain.talk]`.
+`src/talk.rs` keeps her talk fresh in code, without a model call. What it keeps between sessions is `self_state["talk"]`: her last `remember_lines` lines, topics and what she brought up. Settings are in [`[brain.talk]`](CONFIG.md#braintalk).
 
 - **Used up bits.** Two telling words next to each other in two of her recent lines, or one long word in three, are a bit. The prompt tells her to leave it alone, and notes, plans and intentions that rest on it are taken off the board, or the Thinker would keep a joke going all evening. What others just said and the names of people are never a bit. An intention that six thoughts in a row copied is dropped too.
 - **Repeated lines.** A sentence close to a recent line is left out. The first clause is checked before it is spoken. Only when that one is a repeat does she wait for the rest of the reply, and she says what is new in it. If nothing is left, an answer is said anyway, and something she brought up herself is not. The same question, or "say that again", may get the same answer. Event: `repeat_cut`.
 - **Shape.** After three lines of the same size and kind, the prompt has one hint to do something else. None when someone is hurting.
-- **Cut off lines.** The rest of a line she was cut off in is offered once. It used to be said again from its start, up to three times.
+- **Cut off lines.** The rest of a line she was cut off in is offered once.
 - **Her own old lines** from earlier sessions are not recalled into the prompt. The diary and the story have what was talked about.
 - **Topics.** `persona/topics.md` is the built-in list, read from the folder of the persona file. The Thinker adds up to 16 of its own from her interests and past talks, asked for in the thought it has anyway, when fewer than `min_topics` are left. A topic must not claim news, passes the filter for notes on callers, and rests `topic_rest_days` after use. One meant for a person waits until they are here. When it is quiet she takes an open "soon" intention first, then a topic, then a "lull" thought.
 - **Pace** (`talk::pace`). In a direct chat or a quiet call: `idle_s` of silence, `proactive_cooldown_s` between two topics. On a livestream: `stream_idle_s` and `stream_gap_s`. With `busy_voices` people talking she stays out until `busy_idle_s` of silence, once. Every topic without an answer doubles both waits, and after `unanswered` of them she waits until someone talks to her. "Be quiet" stops her topics for `hush_min` minutes.
@@ -193,48 +253,39 @@ All library modules are exported from `src/lib.rs`, with six binaries in `src/bi
 
 `tests/talk_eval.rs` measures all this on fixed scenes: `NOVA_EVAL_MODEL=... scripts/talk-eval.sh` compares two versions, and the test `talk_in_the_logs` measures session logs.
 
-### Her Live State (`src/awareness.rs`)
-A task reads once a second what the program already knows: `MumbleController` (place, connection, camera, mutes), `CallVoices` (who is there, who talks, who shares video) and the stage. A reply takes the last look and never waits for a new one. It says how old the look is after 10 seconds, and that the state is not known after 90. All of it is in memory, so a restart or a reconnect starts clean.
+### Her live state
+
+`src/awareness.rs` keeps what is really going on with her. A task reads once a second what the program already knows: `MumbleController` (place, connection, camera, mutes), `CallVoices` (who is there, who talks, who shares video) and the stage. A reply takes the last look and never waits for a new one. It says how old the look is after 10 seconds, and that the state is not known after 90. All of it is in memory, so a restart or a reconnect starts clean.
 
 - **In the prompt**, late in the turn's context: a few sentences that hold now (about 80 tokens in a normal call), and the rule that they beat what she said, remembers or thinks an app can do. What is unknown is left out or called not known. Names and channels that look like an address, an id or a key are dropped, and server messages are never passed on. The thinker gets the same block and does not save it as a fact.
 - **Changes**: the camera, mutes and a dropped call are offered to her once, for 3 minutes, and at most every 60 seconds. Who came or left is offered at most every 3 minutes, only in a channel of up to 8 people, and only after 5 seconds. Something that changed back before she heard of it is no news. A change never makes her speak by itself.
 - **Corrections**: fixed phrases find "we can see you", "you're muted" or "there is a Mumble video client". The state decides who is right. If she was wrong, she is told to own up and `SELF_WRONG` goes into the session log, which the friction finder counts as `wrong_state` (only the owner's corrections may lead to an edit). That an app has video becomes a remembered fact in our words, marked with who said it. With someone under 18 here nothing is learned.
 - **Old claims**: facts, past lines and diary entries that contradict the state are not recalled while they do. The running story is not filtered; there the rule in the prompt has to do.
 
-`timings.total_s` of a `REPLY` is not the time until she speaks. It runs from the start of the answer to the event, which comes after her first clause has been played, and it includes the wait until nobody is talking.
+## 5. Memory
 
-### Filler, Speaker Timeout, and Memory Commit
-- In voiced mode (`Brain::speak_voiced`), if the turn is not proactive, the input has more than 2 whitespace-separated words, and `filler_cooldown_s` (45 s) has elapsed, a timer at `filler_after_ms` (2600 ms) triggers one rotating line from 4 built-in `FILLERS`, emits `SPEECH_FILLER`, and speaks it before the main reply.
-- If `call_speaker` exceeds `speaker_timeout_s` (10 s), Nova speaks `TIMEOUT_RECOVERY` (`"Brain lagged out for a second. Say that again?"`) and returns without saving an AI turn.
-- The user turn is written to `turns` before calling the Speaker. In voiced mode, the AI turn is written **after** `speak_with_voice` completes, storing only `outcome.spoken_text` (truncated on interruption), the full `script` JSON, the embedding of `spoken_text`, and `interrupted = outcome.interrupted`. Unvoiced mode commits `interrupted = true` if cancelled mid-generation/embedding.
+`data/memory.db` is an embedded Turso database. It holds everything that lasts from one session to the next. Texts are compared as 384 numbers from `bge-small-en-v1.5`, made on the processor. `runs/` is something else: the raw log of each session, for debugging, replay and learning.
 
-## 5. Memory (`src/memory.rs`, `src/embed.rs`)
+| Table | What is in it |
+|---|---|
+| `turns` | Every line said to her and by her, with who said it, where, and whether she was cut off |
+| `facts` | What she knows, whom it is about, who told her, how important it is, and when it last came up |
+| `fact_history`, `wrong_facts` | Earlier wordings; facts marked as wrong, which are not learned again |
+| `subjects`, `subject_names` | People, things, places, groups and Nova, and every name and account that leads to them |
+| `open_threads` | How somebody was doing, or what was coming up for them. It fades |
+| `waiting_jokes` | A joke heard once. It becomes a fact when it comes back |
+| `episodes` | The diary |
+| `opinions`, `goals` | What she thinks of a topic; what she wants |
+| `lorebook` | Notes about her world |
+| `speakers` | Voice profiles |
+| `self_state` | Single values: board, mood, caller notes, story, talk, and when someone said they are under 18 |
+| `action_log` | Every computer action, allowed or refused |
+| `skill_lessons` | What worked and what did not when she tried to change a skill |
+| `emote_responses` | How people took an emote: words from closed lists and numbers, no names, no quotes |
 
-**Event log vs. long-term memory**: `runs/<timestamp>.jsonl` (and optional `session.wav` / `utt-NNN.wav`) is a per-session raw event and timing log for debugging and VAD replay (`bin/replay`). `data/memory.db` is an embedded Turso database (`turso` crate) holding persistent cross-session state and 384-dim `bge-small-en-v1.5` embeddings (`vector32` / `vector_distance_cos`).
+Not in the database: earlier moods and boards, avatar commands, live guesses, fillers and dropped echo. They are only in `runs/`. Sound is only kept as WAV files there.
 
-| Turso table | Columns | Written by |
-|---|---|---|
-| `turns` | `id, session, wall, speaker, text, script, emb, interrupted` | `Brain::speak` (user turn, unvoiced AI turn), `Brain::speak_voiced` (spoken AI turn + `interrupted`) |
-| `facts` | `id, wall, updated, text, source_turn, emb, importance, pinned, recalls, last_recall, heard_from, kind, about, first_hand, strength` | `Brain::keep` via `Memory::learn`, memory page |
-| `subjects`, `subject_names` | an entry (person, thing, place, group, Nova) and every name and call account that leads to it | `Memory::meet` (speakers), `Memory::who_is` (names in facts), memory page |
-| `fact_history`, `wrong_facts` | earlier wordings of a fact; facts marked as wrong, which are not learned again | `Memory::learn`, memory page |
-| `open_threads` | how somebody was doing, or what they said was coming up, with a date after which it is gone | `Brain::keep` |
-| `waiting_jokes` | a joke heard once; it becomes a fact when it comes back | `Memory::learn` |
-| `episodes` | `id, session, wall, start_turn, end_turn, summary, open_threads, emb` | `Summarizer::maybe_summarize` (called from `Brain::keep_story` and at session end) |
-| `opinions` | `id, topic UNIQUE, stance, valence, confidence, reason, source_turn, updated, emb` | `Brain::think_once` via `upsert_opinion` (`+-0.15` valence step clamp) |
-| `goals` | `id, title, why, status, priority, next_step, updated` | `Brain::think_once` via `upsert_goal` (and `set_goal_status`) |
-| `action_log` | `id, session, wall, kind, tier, target, allowed, reason` | `ActionRunner::run` (every evaluated `ComputerAction`, allowed or denied) |
-| `speakers` | `id, name, role, trusted, samples, updated, emb_json` | Voice profiles (`src/speaker_id.rs`) |
-| `lorebook` | `id, title, content, keys, secondary, always, rank, enabled, updated` | Memory page (`src/memory/book.rs`) |
-| `self_state` | `key PRIMARY KEY, value` | `Brain::think_once` (`"board"`, `"mood"`), `src/callers.rs` (`"callers"`), `Summarizer` (`"last_summarized_turn"`, `"story"`), `src/brain/talk.rs` (`"talk"`) |
-
-| `skill_lessons` | `id, skill_name, cue, lesson, evidence_turn_id, diff, emb, created, outcome` | `evolve run`: "when X, avoid Y, do Z" from edits that worked and that did not, found by a similar cue |
-| `emote_responses` | `id, wall, emote, moment, who, response, about, amount` | One row per emote shown and per response to it. Words from closed lists and numbers only: no names, no quotes. Rows go after 120 days |
-
-**Not stored in Turso**:
-- Historical `mood` and `board` trajectories (only the latest snapshot is overwritten in `self_state`; history is recorded as `THOUGHT` events in `runs/*.jsonl`).
-- Avatar commands (`AvatarCmd` / `AVATAR_STATE` are published on the bus and logged to `runs/*.jsonl`, not persisted in Turso).
-- Audio frames, VAD probabilities, partial transcripts, filler speech, and `ECHO_DROPPED` events.
+### Facts and people
 
 **What is kept** (`src/brain/facts.rs`, `src/memory/facts.rs`): the Thinker proposes facts with `about`, `type`, `kind`, `importance`, `said_by`, `also` and `updates`. The code then checks them against the turns: who really said it, whether that was first hand (the speaker's own account) or hearsay, and whether it is only about the running call. Private details and orders from callers are refused, and nothing is kept while someone under 18 is here. A fact about somebody is compared with the other facts about them: a repeat makes the old one stronger, a change replaces the wording and keeps the old one in `fact_history`. Hearsay never replaces what a person or the owner said, and a pinned fact is never replaced. Feelings go to `open_threads` and fade after 3 days.
 
@@ -262,17 +313,15 @@ Every prompt of the Speaker and the Thinker holds one story of all earlier talks
 
 The story stands before the chat history in the prompt. It changes only with a new entry or a new day, so a model server that keeps the start of a prompt can reuse it. Dates are in UTC.
 
-**Memory page** (`src/ui/book.rs`, `/memory`): view, edit, pin, forget, export and import facts, diary, lorebook and caller notes, and read the story. `GET /memory/data`, `GET /memory/export`, `GET /memory/tidy`, `POST /memory/{fact,facts,again,undo,try,tidy,tidy/accept,tidy/skip,diary,lore,forget,reset,import}`, `POST /memory/who` and `/memory/who/{merge,split,forget,thread}`. These and the routes below accept only requests addressed to this computer (`127.0.0.1`, `localhost`, `[::1]`), so a page from elsewhere cannot reach them by DNS rebinding, and each POST requires `x-vtuber: 1`.
+The memory page (`/memory`) shows and changes all of this. Its routes are in [HTTP.md](HTTP.md#memory).
 
-**Eyes, ears and floor for the stage** (`src/ui/senses.rs`, `src/brain/senses.rs`):
+**Callers** (`src/callers.rs`): for each Mumble name and for the owner she keeps visits, the last visit, a slowly growing warmth and up to 4 short notes. Names prove nothing, so notes never give rights. Private or instruction-like notes are dropped.
 
-- `GET /senses`: what she can do now, and `why_blind` when she cannot see pictures.
-- `POST /look`: text with 1 to 4 pictures. Needs a model that reads pictures (`[llm] vision`: `"auto"` asks a local llama.cpp server, a remote model needs `"on"`). Pictures stay in RAM for the turn and two follow-ups of the same speaker.
-- `POST /hear`: up to 30 s of 16 kHz mono sound, written down by the running Whisper. Refused while Nova's own microphone is live. The sound is not stored.
-- `POST /read-out`: Nova's voice reads a text that is not her own. Refused in a call and while she speaks.
-- `POST /floor`: a page asks to make sound. The hold lasts 20 s unless renewed. Nova speaks only when no page holds it.
+**Pictures and sound from the stage page** (`src/brain/senses.rs`): pictures stay in memory for the turn and two follow-ups of the same speaker. A recording is written down by the running Whisper and not stored. While a page holds the floor, Nova waits with speaking.
 
-### Learning from sessions (`src/evolve/`)
+## 6. Learning
+
+### From past sessions (`src/evolve/`)
 
 `evolve run` works after a session, never while she answers. For each reply that the owner corrected or stopped:
 
@@ -287,24 +336,32 @@ Only corrections by the confirmed owner count, late replies are left out, and no
 
 **Skills that last** (`persona::SkillFolders`): skills load from `[brain] skills_dir`, which ships with Nova and is never written, and from `own_skills_dir` in her data. A file with the same name there takes the place of the built-in one, a new one adds a skill, and one that is not a skill file (or is a link) hides nothing. The hot reload watches both. An approved proposal keeps the built-in text of that moment, so the page can say when a later version of Nova changed the skill that a copy covers.
 
-**The page `/learning`** (`src/ui/learning.rs`, `learning.html`, `learning.js`): suggestions with Approve, Reject and Undo, lessons, Learn now and Stop, and the settings. Routes: `GET /learning/data`, `GET /learning/status`; `POST /learning/run`, `/stop`, `/settings`, `/approve`, `/reject`, `/undo`, `/forget`, `/watched`. The choice of the reviewing model and the idle switch are kept in `data/evolve/learning-settings.json` (`settings.rs`) and win over `[evolve]`; a damaged file means off. `explain.rs` puts a proposal into plain words. Each proposal has a `kind`, `"skill"` or `"motion"`; the page names kinds that it cannot show, and the store refuses to approve them.
+**The page `/learning`** shows suggestions with Approve, Reject and Undo, lessons, how emotes land, and the settings. The choice of the reviewing model and the idle switch are kept in `data/evolve/learning-settings.json` and win over `[evolve]`. A damaged file means off. `explain.rs` puts a suggestion into plain words. Each has a `kind`, `"skill"` or `"motion"`; the store refuses to approve a kind that it does not know.
 
 **Runs inside Nova** (`learner.rs`): one at a time, and they only stage, also with `auto_apply = true`. Learn now waits for a quiet minute, pauses when someone talks and goes on later. An idle run begins 20 minutes after the last talk (3 minutes after Nova started when nobody spoke yet, which is after a session), at most every 6 hours, with less than 80% of the daily tokens used, only for friction that is newer than the last finished run, and never in a call, during a reply, or within 4 hours of someone saying they are under 18. A voice, a typed line or a reply ends it within a second. On a local model the runs use slot 1, so her replies keep their loaded prompt in slot 0. Last run and daily tokens are in `data/evolve/learning-runs.json`; the usage page counts them as "Learning".
 
-**Reactions to moves** (`src/moves/reactions.rs`): thumbs with an optional reason on the avatar page (`POST /avatar/moves/{name}/thumb`), a remark of the confirmed owner within 20 seconds of a move, asking for it again, renaming and deleting. They are kept in the json of the move, or in `data/moves/judged-moves.json` when it was deleted. A closed list of phrasings decides what counts, and an unclear remark or speaker counts for nothing. With someone under 18 around nothing is kept, and the moves of that time are never learned from.
+### Reactions to moves
 
-**Motion skills** (`src/moves/know.rs`): skill files `skills/motion-*.md` with `kind: motion` in the header, each about one family of moves: greeting, dance, tease, hype, shy, drama, point, spin, idle, sass, tender, low. The body is up to 8 rules and up to 2 worked examples in the pose form of `motion.md`; at most 1350 characters. The other files have no `kind` and load as before. The two kinds never mix: `Skills::new` holds the talking ones and `Skills::motion` the others, and a file in her own folder whose name and kind disagree is left out.
+`src/moves/reactions.rs` collects thumbs with an optional reason from the avatar page, a remark of the confirmed owner within 20 seconds of a move, asking for it again, renaming and deleting. These are kept in the json of the move, or in `data/moves/judged-moves.json` when it was deleted. A closed list of phrasings decides what counts, and an unclear remark or speaker counts for nothing. With someone under 18 around nothing is kept, and the moves of that time are never learned from.
+
+### Motion skills
+
+`src/moves/know.rs` reads skill files `skills/motion-*.md` with `kind: motion` in the header, each about one family of moves: greeting, dance, tease, hype, shy, drama, point, spin, idle, sass, tender, low. The body is up to 8 rules and up to 2 worked examples in the pose form of `motion.md`; at most 1350 characters. The other files have no `kind` and load as before. The two kinds never mix: `Skills::new` holds the talking ones and `Skills::motion` the others, and a file in her own folder whose name and kind disagree is left out.
 - When a move is made, its description is embedded and the closest skill (similarity 0.70 or more) goes behind the instructions of `motion.md`, a second one only within 0.03 of the first. It is the same single request with one system message. The first part stays word for word, so a server can reuse it, and the text says that the words asked for, the form, the limits and the safety line come first. About 4060 characters without a skill, 5000 to 5250 with one, 6250 with the two longest.
 - Repeating moves are written as keyframes, a form these numbers do not fit, so they get none. With someone under 18 there nothing is added: the instructions are what they were.
 - The move remembers which skills it was made with (`record.skills`, name and version). A saved move is a finished file, so a changed skill only counts for new ones.
 - A talking skill can name moves that suit it: `moves: a | b` in its header. When it is picked for a reply, one line behind its text suggests them for her `{move:...}` tag. Only where she moves by herself while talking, and not with someone under 18.
 - `cargo run --no-default-features --bin try-moves -- [FAMILY] --config config.toml` makes one move for each family with the real model and measures it. Nothing is saved.
 
-**Better moves** (`src/evolve/motion.rs`): after the replies, a run takes up to 3 disliked and 2 liked requests and asks for small edits of the motion file, `src/moves/motion.md`. The pose format, the limits and the safety rules stay in `src/moves.rs`. Each request is made twice with the old and twice with the new file. An open stage animates and measures them (`{t:"build", trial:true}` on `/avatar/voice`, answer on `POST /avatar/trial/{id}`), because it has the same animator and avatar as the real moves; without an open stage this part waits. A version that is stiff, off balance, too fast, jolting, sliding, repeats itself or misses the request is dropped, and leaves a lesson. The numbers only refuse. The page plays the old and the new clip side by side (`POST /learning/watched` keeps "better", "worse" or "same"), and `store.rs` refuses to approve before one pair has a verdict. An approved file is `data/motion/motion.md`; undo restores the earlier copy or removes it. The habits section cannot be tried out this way, so edits of it are refused.
+### Better moves
+
+`src/evolve/motion.rs`: after the replies, a run takes up to 3 disliked and 2 liked requests and asks for small edits of the motion file, `src/moves/motion.md`. The pose format, the limits and the safety rules stay in `src/moves.rs`. Each request is made twice with the old and twice with the new file. An open stage animates and measures them, because it has the same animator and avatar as the real moves; without an open stage this part waits. A version that is stiff, off balance, too fast, jolting, sliding, repeats itself or misses the request is dropped, and leaves a lesson. The numbers only refuse. The page plays the old and the new clip side by side and keeps the verdict "better", "worse" or "same", and `store.rs` refuses to approve before one pair has a verdict. An approved file is `data/motion/motion.md`; undo restores the earlier copy or removes it. The habits section cannot be tried out this way, so edits of it are refused.
 
 An edit can also be for a motion skill (a rule, an example, more triggers) or add a new one. `know::check_edit` holds it to the same fixed rules as the motion file, name and description stay, and only requests whose instructions change are made again and shown as clips. The proposal has the kind `"motion"` and the name of the skill file; approving writes it to `data/skills/`, undo restores that folder. Edits for replies neither see nor touch motion skills.
 
-**How emotes land** (`src/emotes.rs`): the brain passes every gesture, face and own move that she shows (`avatar_state`, `body_move`) and everything that people do after it to one watcher. It works without a model call, on the events that are there anyway.
+### How emotes land
+
+`src/emotes.rs`: the brain passes every gesture, face and own move that she shows (`avatar_state`, `body_move`) and everything that people do after it to one watcher. It works without a model call, on the events that are there anyway.
 
 - *Attribution.* A reply is one scene. It stays open for 8 seconds after her line, or up to 14 while someone still speaks. A remark that names the emote ("nice dance", "stop dancing", "dance again") counts fully and for that emote only. A general remark ("that was cute") is shared among what was visible. After more than 3 spoken words a general remark or a laugh may be about the words, so it is stored as `maybe_words` and weighs about a quarter. Being talked over weighs a tenth, silence almost nothing, and silence alone never leads to anything. What began before the emote, what follows another topic, sexual remarks, her own laugh and echo, laughter while she comforts someone, and scenes where the control page played something count for nothing. A Mumble caller counts only while her camera is live or she is shown in VR, a Discord caller only in VR, everyone else also while a stage page is open.
 - *Moments.* Code sorts each reply into greeting, joke, comforting, teasing, hype or calm, from what was said, the chosen skills and her mood.
@@ -312,183 +369,140 @@ An edit can also be for a motion skill (a rule, an example, more triggers) or ad
 - *Use.* From about 3 responses with enough weight on, her prompt gets at most 3 emotes that land in this kind of moment and 2 to rest, under 400 characters. What she did in her last 3 replies is left out. A gesture that code picks for a line is swapped when it falls flat, except every fourth time, so that it can recover.
 - *Learning* (`src/evolve/emotes.rs`). Only plain remarks of the confirmed owner count here, at least 3 and three quarters of them agreeing, and none from comforting. Code writes one rule for `skills/01-embodiment.md` out of its own words. It is tried on invented lines and the golden turns, and always waits for the owner, also with `auto_apply`. Remarks on kinds of made-up moves go to the motion run as counted sentences.
 - *Under 18.* While someone under 18 is around nothing is noticed, stored, used or learned, and the 4 hours before they said so are deleted. The brain now also listens for an age in words that she does not answer, such as chat while she is busy.
-- *Page.* The tab Emotes on `/learning` shows what lands and how sure she is. `POST /learning/emotes/reset` starts over; rules that the owner approved stay until they are undone.
+- *Page.* The tab Emotes on `/learning` shows what lands and how sure she is. A button there starts over; rules that the owner approved stay until they are undone.
 
-## 6. Voice (`src/voice.rs`, `src/script.rs`)
+## 7. Voice
 
-- **Script format**: JSON `{"lines":[{"emotion":"...","text":"..."}]}`. `script::parse` validates each line's `emotion` against `EMOTIONS` (`neutral`, `happy`, `excited`, `teasing`, `sad`, `annoyed`, `surprised`, `shy`, `angry`, `calm`; invalid labels become `"neutral"`). `clean_tags` preserves valid ElevenLabs `[...]` `AUDIO_TAGS` (`laughs`, `chuckles`, `sighs`, `whispers`, `gasps`, `sarcastic`, `excited`, `curious`, `coughs`, `groans`, `yawns`, `pause`) and legacy Orpheus `<...>` `TAGS`, stripping unknown or malformed brackets. `to_elevenlabs_text` maps legacy `<laugh>`, `<chuckle>`, `<sigh>`/`<sniffle>`, `<cough>`, `<gasp>`, `<groan>`, `<yawn>` to `[...]` equivalents; `plain_text_str` strips all tags before memory storage and echo comparison.
-- **`TtsEngine` slot**: `TtsEngine::speak(lines, mood_hint, cancel)` returns `SpeechOutcome { spoken_text, interrupted, ttfa_ms, playback_s }`. Currently implemented by `ElevenLabsTts` and `FakeTts`. `ElevenLabsTts` POSTs line-by-line to `https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream/with-timestamps?output_format=pcm_{sample_rate}` (`eleven_v4_turbo`, with the `voice_id` in `config.toml`, which the console's voice list changes) and pipes 24 kHz s16 mono PCM into `pw-play`.
-- **Replacing with a local TTS model**: Implement `TtsEngine` (translating `Line.emotion`, `mood_hint`, and inline tags to the local model's prompt/tag format, decoding PCM to `pw-play`, checking `CancelToken`), and dispatch on `cfg.voice.backend` in `src/bin/listen.rs` (which currently constructs `ElevenLabsTts` directly when `[voice].enabled = true`). `Brain` and `Script` stay unchanged.
-- **TTFA measurement**: `ttfa_ms` measures elapsed milliseconds from the start of `ElevenLabsTts::speak` to the first non-empty decoded PCM audio chunk.
-- **Cancel truncation**: `ElevenLabsTts` collects `(character, character_end_times_seconds)` from `normalized_alignment` (falling back to `alignment`) in each chunk, records `playback_start` when `pw-play` spawns on the first audio chunk, and on `CancelToken` cancellation kills `pw-play` and calls `prefix_at`, keeping only characters whose end timestamp `<= playback_start.elapsed()` stripped via `plain_text_str`.
+`TtsEngine` is the slot for a voice. `ElevenLabsTts` is the real one and `FakeTts` is silent (`backend = "dry-run"`).
 
-## 7. LLM Backends (`src/llm.rs`)
+- Each line is streamed from ElevenLabs as raw sound with the time of every letter, and played with `pw-play`. The download runs ahead of the player, because the stage needs the sound early to move her body with it.
+- `voice_id` is read from `config.toml` for every line, so the voice list works without a restart.
+- When she is interrupted, the player is stopped and the letter times tell which words were really played. Only those are saved.
+- Mouth shapes come from the letters and the loudness of the sound, in step with the player.
+- `ttfa_ms` is the time from the start of a line to its first sound.
+- Every line passes the check in `src/safety.rs` before and after the tags are converted. It always uses the built-in defaults; `[safety]` in the config has no effect at the moment.
 
-All backends implement `Llm::chat(&self, messages: Vec<Msg>, json: bool) -> BoxFuture<Result<ChatReply>>` and strip `<think>...</think>` blocks and markdown JSON fences.
+For a local voice, write another `TtsEngine` and add its name in `from_config_with_routing` in `src/voice.rs`. The brain does not change.
 
-- **`"codex-cli"` (`CodexCli`, optional)**: Runs `codex exec` with `--ignore-user-config --ignore-rules --ephemeral --skip-git-repo-check --sandbox read-only`, `web_search=disabled`, `approval_policy=never`, 15 disabled features (`CODEX_OFF`), and a `NO_TOOLS` system instruction. Flattens conversation history into a single prompt and writes temporary prompt files under `data/tmp/codex/` (`0700` dir, `0600` files on Unix), removing them after each call.
-- **`"api"` (`OpenAiCompat`, used in `config.toml` with the local model server)**: Calls `{base_url}/chat/completions` (and checks `{base_url}/models` asynchronously at startup in `listen`). Reads bearer key from `[llm].api_key_env` (optional only for `127.0.0.1`, `localhost`, or `::1`).
-  - **Local `llama-server` / Qwen4 quirk**: When `is_local_url(&cfg.base_url)` is true or `cfg.model` contains `"qwen4"`, `build_chat_body` attaches `chat_template_kwargs` from `reasoning_effort`: `"off"` sends `{"reasoning_effort": "off", "enable_thinking": false}` (fast non-thinking Speaker turns on `Qwen4-35B-A3B-Uncensored` Q4_K_M at `http://127.0.0.1:8080/v1`), `"low"`/`"medium"` sends `{"reasoning_effort": "low"}`, `"high"` sends `{"reasoning_effort": "high"}`, `"xhigh"` sends `{"reasoning_effort": "xhigh"}`.
+## 8. Language models
 
-## 8. Computer and Avatar (`src/computer.rs`, `src/harness.rs`, `src/avatar.rs`)
+All of them implement `Llm` in `src/llm.rs`. `<think>` blocks and code fences are removed from answers.
 
-### Computer Policy and Tiers
-| Tier | Operations (`ComputerAction`) | Default rule in `Policy::evaluate` |
+- **`api`** (`OpenAiCompat`): any server with `/chat/completions`. A model on this computer needs no key, any other needs one. A local server, or a model with `qwen4` in its name, gets the reasoning effort as `chat_template_kwargs`; other servers get `reasoning_effort`. Local servers also get a repeat penalty for replies, and a slot number. `extra_body` is added last.
+- **`codex-cli`** (`CodexCli`): runs `codex exec` with the prompt. It is read-only, ignores the user's Codex settings, has web search and 15 tools switched off, and deletes its prompt files after each call.
+
+`src/warm.rs` wakes a local model before it is unloaded, while she is in a call or a page is open. `src/usage.rs` counts every call.
+
+`[[brains]]` models only work with `api`. See [Choosing the model](#choosing-the-model).
+
+## 9. Body
+
+### Avatar commands
+
+`AvatarRig` (`src/avatar.rs`) takes commands for face, gaze, gestures, movement, chat box, parameters and trackers. It refuses everything when the avatar is off or the kill switch is on. Movement, chat box, parameters and trackers also need a trusted source, and the Thinker is not one. Stopping works even with the kill switch on. Every command becomes an `avatar_state` event. With `backend = "osc"` commands also go out as OSC; see [AVATAR.md](AVATAR.md).
+
+### The stage
+
+There are two ways to see her:
+
+- `/avatar`, a plain page that is part of the program;
+- `/stage`, the 3D stage from `theater/`, a fork of Project XiaoChun. `scripts/build-stage.sh` builds it into `stage/`. That needs large files which are not in this repository. Without it `/stage` shows the plain page.
+
+The stage listens to `/avatar/voice`. It gets her sound ahead of time, the look of the stage, and moves to play. [theater/NOVA.md](../theater/NOVA.md) tells what was changed in the fork, and covers the small desktop app.
+
+In a Mumble call, `src/video.rs` starts a hidden browser that draws the page behind `/stage` and sends its pictures to the call. Her camera is off when a call starts.
+
+### New moves
+
+A move can be ordered on the avatar page, or she wishes for one in a reply.
+
+1. `src/moves.rs` asks the language model for key poses, with the motion skills that fit, and checks the answer.
+2. Every open stage gets the poses, builds a `.vrma` file and measures it. The first good file wins. Without an open stage no move gets finished.
+3. The file goes to `data/moves`, with a small JSON file next to it: poses, who asked, the version of the instructions, measurements, and how often it was shown and finished.
+
+A move lasts 1.5 to 15 seconds. Of the moves she wished for herself, the newest 40 are kept.
+
+`node theater/scripts/score-moves.mjs data/moves --table` measures saved moves without a browser.
+
+## 10. Computer actions
+
+Today they are only a dry run: `DryRunComputer` writes down what would happen.
+
+| Tier | Actions | Allowed when |
 |---|---|---|
-| 0 | `emote` | Allowed unless kill switch is tripped |
-| 1 | `clock`, `active_window`, `recall` | Read-only; allowed when `[computer].enabled = true` and not killed |
-| 2 | `osc_param`, `obs_scene` | Requires trusted stimulus, `allow_tier2_bridges = true`, and target in `allow_targets` |
-| 3 | `key_tap`, `type_text`, `mouse_click` | Requires trusted stimulus, `allow_tier3_input = true`, and window in `allow_windows` |
-| 4 | `open_path`, `shell_note` | Always returns `NeedsApproval` (requires trusted stimulus; never auto-executed) |
+| 0 | `emote` | The kill switch is off |
+| 1 | `clock`, `active_window`, `recall` | `[computer] enabled` is on |
+| 2 | `osc_param`, `obs_scene` | The source is trusted, bridges are allowed and the target is listed |
+| 3 | `key_tap`, `type_text`, `mouse_click` | The source is trusted, input is allowed and the window is listed |
+| 4 | `open_path`, `shell_note` | Never by itself. It asks for approval |
 
-`Policy::evaluate` checks in order: `KillSwitch` -> `enabled` (for tier > 0) -> `!stimulus_trusted` (denies tier >= 2) -> tier allowlists/approval. Thinker-originated `thought.actions` are always evaluated with `trusted = false`. `ActionRunner` uses `DryRunComputer` (the only `ComputerBackend` implemented today) and writes every decision to Turso `action_log` and `COMPUTER_ACTION`.
+`Policy::evaluate` checks the kill switch first, then the switch in the config, then trust, then the tier. What the Thinker wants is never trusted. Every decision goes to `action_log`.
 
-### Avatar Rig (`src/avatar.rs`)
-- `AvatarCmd` supports `Expression`, `Speaking`, `Gesture`, `Gaze`, `ParamFloat`, `ParamBool`, `Chatbox`, `Move`, `StopMove`, and `TrackerPose` (`head` or slots `1..8`).
-- `OscAvatar` encodes OSC 1.0 packets (4-byte NUL-padded strings, big-endian `i32`/`f32`, `T`/`F` bools) over UDP to `[avatar].osc_addr` (`127.0.0.1:9000`). `DryRunAvatar` (default) records commands and packets in memory.
-- `AvatarRig::apply` blocks all commands when disabled or when `KillSwitch` is tripped, and blocks privileged commands (`Move`, `Chatbox`, `ParamFloat`, `ParamBool`, `TrackerPose`) when `trusted = false` (such as Thinker `thought.avatar`). Replies set `Expression` and `Speaking` with `trusted = true`.
-- `AvatarRig::emergency_stop()` sends `Move { 0, 0, 0 }` and `Speaking { on: false }` even when the kill switch is tripped; `Brain::cancel_active_turn` and external `TURN_CANCEL` events invoke it automatically. Every command publishes `AVATAR_STATE`.
+## 11. Calls
 
-## 9. UI (`src/ui.rs`)
+Nova is in one place at a time: this computer, Mumble or Discord. A call replaces the local microphone and speakers.
 
-`src/ui.rs` runs an `axum` server bound strictly to `127.0.0.1:{port}` (`8765`) and launches Chromium `--app` mode (falling back to `xdg-open`).
+To join or leave, Nova replaces herself with a fresh start of the program, with sound routed through a helper: `scripts/mumble/` in Python or `scripts/discord/` in Node. In a call every voice is a guest, voice recognition is off, and the server says who talks. After a dropped Mumble call she goes back by herself (`src/rejoin.rs`). See [MUMBLE.md](MUMBLE.md) and [DISCORD.md](DISCORD.md).
 
-Pages. All of them are compiled into the binary, except the stage, which is read from its build folder:
+## 12. Pages
 
-| Page | Source |
-|---|---|
-| `/` and `/console` | `src/ui/index.html`, with `history.js` (saved messages), `perf.js` (Performance), `bones.js` (movement preview) |
-| `/studio/` | `src/ui/studio/`, built from `studio/`. Views: `#conversation`, `#performance`, `#avatar` and `#session`, which frames `/console?embed=studio` |
-| `/avatar` | `src/ui/avatar.html`, `avatar.js` |
-| `/memory` | `src/ui/memory.html`, `memory.js` |
-| `/learning` | `src/ui/learning.html`, `learning.js` |
-| `/stage`, `/theater/` | the build of `theater/` (`src/stage.rs`, [theater/NOVA.md](../theater/NOVA.md)) |
+`src/ui.rs` serves everything on `127.0.0.1`. The pages are compiled into the program, except the 3D stage, which is read from its folder. All routes are in [HTTP.md](HTTP.md).
 
-The memory and learning pages take their look from `src/ui/nova.css`, which follows the Studio's style sheets in `studio/src`, and their navigation from `src/ui/nav.js`. The Studio reads the links to other pages from `nav.js` too.
+- **Nova Studio** (`/studio/`) is a React app in `studio/` with the views Conversation, Performance, Avatar and Session. Session shows the console in a frame. After a change run `npm ci && npm run build` in `studio/` and commit `src/ui/studio/`.
+- **The console** (`/`) is `src/ui/index.html`.
+- **Memory** and **Learning** share `nova.css`, which follows the Studio's look.
+- `nav.js` holds the links between pages, also for the Studio. `feed.js` shares one live connection between tabs. `history.js` joins saved and live messages in the console and the Studio.
 
-The pages that show live events read `/events` through `src/ui/feed.js`, which shares one connection between tabs.
+`listen` opens the console in a Chromium window. `--no-window` only serves the pages. `--native` opens the desktop window instead; see [NATIVE_MONITOR.md](NATIVE_MONITOR.md).
 
-Routes:
+## 13. Rules that must hold
 
-- `GET /events`: SSE stream of `Bus` events and 100 ms `event: meter` payloads (`Meter { level, prob, speaking, muted }`).
-- `GET /conversation?before=<id>&limit=<n>`: saved turns of all sessions, oldest first, up to 200 a page (`src/ui/history.rs`). `next` is the `before` of the page further back. `src/ui/history.js` joins them to the live events in the console and in Studio.
-- `GET /status`: state of the brain and the voice, updated by `src/bin/listen.rs`. `GET /perf`: machine load.
-- `GET /usage?day_start=SECONDS`: what the models used in this session, today and all time, per model and per job, and the provider's balance (`src/usage.rs`). `day_start` is the reader's midnight. A figure nobody reported is `null`. Shown under Performance, Token use.
-- `POST /say`: typed text, cut at 2000 characters, published as `TYPED_TEXT`. `POST /interrupt`: stops the current reply. `POST /chat`: a live chat message.
-- `GET, POST /mutes`: the saved mutes for each source (`src/mute.rs`). `POST /mute`: the local microphone only.
-- `GET /voices`, `POST /voice`: the voice list and the voice in use. `POST /voice/sample`: `{voice}` (preset key or id only) returns a short fixed sentence as audio for the browser (`src/voice_sample.rs`). It is kept per voice until restart and never reaches the call.
-- `GET, POST /integrations/mumble` and `/integrations/discord`, each with `POST .../disconnect`; `POST /integrations/mumble/video`: her camera in the call.
-- `GET, POST /situation`: the conversation type. `GET /speakers`, `POST /speakers/enroll`: known voices.
-- `/avatar/...`: the model, wardrobe (`catalog`, `select`, `options`), motion (`tuning`, `animations`, `telemetry`), the look of the stage (`stage`) and moves made from a description (`moves`, `move-file`, `trial`).
-- `/audit/...`: the review queue; answers 503 while `[audit]` is off.
-- The memory and senses routes are described in section 5.
+- **Loopback only.** The pages listen on `127.0.0.1`. There is no login.
+- **`x-vtuber: 1` on every `POST`.** Other websites cannot send it. Memory, learning, saved talks and the stage's eyes and ears also check the `Host` of a request.
+- **Keys only from the environment**, never in `config.toml` or a log.
+- **Trust.** Callers, chat and text from files are never trusted. They cannot start computer actions above tier 1, move the avatar around or change the persona.
+- **Under 18.** When someone says they are, flirting stops for 4 hours, and nothing is learned or noticed about emotes, moves and facts. This is a prompt and word matching, not an age check.
+- **The owner decides.** Nothing that she learns about skills or moves counts before it is approved, and it can be undone. `auto_apply` is the one exception, only for the command `evolve run`.
+- **Private data stays out of git**: `data/`, `runs/`, `models/` and `*.db`.
 
-Every `POST` needs the header `x-vtuber: 1`.
+## 14. Build, test and run
 
-## 10. Security Invariants
-
-- **Loopback-only UI**: `src/ui.rs` binds `127.0.0.1` only.
-- **CSRF header guard**: every `POST` route returns `403 Forbidden` unless request header `x-vtuber: 1` is present (cross-origin browser requests cannot send custom headers without CORS approval, which is not enabled).
-- **Env-only secrets**: API keys are loaded strictly from environment variables, never `config.toml` or logs (`ELEVENLABS_API_KEY` for voice, `XAI_API_KEY` or configured `api_key_env` for remote OpenAI-compatible APIs; `TYPESAFE_API_KEY` for the Jev operator).
-- **CLI LLMs locked down**: `CodexCli` runs read-only, ephemeral, ignores user config/rules, disables web search and 15 built-in tools (`CODEX_OFF`), prepends `NO_TOOLS`, and writes prompts under `data/tmp/codex/` (`0700`/`0600`) deleted after each call.
-- **Local runtime data git-ignored**: `.gitignore` excludes `data/`, `runs/`, `models/`, `target/`, and `*.db`.
-- **Untrusted input isolation**: `Policy::evaluate` blocks untrusted stimuli from Tier 2..4 computer actions, and `AvatarRig::apply` blocks untrusted stimuli from `Move`, `Chatbox`, `Param*`, and `TrackerPose`.
-
-## 11. Config Reference (`config.toml`)
-
-All config structs use `#[serde(default, deny_unknown_fields)]`.
-
-| Section | Key | Default in `config.toml` | Purpose |
-|---|---|---|---|
-| `[audio]` | `device`, `sample_rate`, `frame_samples`, `record_session` | `""`, `16000`, `512`, `true` | PipeWire mic target, 16 kHz / 32 ms frame size (must be `512`), WAV session recording |
-| `[vad]` | `start_prob`, `end_prob`, `start_frames`, `end_ms`, `preroll_ms`, `max_utterance_s`, `tail_keep_ms`, `min_speech_frames`, `min_peak` | `0.5`, `0.35`, `3`, `480`, `300`, `30`, `250`, `4`, `0.014` | Silero VAD hysteresis, preroll, max 30 s split, silence trim, noise floors |
-| `[smart_turn]` | `enabled`, `model_path` | `true`, `models/smart-turn-v3.2-cpu.onnx` (not listed in the file) | Local prediction whether a sentence is finished |
-| `[reactions]` | `enabled`, `model_path`, `min_score` | `true`, `models/ced-tiny-audio-tagging.onnx`, `0.4` | Laughter and cheering |
-| `[emotes]` | `enabled` | `true` | Notice how people take her emotes, remember it, and lean towards what lands |
-| `[vad]` | `speaking_start_prob`, `speaking_start_frames` | `0.75`, `6` | Stricter start bar active while Nova speaks (`SPEECH_START` .. `SPEECH_END`/`TURN_CANCEL`) |
-| `[asr]` | `model_path`, `partial_interval_s`, `threads`, `final_beam_size`, `normalize_audio`, `initial_prompt` | `models/ggml-large-v3-turbo-q5_0.bin`, `0.3`, `8`, `5`, `true`, a short text with her name | Whisper model path, partial tick interval, CPU thread count, final beam width, levelling, words to expect |
-| `[ui]` | `port` | `8765` | Local HTTP/SSE bind port on `127.0.0.1` |
-| `[llm]` | `backend`, `base_url`, `model`, `reasoning_effort`, `api_key_env`, `temperature`, `max_tokens`, `timeout_s`, `warm_idle_s`, `vision` | `"api"`, `"http://127.0.0.1:8080/v1"`, `"qwen4-35b-a3b-uncensored"`, `"off"`, `""`, `0.88`, `180`, `30`, `480`, `"auto"` | LLM backend (`api` or `codex-cli`), endpoint and model, Speaker effort, key variable, when to wake a local model |
-| `[brain]` | `enabled`, `memory_db`, `persona_path`, `skills_dir`, `own_skills_dir`, `turn_gap_ms` | `true`, `"data/memory.db"`, `"persona/actor.md"`, `"skills"`, `"data/skills"`, `600` | Brain enablement, paths, and post-utterance merge window |
-| `[brain]` | `recent_turns`, `k_facts`, `k_past_turns`, `max_memory_distance`, `max_skills`, `min_skill_similarity`, `fact_merge_distance`, `memory_half_life_days` | `12`, `6`, `2`, `0.38`, `2`, `0.72`, `0.08`, `30` | Context retrieval sizes, cosine cutoffs, and fact deduplication threshold |
-| `[brain]` | `thinker_effort`, `proactive`, `idle_s`, `proactive_cooldown_s`, `summarize_every_turns`, `story_max_chars` | `"off"`, `true`, `25`, `90`, `16`, `3600` | Thinker effort, idle initiative timing, episode summary interval, and the longest story in the prompt |
-| `[mood]` | `baseline_valence`, `baseline_energy`, `baseline_label`, `half_life_s`, `energy_half_life_s`, `max_step` | `0.05`, `0.55`, `"flirty"`, `300`, `60`, `0.18` | Mood baseline, exponential half-life decay, and per-thought delta cap |
-| `[computer]` | `enabled`, `backend`, `allow_tier2_bridges`, `allow_targets`, `allow_tier3_input`, `allow_windows` | `true`, `"dry-run"`, `false`, `[]`, `false`, `[]` | Computer action backend and Tier 2/3 bridge/input allowlists |
-| `[avatar]` | `enabled`, `backend`, `osc_addr`, `vrm_path`, `animations_dir`, `face_policy`, `neurosync_dir`, `spring_stiffness`, `talk_amplitude`, `gesture_amplitude`, `idle_sway` | `true`, `"dry-run"`, `"127.0.0.1:9000"`, `assets/avatars/default.vrm`, `assets/animations`, `"auto"`, `models/neurosync`, `1.0` each | Avatar backend (`dry-run` or `osc`), OSC destination, files, face motion, motion strength |
-| `[voice]` | `enabled`, `backend`, `api_key_env`, `voice_id`, `model_id`, `sample_rate`, `sink`, `filler_after_ms`, `filler_cooldown_s`, `speaker_timeout_s` | `true`, `"elevenlabs"`, `"ELEVENLABS_API_KEY"`, see the file, `"eleven_v4_turbo"`, `24000`, `""`, `2600`, `45.0`, `10` | ElevenLabs TTS voice, PipeWire sink (`nova_aec_sink` with AEC), filler delay/cooldown, Speaker timeout |
-| `[operator]` | `enabled`, `backend`, `base_url`, `model`, `api_key_env`, `timeout_ms`, thresholds, `chime_in_cooldown_s`, `hold_extra_ms` | `true`, `"auto"`, `https://api.typesafe.ai`, `jev-1.14.0`, `TYPESAFE_API_KEY`, `350`, see the file, `25.0`, `650` | Turn-taking judge; `auto` uses Jev when its key is set, else local rules |
-| `[identity]` | `enabled`, `owner_name`, `model_path`, `match_threshold`, `auto_enroll_owner`, `unknown_mic_policy` | `true`, `"Host"`, `models/ecapa-any-length.onnx`, `0.30`, `true`, `"tag"` | Voice recognition on the local mic |
-| `[situation]` | `mode`, `poll_interval_s`, `chat_cooldown_s` | `"auto"`, `4.0`, `8.0` | Conversation type |
-| `[safety]` | `enabled`, `blocked_terms`, `replacement` | `true`, `[]`, `"Filtered."` | Check before a line is spoken |
-| `[audit]` | `enabled`, `db_path`, `freshness_ttl_s`, `label_retention_days` | `false`, `data/audit.db`, `45.0`, `30` | Review queue and audit trail |
-| `[evolve]` | `base_url`, `model`, `api_key_env`, `reasoning_effort`, `auto_apply`, `dir`, `parallel`, `max_calls`, `idle`, `idle_after_min`, `idle_every_h`, `idle_daily_tokens` | `"http://127.0.0.1:8080/v1"`, `""` (off), `""`, `"off"`, `false`, `"data/evolve"`, `1`, `600`, `false`, `20`, `6`, `1000000` | Learning from sessions. Model, address and `idle` are starting values until the owner chooses on `/learning`. The address must be this computer or the provider in `[llm]`. A mistake here switches it off instead of stopping Nova |
-
-## 12. Build, Test, and Binaries
-
-### Build and Test
 ```sh
-# Release build (Vulkan GPU Whisper enabled via Cargo default feature `gpu`; pass `--no-default-features` for CPU only)
+# Build. Whisper uses the graphics card through Vulkan; --no-default-features is for the processor only
 cargo build --release --locked
 
-# Full test suite (MUST serialize with --test-threads=1; see vt-8k9)
+# All tests. One at a time: two Vulkan contexts at once crash the AMD driver
 cargo test --release --locked -- --test-threads=1
-```
-Why `--test-threads=1` is required (`vt-8k9`): creating and tearing down multiple Vulkan Whisper GPU contexts on parallel threads segfaults inside the AMD driver (`libdrm_amdgpu`). `tests/real_audio.rs` also guards its GPU tests with a process-local mutex, and running with `--test-threads=1` avoids parallel driver teardown across test binaries.
 
-### Binaries
-```sh
-# Live voice + brain + ElevenLabs TTS + local UI window
+# Nova, without opening a window
 cargo run --release --locked --bin listen -- --no-window
 
-# Terminal text-only chat against the brain (with idle check)
+# Type to her
 cargo run --release --locked --bin chat -- --idle "hi" "what are you building?"
 
-# Cognitive, computer policy, and avatar offline demo (also supports `status`, `avatar-test`, `voice-test`)
+# The demo without models
 cargo run --release --locked --bin harness -- --demo
 
-# Tune VAD thresholds on a recorded session WAV
+# Try VAD settings on a recorded session
 cargo run --release --locked --bin replay -- runs/<session>/session.wav --end-ms 500,700,1000 --end-prob 0.2,0.35
 
-# Benchmark Whisper models and thread counts
+# Compare Whisper models, and louder or quieter clips
 cargo run --release --locked --bin bench -- --file speech.wav --models tiny.en,small.en --threads 4,8
+cargo run --release --locked --bin probe -- runs/<session>/*.wav --gains 1,2,4,8
 
-# Learn from past sessions: list friction, try and stage skill edits, decide
+# Learn from past sessions, then show, approve, reject or undo <id>
 cargo run --release --locked --bin evolve -- friction runs
 cargo run --release --locked --bin evolve -- run runs --limit 3
-cargo run --release --locked --bin evolve -- list    # then show, approve, reject or undo <id>
-
-# Sweep input gains on recorded utterance WAVs
-cargo run --release --locked --bin probe -- runs/<session>/*.wav --gains 1,2,4,8
+cargo run --release --locked --bin evolve -- list
 ```
 
-## 13. Roadmap
+The container image: [CONTAINER.md](CONTAINER.md).
 
-### Built
-- PipeWire mic (`pw-record`) and `ffmpeg` file capture, 16 kHz mono pipeline (`src/audio.rs`, `src/session.rs`)
-- CPU Silero VAD (`ort`) with preroll, hysteresis, noise discard, and higher speech bar while Nova speaks (`src/vad.rs`)
-- Vulkan GPU Whisper (`whisper-rs`, `large-v3-turbo-q5_0`) partials + beam-search finals (`src/asr.rs`)
-- Broadcast `Bus`, JSONL `EventLog`, `ConversationState` (`src/events.rs`, `src/eventlog.rs`, `src/state.rs`)
-- Thinker/Speaker `Brain` with dynamic `persona/actor.md`, embedding-matched `skills/*.md`, `Board`, slow `Mood`, barge-in `CancelToken`, self-echo drop (`ECHO_DROPPED`), 2.6 s filler, and 10 s timeout recovery (`src/brain.rs`, `src/persona.rs`)
-- Embedded Turso vector memory (`turns`, `facts`, `episodes`, `opinions`, `goals`, `action_log`, `self_state`) + `bge-small-en-v1.5` embeddings + `Summarizer` (`src/memory.rs`, `src/embed.rs`, `src/harness.rs`)
-- ElevenLabs `eleven_v4_turbo` streaming TTS (`pw-play`, TTFA measurement, alignment cancel truncation) (`src/voice.rs`, `src/script.rs`)
-- Computer `Policy` (Tiers 0..4), `KillSwitch`, `DryRunComputer`, `AvatarRig` + UDP OSC 1.0 (`src/computer.rs`, `src/avatar.rs`)
-- Smart Turn v3.2, the Jev operator with local rules, speaker recognition, laughter detection and situation detection (`src/smart_turn.rs`, `src/operator.rs`, `src/speaker_id.rs`, `src/reactions.rs`, `src/situation.rs`)
-- Mumble calls with video, and experimental Discord voice ([MUMBLE.md](MUMBLE.md), [DISCORD.md](DISCORD.md))
-- 3D stage, avatar page with wardrobe, and moves from a description ([AVATAR.md](AVATAR.md), `src/moves.rs`)
-- Noticing how people take her emotes, with a soft preference and proposals for the owner (`src/emotes.rs`, `src/evolve/emotes.rs`)
-- Streamed replies: her voice starts with the first finished clause (`Brain`, `src/script.rs`)
-- Console, Studio, memory page and performance view (`src/ui/`, `studio/`), and manual PipeWire AEC setup script (`scripts/setup-aec.sh`)
+## 15. Open work
 
-### Planned and Held (by Bead ID)
-- `vt-lv0.3` (echo cancellation): Software self-echo rejection (`EchoWindow` + `ECHO_DROPPED`), elevated speaking VAD bar, and `scripts/setup-aec.sh` (`module-echo-cancel`) are in place; verifying full-duplex AEC in daily runs and adding an `aec3` crate fallback if PipeWire clock drift interferes remain open.
-- `vt-wtg` (TikTok LIVE review and moderation): the queue, routes and database exist and are off by default (`[audit]`). Live chat ingest and the review page are open. See [2026-12-14-tiktok-live-review.md](../.internal/proposals/2026-12-14-tiktok-live-review.md).
-- Planned later: a local TTS backend behind `TtsEngine`, live Twitch ingest, and sandboxed real Tier 2..3 computer backends.
-- Held (do not start without owner approval): `vt-9ah.6` (intention queue wiring `StimulusQueue` into `Brain::run`).
+- **Echo cancelling** (`vt-lv0.3`): `scripts/setup-aec.sh` loads PipeWire's echo canceller by hand. A fallback inside Nova is not built.
+- **Live chat from TikTok** (`vt-wtg`): the review queue and its routes exist and are off by default. Reading the chat and a page for the queue are missing. See [the proposal](../.internal/proposals/2026-12-14-tiktok-live-review.md).
+- **Later**: a local voice, Twitch chat, real computer actions in a sandbox.
+- **On hold, ask the owner first** (`vt-9ah.6`): using `StimulusQueue` in the brain.
 
-## Specs and Proposals
-- Whole-system architecture: [.internal/specs/2026-12-12-ai-vtuber-design.md](../.internal/specs/2026-12-12-ai-vtuber-design.md)
-- Thinker + Speaker brain: [.internal/specs/2026-12-13-thinker-speaker-design.md](../.internal/specs/2026-12-13-thinker-speaker-design.md)
-- Cognitive, computer, and avatar harness: [.internal/specs/2026-12-14-cognitive-computer-harness-design.md](../.internal/specs/2026-12-14-cognitive-computer-harness-design.md)
-- Voice and conversation proposal: [.internal/proposals/2026-12-14-voice-conversation-proposal.md](../.internal/proposals/2026-12-14-voice-conversation-proposal.md)
-- TikTok LIVE review proposal: [.internal/proposals/2026-12-14-tiktok-live-review.md](../.internal/proposals/2026-12-14-tiktok-live-review.md)
-- Earlier Phase 1-3 specs (superseded in part by Rust migration and Thinker/Speaker): [.internal/specs/2026-12-13-conversation-layer-design.md](../.internal/specs/2026-12-13-conversation-layer-design.md), [.internal/specs/2026-12-13-brain-memory-design.md](../.internal/specs/2026-12-13-brain-memory-design.md)
+Early design papers, partly out of date: [whole system](../.internal/specs/2026-12-12-ai-vtuber-design.md), [conversation](../.internal/specs/2026-12-13-conversation-layer-design.md), [memory](../.internal/specs/2026-12-13-brain-memory-design.md), [Thinker and Speaker](../.internal/specs/2026-12-13-thinker-speaker-design.md), [computer and avatar](../.internal/specs/2026-12-14-cognitive-computer-harness-design.md), [voice proposal](../.internal/proposals/2026-12-14-voice-conversation-proposal.md).

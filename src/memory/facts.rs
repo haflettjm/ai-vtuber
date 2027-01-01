@@ -18,15 +18,20 @@ pub const HERSELF: &str = "Nova herself";
 const DAY_S: f64 = 86_400.0;
 /// A joke counts as a running one when it comes up again after this long, or in another talk.
 const JOKE_GAP_S: f64 = 1800.0;
+/// Days that a joke waits to come back before it is dropped, and how many can wait at once.
 const JOKE_DAYS: f64 = 60.0;
 const MAX_WAITING: i64 = 60;
 /// More memory than this never joins one reply.
 const RECALL_CHARS: usize = 1400;
+/// How many facts of one source join a reply at least: about a name that was said, about the
+/// speaker, and about each other reason to think of someone who is only here.
 const NAMED_FACTS: usize = 4;
 const SPEAKER_FACTS: usize = 3;
 const HERE_FACTS: usize = 2;
+/// Days until an open thread closes by itself: how someone felt, and something without a date.
 const FEELING_DAYS: f64 = 3.0;
 const COMING_DAYS: f64 = 30.0;
+/// Open threads per person. The oldest one makes room for a new one.
 const MAX_THREADS: usize = 6;
 
 pub(super) const TABLES: [&str; 4] = [
@@ -37,6 +42,7 @@ pub(super) const TABLES: [&str; 4] = [
        wall REAL NOT NULL, due REAL NOT NULL, until REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS waiting_jokes (id INTEGER PRIMARY KEY, text TEXT NOT NULL, about INTEGER, session TEXT NOT NULL, wall REAL NOT NULL, heard_from TEXT NOT NULL, emb BLOB NOT NULL)",
 ];
+/// Columns added to `facts` after its first version.
 pub(super) const COLUMNS: [&str; 4] = ["kind TEXT DEFAULT ''", "about INTEGER", "first_hand INTEGER DEFAULT 0", "strength INTEGER DEFAULT 1"];
 
 /// An earlier wording of a fact.
@@ -44,8 +50,7 @@ pub(super) const COLUMNS: [&str; 4] = ["kind TEXT DEFAULT ''", "about INTEGER", 
 pub struct Past { pub text: String, pub heard_from: String, pub until: f64, pub why: String }
 
 /// A name in a fact, written with a capital, that was just said. Her own name is in every greeting
-/// and does not count. For facts about someone who has
-/// no entry yet.
+/// and does not count. For facts about someone who has no entry yet.
 fn named_word(text: &str, said: &[String]) -> Option<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3 && w.starts_with(char::is_uppercase) && !content(w, &[]).is_empty())
         .find(|w| !w.eq_ignore_ascii_case("nova") && said.iter().any(|s| *s == w.to_lowercase())).map(str::to_string)
@@ -55,13 +60,17 @@ fn named_word(text: &str, said: &[String]) -> Option<String> {
 #[derive(Debug, Clone, Default)]
 pub struct NewFact<'a> {
     pub text: &'a str,
+    /// The entry it is about. `None`: look for a known name in the text.
     pub about: Option<i64>,
+    /// One of [`KINDS`]. Anything else is replaced by a guess from the words.
     pub kind: &'a str,
+    /// 1 to 9. 0 or less: start from the kind.
     pub importance: i64,
     /// Empty for her owner, [`HERSELF`] for herself, else the name.
     pub heard_from: &'a str,
     /// The person said it about themselves.
     pub first_hand: bool,
+    /// The turn it was learned from.
     pub source_turn: Option<i64>,
     /// The old fact that this one repeats or changes, as far as the thinker can tell.
     pub updates: Option<i64>,
@@ -69,6 +78,7 @@ pub struct NewFact<'a> {
     pub session: &'a str,
 }
 
+/// What became of a fact that was offered. The number is the id of the stored fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Learned {
     New(i64),
@@ -80,6 +90,7 @@ pub enum Learned {
     Skipped(&'static str),
 }
 
+/// A stored fact that a new one is compared with.
 struct Old { id: i64, text: String, distance: f64, about: Option<i64>, pinned: bool, heard_from: String, first_hand: bool }
 
 /// Newest from the person themselves wins, then her owner, then whoever said it last.
@@ -99,6 +110,7 @@ fn as_opt(v: &Value) -> Option<i64> { matches!(v, Value::Integer(_)).then(|| as_
 pub(super) struct Index { names: Names, owner: Option<i64> }
 
 impl Index {
+    /// Builds the lookup. Nova is left out, because her name is in most of what is said to her.
     pub fn new(all: &[Who]) -> Self {
         Self {
             names: Names::new(all.iter().filter(|w| w.kind != "self").flat_map(|w| w.keys().into_iter().map(|k| (k, w.id)))),
@@ -116,6 +128,7 @@ impl Index {
     }
 }
 
+/// Copies the present wording to the history. Call it before the fact is changed.
 pub(super) async fn remember_past(conn: &Connection, fact: i64, why: &str) -> Result<()> {
     conn.execute("INSERT INTO fact_history (fact, fact_wall, text, heard_from, wall, until, why)
         SELECT id, wall, text, COALESCE(heard_from, ''), updated, ?1, ?2 FROM facts WHERE id = ?3", (now_wall(), why, fact)).await.map_err(e)?;
@@ -136,13 +149,17 @@ pub struct Moment<'a> {
     pub present: &'a [String],
     /// Only the topic counts, not who is here.
     pub topic_only: bool,
+    /// How many facts about the topic. Names and people who are here add up to 4 more.
     pub k: usize,
+    /// Cosine distance above which a fact does not fit the topic.
     pub max_distance: f64,
+    /// Days after which an unused fact counts half as fresh.
     pub half_life_days: f64,
     /// Whether being found counts as being used.
     pub counts: bool,
 }
 
+/// Something open with a person, to ask about another time.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Thread {
     pub id: i64,
@@ -155,6 +172,7 @@ pub struct Thread {
 }
 
 impl Memory {
+    /// Adds the tables and columns of this part, and meets the callers she had notes on.
     pub(super) async fn open_facts(conn: &Connection) -> Result<()> {
         for sql in super::who::TABLES.iter().chain(&TABLES) { conn.execute(sql, ()).await.map_err(e)?; }
         for column in COLUMNS { let _ = conn.execute(&format!("ALTER TABLE facts ADD COLUMN {column}"), ()).await; }
@@ -163,7 +181,11 @@ impl Memory {
         super::who::meet_callers(conn).await
     }
 
-    /// The facts that fit this moment, best first, each with the reason.
+    /// The facts that fit this moment, best first, each with the reason. Returns at most `k + 4`
+    /// facts and about 1,400 characters, whichever comes first.
+    ///
+    /// A fact can come from the topic, from a name that was said, or from who is here. Each of
+    /// these has its own number of places, so that a well known person does not push out the topic.
     pub async fn recall(&self, m: &Moment<'_>) -> Result<Vec<Hit>> {
         let now = now_wall();
         let conn = self.conn.lock().await;
@@ -244,7 +266,9 @@ impl Memory {
 
     // ---------- learning ----------
 
-    /// Keeps a fact once. `close`: the distance at which the embedding alone tells that two are the same.
+    /// Keeps a fact once. `close`: the distance at which the embedding alone tells that two are the
+    /// same. Facts of fewer than two words, facts the owner marked as wrong and first-time jokes
+    /// are skipped. All of it happens in one transaction.
     pub async fn learn(&self, new: &NewFact<'_>, emb: &[f32], close: f64) -> Result<Learned> {
         let text = plain_line(new.text, FACT_CHARS);
         if text.split_whitespace().count() < 2 { return Ok(Learned::Skipped("too short")); }
@@ -255,6 +279,8 @@ impl Memory {
         work
     }
 
+    /// The work of [`Self::learn`]: check the wrong facts, find the nearest old fact about the same
+    /// one, then make it stronger, reword it, or add a new fact.
     async fn learn_with(conn: &Connection, new: &NewFact<'_>, text: &str, emb: &[f32], close: f64) -> Result<Learned> {
         let all = everyone(conn).await?;
         let index = Index::new(&all);
@@ -375,6 +401,7 @@ impl Memory {
         Ok(Some(conn.last_insert_rowid()))
     }
 
+    /// The threads with one person that have not run out, newest first.
     async fn threads_with(conn: &Connection, who: i64) -> Result<Vec<Thread>> {
         let mut rows = conn.query("SELECT id, text, kind, wall, due FROM open_threads WHERE subject = ?1 AND until >= ?2 ORDER BY wall DESC", (who, now_wall())).await.map_err(e)?;
         let mut out = vec![];
@@ -406,7 +433,8 @@ impl Memory {
         self.conn.lock().await.execute("UPDATE open_threads SET wall = wall + ?1, due = CASE WHEN due > 0 THEN due + ?1 ELSE 0 END, until = until + ?1", (secs,)).await.unwrap();
     }
 
-    /// For each account and name: the entry, how many facts there are about them, and what is open.
+    /// For each account and name: how many facts there are about them, and what is open. An unknown
+    /// person gets 0 and an empty list. The order is that of `people`.
     pub async fn familiar(&self, people: &[(String, String)]) -> Result<Vec<(usize, Vec<Thread>)>> {
         let conn = self.conn.lock().await;
         let all = everyone(&conn).await?;
@@ -534,12 +562,14 @@ impl Memory {
         self.end(&conn, tx, label, work).await
     }
 
+    /// Deletes facts with their history. `list` is ids joined by commas and goes into the SQL as it
+    /// is, so it may only be built from numbers.
     pub(super) async fn drop_facts(conn: &Connection, list: &str) -> Result<u64> {
         conn.execute(&format!("DELETE FROM fact_history WHERE fact IN ({list})"), ()).await.map_err(e)?;
         conn.execute(&format!("DELETE FROM facts WHERE id IN ({list})"), ()).await.map_err(e)
     }
 
-    /// Things the owner marked as wrong, so that they are not learned again.
+    /// Things the owner marked as wrong, so that they are not learned again: id, text and when.
     pub async fn wrong(&self) -> Result<Vec<(i64, String, f64)>> {
         let conn = self.conn.lock().await;
         let mut rows = conn.query("SELECT id, text, wall FROM wrong_facts ORDER BY id DESC", ()).await.map_err(e)?;
@@ -688,6 +718,7 @@ impl Memory {
         Ok(out)
     }
 
+    /// Ids of the wrong facts that are linked to `who`.
     async fn wrong_about(conn: &Connection, who: i64) -> Result<std::collections::BTreeSet<i64>> {
         let mut out = std::collections::BTreeSet::new();
         let mut rows = conn.query("SELECT id FROM wrong_facts WHERE about = ?1", (who,)).await.map_err(e)?;
@@ -754,16 +785,20 @@ impl Memory {
     }
 }
 
+/// The entry a proposal names, and whether that was only a misheard name.
 fn find_about(all: &[Who], p: &super::tidy::Proposal) -> Option<(i64, bool)> {
     p.about.as_deref().and_then(|name| super::who::find(all, name, &[])).map(|(w, m)| (w.id, m))
 }
 
+/// Fails when the entry does not exist.
 async fn must_know(conn: &Connection, who: i64) -> Result<()> {
     let mut rows = conn.query("SELECT 1 FROM subjects WHERE id = ?1", (who,)).await.map_err(e)?;
     if rows.next().await.map_err(e)?.is_none() { bail!("that person or thing is gone"); }
     Ok(())
 }
 
+/// A change for [`Memory::change_facts`]. `Forget` may be learned again and `Wrong` may not.
+/// `Importance` is 1 to 10, `Kind` is one of [`KINDS`], and `About(None)` removes the link.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FactChange { Forget, Wrong, Pin(bool), Importance(i64), Kind(String), About(Option<i64>) }
 

@@ -12,16 +12,20 @@ const LATE: f64 = 20.0;
 const EARLY: f64 = 0.5;
 /// How long it takes to say a word. The text arrives when the sentence is over.
 const WORD: f64 = 0.35;
+/// Reactions kept for one move. The oldest goes first.
 const MAX_REACTIONS: usize = 12;
 /// Moves that are gone but had a reaction. Not a name a move can have.
 const GONE: &str = "judged-moves.json";
+/// Judged moves that are remembered after they are gone.
 const MAX_GONE: usize = 200;
 
+/// What was wrong with a move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reason { TooFast, TooSlow, Stiff, Jerky, WrongMove, OffBalance, TooMuch, TooSmall, Repeats }
 
 impl Reason {
+    /// The reason as it is told to a model and on the page.
     pub fn words(self) -> &'static str {
         match self {
             Self::TooFast => "too fast", Self::TooSlow => "too slow", Self::Stiff => "stiff", Self::Jerky => "jerky", Self::WrongMove => "not the move that was asked for",
@@ -30,16 +34,20 @@ impl Reason {
     }
 }
 
+/// Where a reaction came from: the thumb on the page, a remark, a wish to see it again, a new name,
+/// or the owner deleting the move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum From { Page, Talk, Again, Renamed, Deleted }
 
+/// One sign of what the owner thinks of a move.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Reaction {
     /// In milliseconds, like `made`.
     pub at: u64,
     pub good: bool,
     pub from: From,
+    /// Only for a bad one, and only when they said why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
 }
@@ -47,7 +55,7 @@ pub(crate) struct Reaction {
 impl Reaction {
     fn new(good: bool, from: From, reason: Option<Reason>) -> Self { Self { at: now(), good, from, reason } }
 
-    /// A click is sure. The rest may be about something else.
+    /// From -1 to 1, below 0 is dislike. A click is sure. The rest may be about something else.
     fn weight(&self) -> f64 {
         let w = match self.from { From::Page => 1.0, From::Talk => 0.8, From::Again => 0.7, From::Renamed | From::Deleted => 0.5 };
         if self.good { w } else { -w }
@@ -57,8 +65,10 @@ impl Reaction {
 /// A move with what her owner thought of it, for learning from it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Judged {
+    /// The description it was made from.
     pub about: String,
     pub seconds: f64,
+    /// How it was made. Moves without a record are never judged.
     pub record: Record,
     pub reactions: Vec<Reaction>,
 }
@@ -66,7 +76,9 @@ pub(crate) struct Judged {
 impl Judged {
     /// Above 0: they liked it. What they said later about the same move adds up.
     pub fn liking(&self) -> f64 { self.reactions.iter().map(Reaction::weight).sum() }
+    /// When the last reaction came, in milliseconds. 0 without any.
     pub fn newest(&self) -> u64 { self.reactions.iter().map(|r| r.at).max().unwrap_or(0) }
+    /// Every reason that was given, each once.
     pub fn reasons(&self) -> Vec<Reason> {
         let mut out = vec![];
         for r in self.reactions.iter().filter_map(|r| r.reason) { if !out.contains(&r) { out.push(r); } }
@@ -85,6 +97,7 @@ pub(super) struct Show {
     seconds: f64,
     /// What they had asked for. One word of `MOVES`, and only in memory.
     asked: Option<&'static str>,
+    /// A remark was already counted for this show, so the next one is about something else.
     judged: bool,
 }
 
@@ -95,6 +108,7 @@ impl Show {
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
 
 impl Library {
+    /// Notes that a move went on stage. The last 8 shows are kept.
     pub(super) fn began(&mut self, name: &str, asked: Option<&'static str>, at: Instant) {
         let own = self.moves.iter().find(|m| m.name == name);
         // Nods and other small gestures come with nearly every line.
@@ -129,6 +143,7 @@ impl Library {
         Some(name)
     }
 
+    /// Adds a reaction and saves the move.
     fn react(&mut self, name: &str, r: Reaction) -> Result<(), String> {
         let at = self.moves.iter().position(|m| m.name == name).ok_or("There is no such move.")?;
         let mut made = self.moves[at].clone();
@@ -172,8 +187,10 @@ impl Library {
         if let Err(e) = saved { eprintln!("Could not note a reaction to a move: {e:#}"); }
     }
 
+    /// The moves that are gone. An unreadable file counts as empty.
     fn gone(&self) -> Vec<Judged> { std::fs::read(self.dir.join(GONE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
 
+    /// Every move with a usable opinion on it, also those that are gone, the last judged one last.
     pub(super) fn judged(&self) -> Vec<Judged> {
         let here = self.moves.iter().filter(|m| !m.looped).filter_map(|m| Some(Judged { about: m.about.clone(), seconds: m.seconds, record: m.record.clone()?, reactions: m.reactions.clone() }));
         let mut all: Vec<Judged> = self.gone().into_iter().chain(here).filter(Judged::usable).collect();
@@ -229,6 +246,7 @@ enum Word {
     Question,
 }
 
+/// The sort of a word, or `None` when it has no place in a comment on a move.
 fn word(w: &str) -> Option<Word> {
     use Reason::*;
     use Word::*;
@@ -287,8 +305,10 @@ fn asked_again(text: &str, asked: Option<&'static str>, about: &str) -> Option<b
     any(&["again", "another", "more", "encore"]).then_some(true)
 }
 
+/// They ask for it once more.
 fn said_again(text: &str) -> bool { words(text).iter().any(|w| matches!(w.as_str(), "again" | "more" | "encore" | "another" | "repeat")) }
 
+/// Lower case words. An apostrophe inside a word stays.
 fn words(text: &str) -> Vec<String> {
     text.to_lowercase().replace('\u{2019}', "'").split(|c: char| !c.is_alphanumeric() && c != '\'').map(|w| w.trim_matches('\'').to_string()).filter(|w| !w.is_empty()).collect()
 }
@@ -314,11 +334,15 @@ pub(super) fn judge(text: &str, asked: bool) -> Option<(bool, Option<Reason>)> {
     found
 }
 
+/// The sentence has a question mark or a question word.
 fn is_question(mark: bool, said: &[String]) -> bool { mark || said.iter().any(|w| word(w) == Some(Word::Question)) }
 
+/// What one sentence says about a move. `Other`: it is about something else.
 #[derive(Debug, PartialEq)]
 enum Heard { Nothing, Other, Judged(bool, Option<Reason>) }
 
+/// Reads one sentence. Fixed sayings come first, then the sort of every word decides. One unknown
+/// word is enough to make it about something else: a missed remark costs less than a wrong one.
 fn sentence(said: &[String], question: bool, asked: bool) -> Heard {
     use Word::*;
     let text = format!(" {} ", said.join(" "));

@@ -24,6 +24,8 @@ pub(crate) const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
 pub(crate) const ACCENT: Color32 = Color32::from_rgb(245, 158, 11);
 pub(crate) const RED: Color32 = Color32::from_rgb(248, 113, 113);
 
+/// Opens the window and returns when it is closed. `done` is true once the listener has ended,
+/// which closes the window too. It must run on the main thread.
 pub fn run(
     commands: mpsc::Sender<Command>,
     meter: Arc<Mutex<Meter>>,
@@ -199,6 +201,7 @@ struct Layout {
     hide_mind: bool,
     pipeline_details: bool,
     drawer: bool,
+    // Index of the open log tab.
     log: usize,
 }
 

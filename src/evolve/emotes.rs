@@ -13,11 +13,14 @@ use crate::emotes::{Finding, Moment};
 use crate::harness::CancelToken;
 use anyhow::{bail, Result};
 
+/// The one skill file these rules go into.
 const FILE: &str = "01-embodiment.md";
 /// Marks the made-up lines in a proposal.
 pub(super) const TURN: &str = "emote";
+/// At most this many emotes on each side of a rule.
 const CUES: usize = 2;
 
+/// What to do in one kind of moment.
 struct Rule<'a> { moment: Moment, liked: Vec<&'a Finding>, disliked: Vec<&'a Finding> }
 
 /// One rule for each kind of moment, the one with the newest remark first.
@@ -31,9 +34,11 @@ fn rules(findings: &[Finding]) -> Vec<Rule<'_>> {
     out
 }
 
+/// The cues as she writes them, such as `{gesture:wave}`.
 fn cues(of: &[&Finding]) -> Vec<String> { of.iter().filter_map(|f| f.cue()).collect() }
 
 impl Rule<'_> {
+    /// The beginning that marks the line of this moment in the file.
     fn start(&self) -> String { format!("- {}: ", self.moment.rule().0) }
 
     fn line(&self) -> String {
@@ -57,6 +62,7 @@ impl Rule<'_> {
         !cues(&self.disliked).into_iter().any(has) && (self.liked.is_empty() || cues(&self.liked).into_iter().any(has))
     }
 
+    /// What the owner said, for the page.
     fn evidence(&self) -> Vec<String> { self.liked.iter().chain(&self.disliked).map(|f| f.sentence()).collect() }
 }
 
@@ -94,6 +100,8 @@ impl Evolver {
 }
 
 impl Trial<'_> {
+    /// Tries the rule on made-up lines first and only then on the golden turns, because those cost
+    /// the most calls. It counts as fixed when at least two more replies do what the owner likes.
     async fn try_rule(&self, rule: &Rule<'_>, text: &str) -> Result<(Scores, Vec<Shown>)> {
         let growth = text.chars().count() as i64 - self.now.files.get(FILE).map_or(0, |o| o.chars().count() as i64);
         let said = rule.moment.rule().1;

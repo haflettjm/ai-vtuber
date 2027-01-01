@@ -1,6 +1,16 @@
 //! Long-term memory in Turso (embedded, one file): turns, facts, episodes,
 //! opinions, durable goals, action audit log, and self-state. Vector search uses
 //! Turso's built-in vector32/vector_distance_cos.
+//!
+//! This file opens the database and holds the plain tables: turns, episodes, opinions, goals, the
+//! action log and speakers. The submodules add more methods to [`Memory`]: `book` (what the memory
+//! page shows and changes), `facts` (learning and recall), `who` (people and things), `story` (the
+//! running story), `history` (pages of old turns), `tidy` (proposals), `undo`, `lessons` and
+//! `emotes`.
+//!
+//! All times called `wall` or `updated` are seconds since the Unix epoch. All embeddings come from
+//! [`crate::embed`], and every distance is a cosine distance: 0 is the same meaning, and about 1 is
+//! unrelated.
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -27,41 +37,58 @@ pub use undo::Undo;
 pub use who::{usable_name, Who, OWNER, WHO_KINDS};
 pub use book::{importance_of, one_line, FactRow, Shelf, DIARY_CHARS, FACT_CHARS};
 
+/// One saved line of a conversation, by someone or by Nova.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct TurnRow {
     pub id: i64,
+    /// The run it belongs to. Each start of the program has its own.
     pub session: String,
     pub wall: f64,
+    /// `"ai"` for Nova, `"user"` for everybody else. See `speaker_name` for who it was.
     pub speaker: String,
     pub text: String,
+    /// Nova was cut off while she said it, so `text` is only what was heard.
     pub interrupted: bool,
+    /// Empty when the speaker is not known.
     pub speaker_name: String,
+    /// Where it was said, such as `mic`, `typed` or `mumble`. Nova's own turns are stored as `mic`,
+    /// whatever the call was; [`PastTurn::channel`] has the real place.
     pub channel: String,
 }
 
+/// A diary entry: a short summary of a stretch of turns from one session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EpisodeRow {
     pub id: i64,
     pub session: String,
     pub wall: f64,
+    /// The first and last turn it covers, by id. Both are 0 for an entry that came from an import.
     pub start_turn: i64,
     pub end_turn: i64,
     pub summary: String,
+    /// Things that were left unfinished in that talk.
     pub open_threads: Vec<String>,
 }
 
+/// What Nova thinks about a topic.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpinionRow {
     pub id: i64,
+    /// Unique: there is one opinion per topic.
     pub topic: String,
     pub stance: String,
+    /// From -1 (dislikes it) to 1 (likes it).
     pub valence: f64,
+    /// From 0 to 1.
     pub confidence: f64,
     pub reason: String,
+    /// The turn that gave her the opinion, when that is known.
     pub source_turn: Option<i64>,
+    /// Unix time.
     pub updated: f64,
 }
 
+/// An opinion that was found by meaning. The fields are those of [`OpinionRow`].
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct OpinionHit {
     pub id: i64,
@@ -70,39 +97,51 @@ pub struct OpinionHit {
     pub valence: f64,
     pub confidence: f64,
     pub reason: String,
+    /// Cosine distance between the search and the topic.
     pub distance: f64,
 }
 
+/// Something Nova wants to do, kept over restarts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GoalRow {
     pub id: i64,
     pub title: String,
     pub why: String,
+    /// `active` goals are shown to her. Any other word takes the goal out of her prompt.
     pub status: String,
+    /// The lowest number comes first.
     pub priority: i64,
     pub next_step: String,
+    /// Unix time.
     pub updated: f64,
 }
 
+/// One line of the audit log: something Nova tried to do on the computer, allowed or not.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ActionLogRow {
     pub id: i64,
     pub session: String,
     pub wall: f64,
+    /// The kind of action, as [`crate::harness`] names it.
     pub kind: String,
+    /// The permission tier the action needed.
     pub tier: i64,
     pub target: String,
     pub allowed: bool,
+    /// Why it was allowed or refused.
     pub reason: String,
 }
 
+/// A memory that was found by meaning: an old turn, a diary entry or a fact.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Hit {
     pub id: i64,
     pub text: String,
     /// Cosine distance (0 = identical meaning).
     pub distance: f64,
+    /// For a turn, `user` or `ai`. For a fact, who told it; `None` means the owner.
     pub speaker: Option<String>,
+    /// When it was said. Only set for turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall: Option<f64>,
     /// Whom or what a fact is about.
@@ -116,6 +155,8 @@ pub struct Hit {
     pub why: Option<String>,
 }
 
+/// The database. All calls share one connection behind a lock, so a slow query holds up the others.
+/// Errors start with "memory db:".
 pub struct Memory {
     conn: tokio::sync::Mutex<Connection>,
     /// The id of the next saved turn.
@@ -124,6 +165,7 @@ pub struct Memory {
     undo: std::sync::Mutex<Vec<Undo>>,
 }
 
+/// The text form that Turso's `vector32()` reads.
 fn vec_lit(v: &[f32]) -> String {
     let parts: Vec<String> = v.iter().map(|x| format!("{x}")).collect();
     format!("[{}]", parts.join(","))
@@ -161,6 +203,8 @@ fn now_wall() -> f64 {
 }
 
 impl Memory {
+    /// Opens the file, and makes it, its folder and all tables when they are missing. Older files
+    /// get the new columns here; nothing is ever removed from them.
     pub async fn open(path: &str) -> Result<Self> {
         if let Some(dir) = std::path::Path::new(path).parent() {
             std::fs::create_dir_all(dir)?;
@@ -209,10 +253,13 @@ impl Memory {
         })
     }
 
+    /// [`Self::add_turn_ext`] for a turn that was not cut off.
     pub async fn add_turn(&self, session: &str, speaker: &str, text: &str, script: Option<&str>, emb: Option<&[f32]>) -> Result<i64> {
         self.add_turn_ext(session, speaker, text, script, emb, false).await
     }
 
+    /// Saves a turn said at the microphone by nobody in particular. Nova's own replies go through
+    /// this.
     pub async fn add_turn_ext(
         &self,
         session: &str,
@@ -231,6 +278,8 @@ impl Memory {
         self.next_turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Saves a turn with who said it and where, under the next free id. `script` is the performed
+    /// reply as JSON, and `emb` is `None` when the turn should not be found by meaning.
     #[allow(clippy::too_many_arguments)]
     pub async fn add_turn_meta(
         &self,
@@ -278,6 +327,7 @@ impl Memory {
         Ok(id)
     }
 
+    /// Adds the vector to a turn that was saved without one.
     pub async fn set_turn_embedding(&self, id: i64, emb: &[f32]) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute("UPDATE turns SET emb = vector32(?1) WHERE id = ?2", (vec_lit(emb), id)).await.map_err(e)?;
@@ -343,6 +393,8 @@ impl Memory {
         Self::hits(rows, true).await
     }
 
+    /// The `k` facts closest in meaning, with no limit on the distance and without counting as use.
+    /// Replies use [`Self::recall`] instead.
     pub async fn search_facts(&self, emb: &[f32], k: i64) -> Result<Vec<Hit>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
@@ -352,6 +404,7 @@ impl Memory {
         Self::hits(rows, false).await
     }
 
+    /// Reads id, text and distance, and for turns also the speaker and the time, in that order.
     async fn hits(mut rows: turso::Rows, with_speaker: bool) -> Result<Vec<Hit>> {
         let mut out = vec![];
         while let Some(r) = rows.next().await.map_err(e)? {
@@ -389,6 +442,7 @@ impl Memory {
         Ok((conn.last_insert_rowid(), false))
     }
 
+    /// All facts in the database, whoever they are about.
     pub async fn fact_count(&self) -> Result<i64> {
         let conn = self.conn.lock().await;
         let mut rows = conn.query("SELECT count(*) FROM facts", ()).await.map_err(e)?;
@@ -398,6 +452,7 @@ impl Memory {
         })
     }
 
+    /// Reads one small value that is kept over restarts, such as her mood. `None` when never set.
     pub async fn get_state(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().await;
         let mut rows = conn.query("SELECT value FROM self_state WHERE key = ?1", (key,)).await.map_err(e)?;
@@ -407,6 +462,7 @@ impl Memory {
         })
     }
 
+    /// Writes a value for [`Self::get_state`], replacing the old one.
     pub async fn set_state(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
@@ -418,6 +474,8 @@ impl Memory {
 
     // ---------- episodes ----------
 
+    /// Saves a diary entry. The program itself uses [`Self::close_turns`], which also marks the
+    /// turns as written down.
     pub async fn add_episode(
         &self,
         session: &str,
@@ -467,6 +525,8 @@ impl Memory {
         Ok(out)
     }
 
+    /// The `k` diary entries closest in meaning. Replies use [`Self::recall_episodes`], which also
+    /// looks at age and distance.
     pub async fn search_episodes(&self, emb: &[f32], k: i64) -> Result<Vec<Hit>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
@@ -518,6 +578,7 @@ impl Memory {
         Ok(conn.last_insert_rowid())
     }
 
+    /// The `k` opinions closest in meaning to `emb`, nearest first. The caller checks the distance.
     pub async fn search_opinions(&self, emb: &[f32], k: i64) -> Result<Vec<OpinionHit>> {
         let conn = self.conn.lock().await;
         let mut rows = conn.query(
@@ -540,6 +601,7 @@ impl Memory {
         Ok(out)
     }
 
+    /// The last changed opinions, newest first.
     pub async fn recent_opinions(&self, limit: i64) -> Result<Vec<OpinionRow>> {
         let conn = self.conn.lock().await;
         let mut rows = conn.query(
@@ -568,6 +630,7 @@ impl Memory {
 
     // ---------- goals ----------
 
+    /// Adds a goal, or updates the one with the same title. An empty `status` means `active`.
     pub async fn upsert_goal(&self, title: &str, why: &str, status: &str, priority: i64, next_step: &str) -> Result<i64> {
         let title = title.trim();
         let status = if status.trim().is_empty() { "active" } else { status.trim() };
@@ -613,6 +676,7 @@ impl Memory {
         Ok(out)
     }
 
+    /// Changes the status by id. An id that does not exist is not an error.
     pub async fn set_goal_status(&self, id: i64, status: &str) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
@@ -624,6 +688,8 @@ impl Memory {
 
     // ---------- action_log ----------
 
+    /// Writes one line to the audit log and returns its id. Called by [`crate::harness`] for
+    /// refused actions too.
     pub async fn log_action(
         &self,
         session: &str,
@@ -668,6 +734,7 @@ impl Memory {
 
     // ---------- speakers ----------
 
+    /// Every stored voice. A voice with an unreadable embedding gets an empty one.
     pub async fn load_speakers(&self) -> Result<Vec<crate::speaker_id::SpeakerProfile>> {
         let conn = self.conn.lock().await;
         let mut rows = conn
@@ -691,6 +758,7 @@ impl Memory {
         Ok(out)
     }
 
+    /// Adds a voice, or replaces the one with the same id.
     pub async fn upsert_speaker(&self, p: &crate::speaker_id::SpeakerProfile) -> Result<()> {
         let emb_json = serde_json::to_string(&p.emb)?;
         let trusted = if p.trusted { 1i64 } else { 0i64 };

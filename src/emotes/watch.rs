@@ -43,17 +43,22 @@ pub(crate) struct From {
     pub mic: bool,
 }
 
+/// An emote that people could see, and when it began.
 struct Shown { key: String, at: f64 }
 
+/// One response to the line that is going on.
 struct Response {
     from: From,
     what: What,
+    /// Which of the shown emotes it was about. `None`: they did not say.
     target: Option<usize>,
     began: f64,
     /// Someone had changed the subject before.
     late: bool,
 }
 
+/// One reply of hers, with what she showed during it and what came back. Times are in seconds, as
+/// [`crate::events::now`] gives them.
 #[derive(Default)]
 struct Act {
     moment: Moment,
@@ -61,26 +66,32 @@ struct Act {
     shows: Vec<Shown>,
     speaking: Option<f64>,
     ended: Option<f64>,
+    /// The most words of hers in it, without cues.
     words: usize,
     /// People could hear or read the line.
     heard: bool,
     /// She laughed herself, so a laugh in the sound may be hers.
     laughed: bool,
     responses: Vec<Response>,
+    /// Somebody said something, so there was no silence.
     talked: bool,
+    /// They changed the subject.
     moved_on: bool,
 }
 
+/// The scene so far. It lives in memory only.
 #[derive(Default)]
 pub(crate) struct Watch {
     /// A reply is being made, for this kind of moment.
     next: Option<(Moment, f64)>,
     act: Option<Act>,
+    /// Replies that are over and still have to be counted.
     done: Vec<Act>,
     /// When someone last said anything.
     present: Option<f64>,
     /// How often each person already passed judgement on an emote in this session.
     said: HashMap<(String, String), i32>,
+    /// What was shown with the last few lines, the newest last.
     recent: Vec<Vec<String>>,
     /// The control page played something, so a remark may be about that.
     disturbed: Option<f64>,
@@ -90,6 +101,7 @@ impl Watch {
     /// She begins to make a reply. What she shows next belongs to it.
     pub fn begin(&mut self, moment: Moment, t: f64) { self.next = Some((moment, t)); }
 
+    /// The kind of moment of the reply she is making, or else of the last one.
     pub fn moment(&self) -> Option<Moment> { self.next.map(|n| n.0).or(self.act.as_ref().map(|a| a.moment)) }
 
     /// `since` is when she thought of it: a made-up move can take longer than the line it is for.
@@ -125,6 +137,7 @@ impl Watch {
         a.ended = Some(t);
     }
 
+    /// Something from the control page was played at `t`.
     pub fn disturb(&mut self, t: f64) { self.disturbed = Some(t); }
 
     /// Laughter or cheering in the sound.
@@ -139,6 +152,8 @@ impl Watch {
         if let Some(a) = &mut self.act { a.talked = true; }
     }
 
+    /// Someone said something that may be about what she showed. What began before the emote, going
+    /// by the length of the sentence, is not about it.
     pub fn said(&mut self, text: &str, from: From, typed: bool, t: f64) {
         self.present = Some(t);
         let Some(a) = &mut self.act else { return };
@@ -163,9 +178,11 @@ impl Watch {
     /// Forgets the scene, without counting anything.
     pub fn clear(&mut self) { *self = Self::default(); }
 
+    /// The emotes of her last lines.
     pub fn recent(&self) -> impl Iterator<Item = &String> { self.recent.iter().flatten().chain(self.act.iter().flat_map(|a| a.shows.iter().map(|s| &s.key))) }
 
-    /// What is certain by now. `hears` is false while she is muted or deafened: silence means nothing then.
+    /// What is certain by now, as rows to keep. `listening`: someone is still speaking, so it waits
+    /// longer. `hears` is false while she is muted or deafened: silence means nothing then.
     pub fn settle(&mut self, t: f64, wall: f64, listening: bool, hears: bool) -> Vec<Row> {
         let over = self.act.as_ref().is_some_and(|a| match a.ended {
             Some(e) => t - e >= if listening { PATIENCE } else { WINDOW },
@@ -180,6 +197,7 @@ impl Watch {
         rows
     }
 
+    /// Turns a finished reply into rows: who responded, to which emote, and for how much.
     fn count(&mut self, a: Act, wall: f64, silence_counts: bool) -> Vec<Row> {
         if a.shows.is_empty() { return vec![]; }
         self.recent.push(a.shows.iter().map(|s| s.key.clone()).collect());
@@ -238,6 +256,7 @@ impl Watch {
 }
 
 impl Act {
+    /// Notes a response, if it is the first of its kind from this person.
     fn add(&mut self, from: From, what: What, target: Option<usize>, began: f64) {
         let kind = |w: What| match w { What::Laugh | What::Cheer => 0, What::TalkedOver => 1, _ => 2 };
         // One sound and one opinion for each person; the first one counts.

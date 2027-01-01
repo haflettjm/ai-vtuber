@@ -1,3 +1,5 @@
+//! Tests for what Nova keeps from a talk and what comes to mind later.
+
 use super::*;
 use crate::embed::FakeEmbed;
 use crate::llm::{FakeLlm, LlmConfig, OpenAiCompat};

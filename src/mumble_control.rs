@@ -1,4 +1,5 @@
-//! Controls Mumble by restarting the listening runtime with a fixed audio route.
+//! Keeps Nova in a voice call, Mumble or Discord. Joining or leaving restarts the listening program
+//! with a fixed audio route, so sound can never switch devices half way.
 use crate::mumble::{MumbleConnection, MumbleSettings};
 use crate::discord::{DiscordConnection, DiscordSettings};
 use crate::rejoin::{self, LastCall, Rejoin};
@@ -11,40 +12,57 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+/// The Mumble state for the console.
 #[derive(Clone, Serialize)]
 pub struct MumbleStatus {
+    /// The last settings that were tried. They hold no password.
     pub settings: MumbleSettings,
+    /// "connected", "waiting", "disconnected" or "restarting".
     pub state: String,
+    /// For the operator, with the reason after a failure.
     pub message: String,
+    /// Process id of Nova. A page sees from a new one that the restart is over.
     pub pid: u32,
 }
 
+/// The Discord state for the console.
 #[derive(Clone, Serialize)]
 pub struct DiscordStatus {
+    /// The last settings that were tried. They hold no token.
     pub settings: DiscordSettings,
+    /// "connected", "disconnected" or "restarting".
     pub state: String,
+    /// For the operator, with the reason after a failure.
     pub message: String,
+    /// Process id of Nova, as in [`MumbleStatus::pid`].
     pub pid: u32,
 }
 
+/// What the program should do when it starts again.
+///
 /// Credentials are only held in memory until the replacement process is started.
 pub enum RestartTarget {
+    /// Join Mumble with the saved settings and this password, if any.
     Mumble(Option<String>),
     /// Back to the call she was in, without falling back to the local microphone.
     Rejoin(Option<String>, Rejoin),
+    /// Join Discord with this bot token.
     Discord(String),
+    /// Use the local microphone and speakers.
     Local,
 }
 
 /// Opens a Mumble connection; replaced in tests.
 type Join = Box<dyn Fn(MumbleSettings, Option<String>) -> BoxFuture<'static, Result<MumbleConnection>> + Send + Sync>;
 
+/// The one call she is in.
 pub enum VoiceConnection {
     Mumble(MumbleConnection),
     Discord(DiscordConnection),
 }
 
 impl VoiceConnection {
+    /// Whether the bridge program is still alive.
     pub fn is_running(&mut self) -> bool {
         match self {
             Self::Mumble(connection) => connection.is_running(),
@@ -52,6 +70,7 @@ impl VoiceConnection {
         }
     }
 
+    /// Leaves the call and waits for the bridge to clean up.
     pub async fn stop(self) {
         match self {
             Self::Mumble(connection) => connection.stop().await,
@@ -73,6 +92,7 @@ fn output_for(active: Option<Service>, route: crate::mute::MuteRoute) -> bool {
         | (Some(Service::Discord), crate::mute::MuteRoute::DiscordOutput))
 }
 
+// Only one service at a time.
 fn ensure_disconnected(active: Option<Service>, requested: Service) -> Result<()> {
     match active {
         None => Ok(()),
@@ -83,16 +103,21 @@ fn ensure_disconnected(active: Option<Service>, requested: Service) -> Result<()
     }
 }
 
+/// Ends the program in order and remembers what to start next.
+///
 /// The password exists only in memory and in the replacement process's environment.
 pub struct RestartCoordinator {
+    /// True once the program should end. Everything that runs for long watches it.
     pub quit: watch::Sender<bool>,
     target: Mutex<Option<RestartTarget>>,
 }
 impl RestartCoordinator {
+    /// Also returns a watcher for `quit`.
     pub fn new() -> (Arc<Self>, watch::Receiver<bool>) {
         let (quit, rx) = watch::channel(false);
         (Arc::new(Self { quit, target: Mutex::new(None) }), rx)
     }
+    /// Asks for a restart. Fails when one is already on its way.
     pub fn request(&self, target: RestartTarget) -> Result<()> {
         let mut pending = self.target.lock().unwrap();
         if pending.is_some() || *self.quit.borrow() { bail!("Nova is already restarting"); }
@@ -100,7 +125,9 @@ impl RestartCoordinator {
         self.quit.send_replace(true);
         Ok(())
     }
+    /// What to start next, once. None: just end.
     pub fn take_target(&self) -> Option<RestartTarget> { self.target.lock().unwrap().take() }
+    // Also true when Nova is ending without a restart.
     fn is_pending(&self) -> bool { self.target.lock().unwrap().is_some() || *self.quit.borrow() }
     fn close_without_restart(&self) {
         *self.target.lock().unwrap() = None;
@@ -108,21 +135,26 @@ impl RestartCoordinator {
     }
 }
 
+/// Runs the call for the console: connect, disconnect, mutes, and coming back after a drop.
 pub struct MumbleController {
     connection: tokio::sync::Mutex<Option<VoiceConnection>>,
     voices: Mutex<Option<Arc<crate::call_voices::CallVoices>>>,
+    // The service this process was started for. It never changes.
     active: Option<Service>,
     /// Set when the call starts, which can be after a wait to rejoin.
     video: Mutex<Option<Arc<crate::video::VideoLink>>>,
     status: Mutex<MumbleStatus>,
     discord_status: Mutex<DiscordStatus>,
     restart: Arc<RestartCoordinator>,
+    // False while a file is played instead of a microphone.
     can_connect: bool,
     mutes: Mutex<Option<crate::mute::MuteStore>>,
     local_muted: Mutex<Option<Arc<AtomicBool>>>,
+    // One change at a time.
     actions: tokio::sync::Mutex<()>,
     /// The current call, or the one she is waiting to get back to.
     call: Mutex<Call>,
+    // Where it is remembered that she was in a call.
     last_call: PathBuf,
 }
 
@@ -137,6 +169,9 @@ struct Call {
 }
 
 impl MumbleController {
+    /// `connection` is the call that was joined at the start; None for local audio. `startup_error`
+    /// is shown for the service that was tried, Discord when `startup_discord` is set. Also starts
+    /// watching for a lost connection.
     pub fn new(connection: Option<VoiceConnection>, restart: Arc<RestartCoordinator>,
                can_connect: bool, startup_error: Option<String>, startup_discord: bool) -> Arc<Self> {
         Self::build(connection, restart, can_connect, startup_error, startup_discord, Call::default(), rejoin::PATH.into())
@@ -266,11 +301,15 @@ impl MumbleController {
         });
         this
     }
+    /// The current Mumble state.
     pub fn status(&self) -> MumbleStatus { self.status.lock().unwrap().clone() }
+    /// The current Discord state.
     pub fn discord_status(&self) -> DiscordStatus { self.discord_status.lock().unwrap().clone() }
+    /// Whether `route` is the output of the call she is in.
     pub fn output_is_active(&self, route: crate::mute::MuteRoute) -> bool {
         output_for(self.active, route)
     }
+    /// Gives access to who is in the call, for [`people`](Self::people).
     pub fn attach_voices(&self, voices: Arc<crate::call_voices::CallVoices>) { *self.voices.lock().unwrap() = Some(voices); }
     /// Her camera, while she is in a Mumble call.
     pub fn video(&self) -> Option<Arc<crate::video::VideoLink>> { self.video.lock().unwrap().clone() }
@@ -278,10 +317,13 @@ impl MumbleController {
     pub fn people(&self) -> Vec<crate::call_voices::InCall> {
         self.voices.lock().unwrap().as_ref().map(|v| v.people()).unwrap_or_default()
     }
+    /// Gives access to the mutes. `local_muted` is the older flag for the microphone and is kept in
+    /// step.
     pub fn attach_mutes(&self, store: crate::mute::MuteStore, local_muted: Arc<AtomicBool>) {
         *self.mutes.lock().unwrap() = Some(store);
         *self.local_muted.lock().unwrap() = Some(local_muted);
     }
+    /// The current mutes. None before [`attach_mutes`](Self::attach_mutes).
     pub fn mute_snapshot(&self) -> Option<crate::mute::MuteSettings> {
         self.mutes.lock().unwrap().as_ref().map(|s| s.snapshot())
     }
@@ -349,6 +391,8 @@ impl MumbleController {
     fn unsaved_mutes(&self) -> bool {
         self.mutes.lock().unwrap().as_ref().is_some_and(|s| s.has_unsaved_mutes())
     }
+    /// Changes one mute. Fails when it could not be saved. If that leaves the output of a running
+    /// call open, the call is ended, because the bridge only reads the saved file.
     pub async fn set_mute(&self, route: crate::mute::MuteRoute, muted: bool) -> Result<()> {
         let _action = self.actions.lock().await;
         let store = self.mutes.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("Mute controls unavailable"))?;
@@ -384,6 +428,8 @@ impl MumbleController {
             }
         }
     }
+    /// Saves the settings and restarts into the call. `Ok` only means that the restart has begun.
+    /// Fails when a call is active, a mute could not be saved or the settings are not complete.
     pub async fn connect(&self, settings: MumbleSettings, password: Option<String>) -> Result<()> {
         let _action = self.actions.lock().await;
         let result = self.request_connect(settings, password).await;
@@ -410,6 +456,8 @@ impl MumbleController {
         self.set_state("restarting", "Restarting Nova to connect to Mumble…");
         Ok(())
     }
+    /// Leaves Mumble and goes back to local audio, by a restart. Does nothing when she is not
+    /// there.
     pub async fn disconnect(&self) {
         let _action = self.actions.lock().await;
         let guard = self.connection.lock().await;
@@ -423,10 +471,13 @@ impl MumbleController {
             self.set_state("restarting", "Restarting Nova with local audio…");
         }
     }
+    /// Call when the sound of the call stopped. Mumble is joined again; Discord goes back to local
+    /// audio.
     pub async fn connection_lost(&self) {
         let _action = self.actions.lock().await;
         self.restart_after_loss().await;
     }
+    /// The same as [`connect`](Self::connect) for Discord. The token is never saved.
     pub async fn discord_connect(&self, settings: DiscordSettings, token: String) -> Result<()> {
         let _action = self.actions.lock().await;
         let result = self.request_discord_connect(settings, token).await;
@@ -450,6 +501,7 @@ impl MumbleController {
         self.set_service_state(Service::Discord, "restarting", "Restarting Nova to connect to Discord…");
         Ok(())
     }
+    /// The same as [`disconnect`](Self::disconnect) for Discord.
     pub async fn discord_disconnect(&self) {
         let _action = self.actions.lock().await;
         let guard = self.connection.lock().await;

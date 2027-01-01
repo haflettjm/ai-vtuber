@@ -2,12 +2,15 @@
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, sync::Mutex};
 
+/// Load of this computer, for the console. It keeps the last reading, since use of the processor is
+/// the difference between two.
 #[derive(Default)]
 pub struct Machine {
     last: Mutex<Option<Ticks>>,
 }
 
 #[derive(Clone, Copy)]
+// In clock ticks since the start: `busy` and `total` for the computer, `own` for Nova.
 struct Ticks { busy: u64, total: u64, own: u64 }
 
 fn number(path: PathBuf) -> Option<u64> { fs::read_to_string(path).ok()?.trim().parse().ok() }
@@ -31,6 +34,8 @@ fn kb(text: &str, key: &str) -> Option<u64> {
 }
 
 impl Machine {
+    /// A reading as JSON. `nova_cpu_pct` is 100 for one full core. Values that cannot be read are
+    /// null, as the processor ones are the first time.
     pub fn read(&self) -> Value {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
         let now = fs::read_to_string("/proc/stat").ok().as_deref().and_then(cpu_ticks)

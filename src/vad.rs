@@ -9,10 +9,14 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// Length of one frame: 512 samples at 16 kHz.
 pub const FRAME_MS: u32 = 32;
 
+/// Says how likely a frame is speech. Closures work too, for tests.
 pub trait SpeechProb: Send {
+    /// 0 to 1 for one frame of 512 samples at 16 kHz. Call it for every frame in order.
     fn prob(&mut self, frame: &[f32]) -> f32;
+    /// Forgets the sound so far. Call it when the input was interrupted.
     fn reset(&mut self) {}
 }
 
@@ -22,7 +26,9 @@ impl<F: FnMut(&[f32]) -> f32 + Send> SpeechProb for F {
     }
 }
 
+/// Where `scripts/fetch-models.sh` puts the model.
 pub const SILERO_MODEL: &str = "models/silero_vad.onnx";
+// Samples of the last frame that go in front of the next one.
 const CONTEXT: usize = 64;
 
 /// Silero VAD v5/v6 (ONNX on CPU), fed the way the official code does: each 512-sample
@@ -35,10 +41,12 @@ pub struct SileroVad {
 }
 
 impl SileroVad {
+    /// Loads the model from [`SILERO_MODEL`].
     pub fn new() -> Result<Self> {
         Self::load(SILERO_MODEL)
     }
 
+    /// Fails when the file is missing or is not an ONNX model.
     pub fn load(path: &str) -> Result<Self> {
         use ort::session::{builder::GraphOptimizationLevel, Session};
         let session = Session::builder()?
@@ -71,6 +79,7 @@ impl SileroVad {
 }
 
 impl SpeechProb for SileroVad {
+    // A frame that fails counts as silence, so a broken model never starts an utterance.
     fn prob(&mut self, frame: &[f32]) -> f32 {
         self.run(frame).unwrap_or(0.0)
     }
@@ -81,18 +90,25 @@ impl SpeechProb for SileroVad {
     }
 }
 
+/// What a new frame led to.
 #[derive(Debug, PartialEq)]
 pub enum Segment {
+    /// Someone began to speak.
     Start,
     /// A silence boundary awaiting a local turn-completion judgment.
+    /// Only with Smart Turn. Answer with [`Segmenter::resolve_pause`]; `audio` is the last 8
+    /// seconds at most.
     Pause { id: u64, audio: Vec<f32> },
     /// The whole utterance, including pre-roll.
     End(Vec<f32>),
     /// Started like speech but had too few confident speech frames (a cough, a scratch,
     /// a click). Not transcribed: Whisper invents phrases like "Thank you." for noise.
+    /// Too short or too quiet to be speech. `confident_frames` is how many frames passed
+    /// `start_prob`.
     Discard { audio_s: f32, confident_frames: usize },
 }
 
+/// Cuts the stream of frames into utterances. Feed it with [`push`](Self::push).
 pub struct Segmenter {
     cfg: VadConfig,
     prob: Box<dyn SpeechProb>,
@@ -100,20 +116,27 @@ pub struct Segmenter {
     preroll_frames: usize,
     end_frames: usize,
     max_frames: usize,
+    // Speech frames in a row, before an utterance has begun.
     speech_run: usize,
+    // Silent frames in a row, within an utterance.
     silence_run: usize,
     /// Frames in the current utterance at or above start_prob.
     confident: usize,
+    // The current utterance; None between utterances.
     frames: Option<Vec<Vec<f32>>>,
     nova_speaking: Arc<AtomicBool>,
+    /// Speech probability of the newest frame, for the meter on the console.
     pub last_prob: f32,
     smart_turn: bool,
     pause_sequence: u64,
+    // The pause that waits for an answer.
     pause_id: Option<u64>,
+    // The answer for this pause was "not finished". It is not asked again before they speak.
     pause_rejected: bool,
 }
 
 impl Segmenter {
+    /// Times in `cfg` are rounded down to whole frames.
     pub fn new(cfg: VadConfig, prob: Box<dyn SpeechProb>) -> Self {
         let preroll_frames = (cfg.preroll_ms / FRAME_MS).max(1) as usize;
         let end_frames = (cfg.end_ms / FRAME_MS).max(1) as usize;
@@ -135,6 +158,7 @@ impl Segmenter {
         }
     }
 
+    /// Shares the flag that is true while Nova speaks. The stricter start values apply then.
     pub fn with_speaking_flag(mut self, flag: Arc<AtomicBool>) -> Self {
         self.nova_speaking = flag;
         self
@@ -143,9 +167,11 @@ impl Segmenter {
     /// Enable bounded semantic endpoint checks at silence boundaries.
     pub fn with_smart_turn(mut self) -> Self { self.smart_turn = true; self }
 
+    /// Whether an answer for this pause is still wanted. Any new sound makes it outdated.
     pub fn pause_is_current(&self, id: u64) -> bool { self.pause_id == Some(id) }
 
     /// Accept or reject only the currently pending silence boundary.
+    /// With `complete` the utterance ends here. An outdated id changes nothing.
     pub fn resolve_pause(&mut self, id: u64, complete: bool) -> Option<Segment> {
         if self.pause_id != Some(id) { return None; }
         self.pause_id = None;
@@ -160,10 +186,12 @@ impl Segmenter {
         } else { self.pause_rejected = true; None }
     }
 
+    /// Whether an utterance is running.
     pub fn speaking(&self) -> bool {
         self.frames.is_some()
     }
 
+    /// Throws away the current utterance and all state. Call it after a mute or a change of input.
     pub fn reset(&mut self) {
         self.preroll.clear();
         self.frames = None;
@@ -176,11 +204,13 @@ impl Segmenter {
         self.prob.reset();
     }
 
+    /// The utterance so far, for live guesses. Empty between utterances.
     pub fn current_audio(&self) -> Vec<f32> {
         self.frames.as_ref().map(|f| f.concat()).unwrap_or_default()
     }
 
     /// Ends the current utterance now (e.g. the source ran out).
+    /// None when there is no utterance. Too few speech frames or too little volume give a discard.
     pub fn flush(&mut self) -> Option<Segment> {
         let frames = self.frames.take()?;
         self.pause_id = None;
@@ -195,6 +225,8 @@ impl Segmenter {
         Some(Segment::End(frames.concat()))
     }
 
+    /// Takes the next frame and says what it led to, if anything. An utterance also ends when it
+    /// gets longer than `max_utterance_s`.
     pub fn push(&mut self, frame: Vec<f32>) -> Option<Segment> {
         let p = self.prob.prob(&frame);
         self.last_prob = p;

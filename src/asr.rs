@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 const RATE: f64 = 16_000.0;
+// Whisper makes up words for anything shorter.
 const MIN_AUDIO_S: f64 = 0.3;
 
 /// What Whisper heard, plus its own confidence numbers.
@@ -29,6 +30,7 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    /// A transcript that is sure of itself, for tests.
     pub fn text(t: &str) -> Self {
         Self { text: t.to_string(), no_speech_prob: 0.0, avg_token_prob: 1.0 }
     }
@@ -40,15 +42,18 @@ pub trait Engine: Send + 'static {
     fn transcribe(&mut self, audio: &[f32], beam: i32) -> Result<Transcript>;
 }
 
+/// Whisper on the GPU or CPU, as it was built. English only.
 pub struct WhisperEngine {
     state: whisper_rs::WhisperState,
     threads: i32,
     initial_prompt: String,
+    // See `normalize_speech`.
     normalize_audio: bool,
     model_path: String,
 }
 
 /// Scales quiet speech clips up to a clean peak before Whisper while leaving silence and loud speech untouched.
+/// Peaks under 0.012 are noise and over 0.45 are loud enough. The gain is 12 at most.
 pub fn normalize_speech(audio: &[f32]) -> Vec<f32> {
     let peak = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     if !(0.012..0.45).contains(&peak) {
@@ -59,6 +64,7 @@ pub fn normalize_speech(audio: &[f32]) -> Vec<f32> {
 }
 
 impl WhisperEngine {
+    /// Loads the model, which takes seconds. Fails when the file is missing.
     pub fn load(cfg: &AsrConfig) -> Result<Self> {
         whisper_rs::install_logging_hooks(); // keep whisper.cpp quiet
         let ctx = whisper_rs::WhisperContext::new_with_params(
@@ -162,7 +168,7 @@ impl WhisperEngine {
     }
 }
 
-/// Drops Whisper's sound annotations like "[BLANK_AUDIO]" or "(music)".
+/// Drops Whisper's sound annotations like `[BLANK_AUDIO]` or `(music)`.
 pub fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut depth = 0i32;
@@ -180,6 +186,7 @@ pub fn clean(text: &str) -> String {
 /// Average word probability above which a clip is good enough to learn a voice from.
 const CLEAR_WORDS: f32 = 0.7;
 
+// One clip for the worker. A dropped `reply` means that nobody wants the answer any more.
 struct Job {
     audio: Vec<f32>,
     beam: i32,
@@ -187,12 +194,15 @@ struct Job {
     reply: oneshot::Sender<(Result<Transcript>, Timing)>,
 }
 
+// Seconds in the queue and seconds of work.
 #[derive(Clone, Copy, Debug)]
 struct Timing {
     wait_s: f64,
     asr_s: f64,
 }
 
+/// The tag for someone in a call. With `voices` and the time the utterance began it gets the name
+/// of whoever was loudest. Any service but "discord" counts as Mumble.
 pub(crate) fn remote_speaker(service: &str, voices: Option<&crate::call_voices::CallVoices>, since: Option<std::time::Instant>) -> crate::speaker_id::SpeakerTag {
     let tag = match service {
         "discord" => crate::speaker_id::SpeakerTag::discord_guest(),
@@ -210,12 +220,15 @@ pub(crate) fn remote_speaker(service: &str, voices: Option<&crate::call_voices::
 pub struct Ear(Arc<Mutex<Option<(std::sync::mpsc::Sender<Job>, i32)>>>);
 
 /// Whisper reads 30 seconds at a time.
+/// The longest recording for [`Ear::write_down`], in seconds.
 pub const EAR_MAX_S: f64 = 30.0;
 
 impl Ear {
+    /// Whether a session is running that can listen.
     pub fn ready(&self) -> bool { self.0.lock().unwrap().is_some() }
 
     /// Text of 16 kHz mono audio, empty when nobody spoke in it.
+    /// Fails when the recording is too long or no session is running.
     pub async fn write_down(&self, audio: Vec<f32>) -> Result<String> {
         let secs = audio.len() as f64 / RATE;
         if secs > EAR_MAX_S { return Err(anyhow!("the recording is longer than {EAR_MAX_S} seconds")); }
@@ -231,7 +244,9 @@ impl Ear {
 /// Owns the Whisper worker thread and the partial/final logic.
 pub struct Transcriber {
     jobs: std::sync::mpsc::Sender<Job>,
+    // The worker is at it, so a live guess would only wait.
     busy: Arc<AtomicBool>,
+    // The newest utterance that is over. Late guesses for it are dropped.
     finished_uid: Arc<AtomicU64>,
     partial: Option<JoinHandle<()>>,
     interval: Duration,
@@ -245,6 +260,8 @@ pub struct Transcriber {
 }
 
 impl Transcriber {
+    /// Starts the worker thread, which ends with the last sender. `cfg` gives the interval and the
+    /// beam width; the model is already in `engine`.
     pub fn new(mut engine: impl Engine, cfg: &AsrConfig, bus: Bus) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let busy = Arc::new(AtomicBool::new(false));
@@ -280,20 +297,25 @@ impl Transcriber {
         }
     }
 
+    /// Turns on recognizing voices at the microphone.
     pub fn set_speaker_registry(&mut self, reg: Arc<crate::speaker_id::SpeakerRegistry>) {
         self.speaker_registry = Some(reg);
     }
 
+    /// Lets call audio be named after whoever was talking.
     pub fn set_call_voices(&mut self, voices: Arc<crate::call_voices::CallVoices>) {
         self.call_voices = Some(voices);
     }
 
+    /// Lets a page use the same Whisper through `ear`.
     pub fn lend(&self, ear: &Ear) { *ear.0.lock().unwrap() = Some((self.jobs.clone(), self.final_beam)); }
 
+    /// Results that were begun before a mute are dropped from now on.
     pub fn set_input_gate(&mut self, gate: crate::mute::MuteGate) { self.input_gate = Some(gate); }
 
     fn generation(&self) -> Option<u64> { self.input_gate.as_ref().map(|g| g.snapshot().generation) }
 
+    // A stopped worker shows as an error on the returned receiver.
     fn submit(jobs: &std::sync::mpsc::Sender<Job>, audio: Vec<f32>, beam: i32) -> oneshot::Receiver<(Result<Transcript>, Timing)> {
         let (reply, rx) = oneshot::channel();
         let _ = jobs.send(Job { audio, beam, queued_at: events::now(), reply });
@@ -305,14 +327,18 @@ impl Transcriber {
         self.voice_start_remote(uid, audio, false)
     }
 
+    /// The same for a caller when `remote` is true. Assumes Mumble.
     pub fn voice_start_remote(&mut self, uid: u64, audio: Arc<Mutex<Vec<f32>>>, remote: bool) {
         self.voice_start_service(uid, audio, remote.then(|| "mumble".to_string()))
     }
 
+    /// The same for a caller on `service`, "mumble" or "discord". None is the microphone.
     pub fn voice_start_service(&mut self, uid: u64, audio: Arc<Mutex<Vec<f32>>>, service: Option<String>) {
         self.voice_start_guarded(uid, audio, service, self.generation());
     }
 
+    /// The same with the mute generation of the moment the sound came in. Nothing is published once
+    /// that is outdated.
     pub fn voice_start_guarded(&mut self, uid: u64, audio: Arc<Mutex<Vec<f32>>>, service: Option<String>, generation: Option<u64>) {
         self.stop_partials();
         // Speech is noticed a little after it starts.
@@ -360,18 +386,23 @@ impl Transcriber {
     }
 
     /// Stops partials and transcribes the full utterance. Returns when FINAL_TEXT is published.
+    /// A clip without words gives VOICE_DISCARD instead, and a failure gives ERROR.
     pub fn voice_end(&mut self, uid: u64, audio: Vec<f32>) -> JoinHandle<()> {
         self.voice_end_remote(uid, audio, false)
     }
 
+    /// The same for a caller when `remote` is true. Assumes Mumble.
     pub fn voice_end_remote(&mut self, uid: u64, audio: Vec<f32>, remote: bool) -> JoinHandle<()> {
         self.voice_end_service(uid, audio, remote.then(|| "mumble".to_string()))
     }
 
+    /// The same for a caller on `service`. None is the microphone.
     pub fn voice_end_service(&mut self, uid: u64, audio: Vec<f32>, service: Option<String>) -> JoinHandle<()> {
         self.voice_end_guarded(uid, audio, service, self.generation())
     }
 
+    /// The same with the mute generation of the moment the sound came in. Voices at the microphone
+    /// are recognized at the same time.
     pub fn voice_end_guarded(&mut self, uid: u64, audio: Vec<f32>, service: Option<String>, generation: Option<u64>) -> JoinHandle<()> {
         self.stop_partials();
         self.finished_uid.fetch_max(uid, Ordering::SeqCst);
@@ -450,6 +481,7 @@ impl Transcriber {
         self.finished_uid.fetch_max(uid, Ordering::SeqCst);
     }
 
+    /// Stops the live guesses without ending the utterance.
     pub fn stop_partials(&mut self) {
         if let Some(h) = self.partial.take() {
             h.abort();
@@ -457,6 +489,7 @@ impl Transcriber {
     }
 }
 
+// A gate without a generation, or the other way round, is a mistake and stays closed.
 fn gate_permits(gate: Option<&crate::mute::MuteGate>, generation: Option<u64>) -> bool {
     match (gate, generation) {
         (Some(gate), Some(generation)) => gate.permits(generation),
@@ -473,6 +506,7 @@ fn publish_guarded(bus: &Bus, gate: Option<&crate::mute::MuteGate>, generation: 
     }
 }
 
+/// Rounds to three places, for numbers in events.
 pub fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }

@@ -9,6 +9,7 @@ use serde_json::Value;
 
 /// Said this recently, it is still the same talk and nothing to ask about.
 const SAME_TALK_S: f64 = 3600.0;
+/// Facts per question to the model, and questions per search, when tidying up.
 const MODEL_FACTS: usize = 40;
 const MODEL_ROUNDS: usize = 5;
 
@@ -17,12 +18,16 @@ const MODEL_ROUNDS: usize = 5;
 #[serde(default)]
 pub(super) struct FactNote {
     pub text: String,
+    /// Whom or what it is about, by name.
     pub about: String,
     /// person, thing, place or group.
     #[serde(rename = "type")]
     pub sort: String,
+    /// One of [`KINDS`].
     pub kind: String,
+    /// 1 to 9, as a fraction because models write it that way.
     pub importance: f64,
+    /// The name of the one who said it, or Nova.
     pub said_by: String,
     /// Another name of the same one, when it was said.
     pub also: String,
@@ -30,7 +35,8 @@ pub(super) struct FactNote {
     pub updates: Option<i64>,
 }
 
-/// Something to ask about next time.
+/// Something to ask about next time. `in_days` is when it happens, counted from now. 0 means that
+/// they did not say.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub(super) struct ThreadNote { pub who: String, pub text: String, pub kind: String, pub in_days: f64 }
@@ -41,6 +47,7 @@ pub(super) fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::Deserializ
     Ok(list.as_array().into_iter().flatten().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect())
 }
 
+/// Like [`lenient`], for facts, where a bare string is a fact too.
 pub(super) fn lenient_facts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<FactNote>, D::Error> {
     let list = Value::deserialize(d)?;
     Ok(list.as_array().into_iter().flatten().filter_map(|v| match v {
@@ -59,7 +66,7 @@ pub(super) fn lenient_numbers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<
 #[derive(Debug, Clone, PartialEq)]
 struct Voice {
     name: String,
-    /// "owner", "mumble:<name>", or empty for a voice nobody can tell.
+    /// `owner`, `mumble:<name>`, or empty for a voice nobody can tell.
     account: String,
     /// As it is stored with a fact: empty for her owner.
     from: String,
@@ -154,6 +161,8 @@ pub struct Familiar {
     pub ask: Vec<Thread>,
 }
 
+/// The search for proposals, as the memory page shows it. `note` says what went wrong, `made` is
+/// when the search ended, and everything is lost at a restart.
 #[derive(Default, Serialize, Clone)]
 pub struct TidyState { pub running: bool, pub note: String, pub made: f64, pub proposals: Vec<Proposal> }
 
@@ -215,6 +224,8 @@ impl Brain {
         self.mem.recall(&Moment { topic_only: young, counts: true, ..self.moment(emb, &said.join("\n"), Some(speaker), &present) }).await
     }
 
+    /// The settings for a recall at this moment. A speaker without a usable name counts only when
+    /// they are trusted.
     fn moment<'a>(&self, emb: &'a [f32], said: &'a str, speaker: Option<&SpeakerTag>, present: &'a [String]) -> Moment<'a> {
         let speaker = speaker.filter(|s| s.trusted || usable_name(&s.name).is_some()).map(|s| (crate::callers::key(s).unwrap_or_else(|| s.id.clone()), s.name.clone()));
         Moment { emb, said, speaker, present, topic_only: false, k: self.cfg.k_facts.max(0) as usize, max_distance: self.cfg.max_memory_distance, half_life_days: self.cfg.memory_half_life_days, counts: false }
@@ -340,6 +351,7 @@ impl Brain {
 
     // ---------- tidying up ----------
 
+    /// How the search for proposals is going, with what it found.
     pub fn tidy_state(&self) -> TidyState { self.tidy.lock().unwrap().clone() }
 
     /// Looks for proposals in the background. False when it is looking already.
@@ -363,6 +375,8 @@ impl Brain {
         true
     }
 
+    /// One search: fixed rules over all facts, then the model over the newest ones. A model that
+    /// does not answer is no error; the rules still count, and the note says so.
     async fn tidy_look(&self) -> Result<(Vec<Proposal>, String)> {
         let facts = self.mem.facts(self.cfg.memory_half_life_days).await?;
         let who = self.mem.who().await?;
@@ -402,9 +416,11 @@ impl Brain {
         Ok(n)
     }
 
+    /// Takes proposals off the list without doing anything.
     pub fn tidy_skip(&self, ids: &[usize]) { self.tidy.lock().unwrap().proposals.retain(|p| !ids.contains(&p.id)); }
 
-    /// Forgets a person with the caller notes, as one change that can be undone.
+    /// Forgets a person with the caller notes, as one change that can be undone. Returns how many
+    /// facts went.
     pub async fn forget_who(&self, id: i64) -> Result<usize> {
         let (accounts, facts) = self.mem.forget_who(id).await?;
         let mut gone = vec![];
@@ -413,6 +429,8 @@ impl Brain {
         Ok(facts)
     }
 
+    /// Takes back the last change by the owner, caller notes included. Returns what it was. Fails
+    /// when there is nothing to undo or the same memory has changed since.
     pub async fn undo_memory(&self) -> Result<String> {
         let u = self.mem.undo_last().await?;
         for (key, c) in u.callers { self.callers.put_back(&key, serde_json::from_value(c)?).await?; }
@@ -428,6 +446,7 @@ fn refused(text: &str, heard_from: &str) -> bool {
     passing(text) || crate::callers::has_slur(text) || crate::age::says_minor(&age) || heard && crate::callers::sensitive(text)
 }
 
+/// The question to the model. The answer is read by [`read_tidy`].
 fn tidy_prompt() -> String {
     format!("You tidy up the long-term notes of Nova, an AI who talks with friends. Each note has a number. Suggest changes; a person decides about them.\n\
 - merge: notes that say the same about the same one. Give all their numbers and one wording that keeps every detail.\n\
@@ -440,6 +459,8 @@ fn tidy_prompt() -> String {
 Return only JSON: {{\"proposals\":[{{\"do\":\"merge|change|drop\",\"facts\":[1,2],\"text\":\"\",\"about\":\"\",\"type\":\"person|thing|place|group\",\"kind\":\"\",\"importance\":5,\"why\":\"\"}}]}}", KINDS.join(", "))
 }
 
+/// Reads the proposals in a model's answer. Misshapen ones are left out. [`choose`] checks the rest
+/// against the facts.
 fn read_tidy(raw: &str) -> Result<Vec<Proposal>> {
     #[derive(Deserialize, Default)]
     #[serde(default)]

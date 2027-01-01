@@ -16,7 +16,7 @@ vrm_path = "assets/avatars/default.vrm"
 osc_addr = "127.0.0.1:9000"
 ```
 
-Only the configured file is served at `/avatar/model.vrm`. If the default file is absent, the binary serves a bundled copy of [Polydancer (CC0)](AVATAR-MODEL.md). `scripts/fetch-avatar.sh` installs the same verified asset in the ignored directory. A missing custom path returns 404. Use a separate filename for your own model, change `vrm_path`, restart `listen` and refresh OBS. Only configure files you are comfortable exposing to local clients.
+`vrm_path` is the avatar to start with. More avatars go next to it, each in a folder of its own with the `.vrm` file inside. They can be picked on the avatar page, and the choice is kept in `data/avatar_wardrobe.json`. `/avatar/model.vrm` serves the one in use. If the default file is absent, the binary serves a bundled copy of [Polydancer (CC0)](AVATAR-MODEL.md). `scripts/fetch-avatar.sh` installs the same verified asset in the ignored directory. A missing custom path returns 404. Put your own model in such a folder and pick it, or use a separate filename, change `vrm_path` and restart `listen`. Refresh OBS after that. Only configure files you are comfortable exposing to local clients.
 
 The sample is a stylized humanoid with vowel shapes and blink. It shows mood through posture but lacks dedicated emotion presets. Use a VRM with happy, angry, sad, relaxed and surprised expressions, blink, vowels, eye tracking and spring bones for the full performance. Motions and facial expressions depend on the rig's bindings.
 
@@ -42,7 +42,7 @@ Set `backend = "osc"` to mirror output while keeping the browser stage active. S
 | `/input/MoveForward`, `/input/MoveHorizontal`, `/input/LookHorizontal` | float -1..1, reset to zero on stop |
 | `/chatbox/input` | string, true |
 
-These are not universally writable VRChat parameters. Use a custom writable float such as `MouthOpen` for a jaw animator; VRChat's built-in `Voice` is audio-driven. Gesture strings require a receiver or bridge, not a VRChat expression parameter. UDP has no acknowledgement. Untrusted inputs cannot send chatbox, movement, trackers or arbitrary parameters. The PCM path has fixed destinations only. All HTTP controls remain loopback-only with `x-vtuber: 1` required for POST.
+These are not universally writable VRChat parameters. Use a custom writable float such as `MouthOpen` for a jaw animator; VRChat's built-in `Voice` is audio-driven. Gesture strings require a receiver or bridge, not a VRChat expression parameter. UDP has no acknowledgement. Untrusted inputs cannot send chatbox, movement, trackers or arbitrary parameters. The PCM path has fixed destinations only. All HTTP controls remain loopback-only with `x-vtuber: 1` required for POST; see [HTTP.md](HTTP.md).
 
 For a local packet check, stop any receiver first, then run `NOVA_TEST_OSC_DEFAULT_PORT=1 cargo test --release --locked -- --test-threads=1`. The test binds the port before sending and checks the datagrams. Without that variable it uses an ephemeral loopback port.
 

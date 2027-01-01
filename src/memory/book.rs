@@ -7,24 +7,31 @@ use crate::lorebook::Entry;
 use anyhow::{bail, Result};
 use serde::Serialize;
 
+/// The longest a fact can be, in characters. Longer ones are cut.
 pub const FACT_CHARS: usize = 300;
+/// The longest a diary entry can be, in characters.
 pub const DIARY_CHARS: usize = 2000;
 const DAY_S: f64 = 86_400.0;
 
+/// A fact as the memory page shows it.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct FactRow {
     pub id: i64,
     pub text: String,
+    /// When she first learned it.
     pub wall: f64,
+    /// When its text or strength last changed.
     pub updated: f64,
     /// 1 (small talk) to 10 (must not be forgotten)
     pub importance: i64,
     /// Never fades, and only the owner can change it.
     pub pinned: bool,
+    /// How often it came to mind, and when it last did (0 when never).
     pub recalls: i64,
     pub last_recall: f64,
     /// Who said it, when that was not the owner. Empty for the owner's own facts.
     pub heard_from: String,
+    /// One of [`super::KINDS`].
     pub kind: String,
     /// The entry it is about, also when that is only read from the names in its text.
     pub about: Option<i64>,
@@ -40,10 +47,12 @@ pub struct FactRow {
     pub freshness: f64,
 }
 
+/// The parts of memory the owner can look through and empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shelf { Facts, Diary, Lore, Talks, Opinions }
 
 impl Shelf {
+    /// Reads the name the page sends. `None` for anything else.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "facts" => Self::Facts,
@@ -84,8 +93,10 @@ pub fn kind_of(text: &str) -> &'static str {
     else { "other" }
 }
 
+/// The importance of a fact that came without one, guessed from its words.
 pub fn first_importance(text: &str) -> i64 { importance_of(kind_of(text)) }
 
+/// The importance a kind starts with. 10 is never given here: it is for the owner to choose.
 pub fn importance_of(kind: &str) -> i64 {
     match kind {
         "about them" | "health" => 9,
@@ -109,6 +120,7 @@ pub fn score(distance: f64, max_distance: f64, importance: i64, freshness: f64) 
 }
 
 impl Memory {
+    /// Adds the columns and tables of this part to an open database.
     pub(super) async fn open_book(conn: &turso::Connection) -> Result<()> {
         for column in [
             "importance INTEGER DEFAULT 5", "pinned INTEGER DEFAULT 0", "recalls INTEGER DEFAULT 0",
@@ -205,6 +217,9 @@ impl Memory {
         Ok(found.into_iter().take(k).map(|(_, r)| r).collect())
     }
 
+    /// Changes the text of a diary entry by hand. The running story is dropped when it was made
+    /// from this entry, and is then written again. Fails when the text is empty or the entry is
+    /// gone.
     pub async fn write_episode(&self, id: i64, summary: &str, emb: &[f32]) -> Result<()> {
         let summary = one_line(summary, DIARY_CHARS);
         if summary.is_empty() { bail!("the diary entry is empty"); }
@@ -232,6 +247,7 @@ impl Memory {
 
     // ---------- lorebook ----------
 
+    /// Every lorebook entry, the highest rank first.
     pub async fn lore(&self) -> Result<Vec<Entry>> {
         let conn = self.conn.lock().await;
         let mut rows = conn.query("SELECT id, title, content, keys, secondary, always, rank, enabled FROM lorebook ORDER BY rank DESC, id", ()).await.map_err(e)?;
@@ -289,6 +305,7 @@ impl Memory {
 
     // ---------- forgetting ----------
 
+    /// Deletes one row. False when it was gone already. Only facts can be brought back with undo.
     pub async fn forget(&self, shelf: Shelf, id: i64) -> Result<bool> {
         if shelf == Shelf::Facts && self.change_facts(&[id], &super::facts::FactChange::Forget).await.is_err() { return Ok(false); }
         if shelf == Shelf::Facts { return Ok(true); }
@@ -334,6 +351,7 @@ impl Memory {
         }.map_err(e)
     }
 
+    /// How many turns are saved, from all sessions.
     pub async fn talk_count(&self) -> Result<i64> {
         let conn = self.conn.lock().await;
         let mut rows = conn.query("SELECT COUNT(*) FROM turns", ()).await.map_err(e)?;

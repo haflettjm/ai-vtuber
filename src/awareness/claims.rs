@@ -2,9 +2,11 @@
 //! a missed one costs less than an invented one, and no words of a caller are ever passed on.
 use super::Place;
 
+/// What a claim is about: seeing her or hearing her.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Topic { Seen, Heard }
 
+/// A claim that people can (`yes`) or cannot see or hear her.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Claim { pub topic: Topic, pub yes: bool }
 

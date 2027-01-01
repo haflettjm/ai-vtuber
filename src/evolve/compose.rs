@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+/// What the tests say about one edit. Every pair is today, then with the edit.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Scores {
@@ -15,6 +16,7 @@ pub struct Scores {
     pub follows: (usize, usize),
     /// Tries without a fault in script, face or cue tags, today and with the edit.
     pub valid: (usize, usize),
+    /// How many replies were made for the turn, with each of the two prompts.
     pub tries: usize,
     /// The turn went right: see `follows`, or the judge's choice when nobody said what to change.
     pub fixed: bool,
@@ -39,6 +41,7 @@ pub fn refusal(s: &Scores) -> Option<String> {
     None
 }
 
+/// As good on both scores and better on one.
 fn beats(a: &Scores, b: &Scores) -> bool {
     let (x, y) = ((a.brevity.1, a.personality), (b.brevity.1, b.personality));
     x.0 >= y.0 && x.1 >= y.1 && x != y

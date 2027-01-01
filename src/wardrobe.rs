@@ -10,13 +10,17 @@ use std::time::{Duration, Instant};
 #[cfg(not(test))]
 const PATH: &str = "data/avatar_wardrobe.json";
 
+/// The choices of the operator. Saved in `data/avatar_wardrobe.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Wardrobe {
+    /// Id of the avatar in use.
     pub active_id: String,
+    /// Chosen values for each option, by avatar id.
     pub options_by_avatar: BTreeMap<String, serde_json::Map<String, Value>>,
 }
 
+/// Where the choices are saved.
 #[cfg(not(test))]
 pub fn path() -> PathBuf { PathBuf::from(PATH) }
 
@@ -35,6 +39,7 @@ impl Wardrobe {
         }).unwrap_or_default()
     }
 
+    /// Saves the choices. The error is a sentence for the operator.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let saved = serde_json::to_vec_pretty(self).map_err(anyhow::Error::from)
             .and_then(|raw| crate::mumble::write_private(path, &raw));
@@ -92,6 +97,7 @@ fn change(old: &Worn, new: &Worn, now: Instant) -> Option<(Vec<String>, Vec<Stri
     (!off.is_empty() || !on.is_empty()).then_some((off, on, now))
 }
 
+// Puts the chosen values into words, by what the avatar's manifest says about them.
 fn look_at(name: &str, manifest: &Value, values: &Value) -> Worn {
     let mut w = Worn { avatar: name.split(" (").next().unwrap_or(name).trim().to_string(), ..Default::default() };
     let controls = |group: &str| manifest["categories"][group].as_array().cloned().unwrap_or_default();

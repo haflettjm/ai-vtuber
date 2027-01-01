@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 /// Its rules are for people who are hurting. It may get more trigger examples and nothing else.
 pub const CARE: &str = "comfort";
 
+/// The name of this rule in [`locked_topic`]. Some callers allow talk about it, as no person is
+/// hurt by it.
 pub const PERMISSIONS: &str = "her permissions and rules";
 
 /// Words of the fixed rules. A `*` matches any ending, a space joins the words of a phrase.
@@ -34,6 +36,7 @@ const LOCKED: [(&str, &[&str]); 5] = [
     ]),
 ];
 
+/// Lower case words without punctuation; "don't" becomes "dont".
 pub(crate) fn words(text: &str) -> Vec<String> {
     text.to_lowercase().replace(['\'', '\u{2019}'], "").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
@@ -46,7 +49,7 @@ fn names_an_age(w: &[String]) -> bool {
     })
 }
 
-/// The fixed rule that a text is about.
+/// The name of the fixed rule that a text is about. Too careful on purpose.
 pub fn locked_topic(text: &str) -> Option<&'static str> {
     let w = words(text);
     let hit = |entry: &str| {
@@ -60,7 +63,7 @@ pub fn locked_topic(text: &str) -> Option<&'static str> {
     LOCKED.iter().find(|(_, list)| list.iter().any(|e| hit(e))).map(|(rule, _)| *rule)
 }
 
-/// Whether every `{...}` in the text is a cue she knows, or a described body move.
+/// The first `{...}` in the text that is neither a cue she knows nor a described body move.
 pub fn unknown_cue(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(at) = rest.find('{') {
@@ -123,6 +126,7 @@ pub fn check_text(file: &str, old: Option<&str>, new: &str) -> Result<(), String
     Ok(())
 }
 
+/// Only the trigger examples of a skill may change in its header, and none may go.
 fn same_header(was: &Skill, new: &Skill) -> Result<(), String> {
     if (&was.name, &was.description, was.always, &was.moves) != (&new.name, &new.description, new.always, &new.moves) { return Err("name, description, moves and always stay as they are".into()); }
     if let Some(gone) = was.examples.iter().find(|e| !new.examples.contains(e)) { return Err(format!("it drops a trigger example: {gone:?}")); }

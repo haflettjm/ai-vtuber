@@ -7,13 +7,19 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The `[identity]` section of config.toml.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IdentityConfig {
+    /// Off: whoever uses the microphone is the owner.
     pub enabled: bool,
+    /// Name of the owner in prompts and on their profile.
     pub owner_name: String,
+    /// The ECAPA voice model in ONNX format.
     pub model_path: String,
+    /// How alike a clip and a saved voice must be to match, as a cosine from -1 to 1.
     pub match_threshold: f32,
+    /// Learn the owner's voice from the first clear sentences.
     pub auto_enroll_owner: bool,
     /// Treat all audio from this source as an untrusted guest, without voice enrollment.
     pub untrusted_mic: bool,
@@ -35,15 +41,19 @@ impl Default for IdentityConfig {
     }
 }
 
+/// Who said something, as far as anyone can tell. It travels with every line.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpeakerTag {
+    /// "owner", "guest", the id of a saved voice, or "service:name" for callers and viewers.
     pub id: String,
     pub name: String,
     /// "owner" | "friend" | "guest" | "chat_viewer"
     pub role: String,
-    /// "mic" | "typed" | "stream_chat"
+    /// "mic" | "typed" | "stream_chat" | "mumble" | "discord"
     pub channel: String,
+    /// Whether this person may cause privileged actions. A name alone never earns it.
     pub trusted: bool,
+    /// Cosine similarity to the closest saved voice. None when no voices were compared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similarity: Option<f32>,
     /// The room of the call they are in.
@@ -52,6 +62,7 @@ pub struct SpeakerTag {
 }
 
 impl SpeakerTag {
+    /// A voice at the microphone that nobody recognized.
     pub fn guest_mic() -> Self {
         Self {
             id: "guest".into(), name: "Other voice".into(), role: "guest".into(),
@@ -59,13 +70,16 @@ impl SpeakerTag {
         }
     }
 
+    /// Someone in a Mumble call whose name is not known yet.
     pub fn mumble_guest() -> Self {
         Self { channel: "mumble".into(), ..Self::guest_mic() }
     }
 
+    /// Someone in a Discord call.
     pub fn discord_guest() -> Self {
         Self { channel: "discord".into(), ..Self::guest_mic() }
     }
+    /// The console is only open on this computer, so typed text comes from the owner.
     pub fn owner_typed(owner_name: &str) -> Self {
         Self {
             id: "owner".into(),
@@ -78,6 +92,7 @@ impl SpeakerTag {
         }
     }
 
+    /// The owner at the microphone.
     pub fn owner_mic(owner_name: &str, similarity: Option<f32>) -> Self {
         Self {
             id: "owner".into(),
@@ -90,6 +105,8 @@ impl SpeakerTag {
         }
     }
 
+    /// Someone in the chat of a stream. The platform is part of the id, so equal names on two
+    /// platforms stay two people.
     pub fn chat_viewer(author: &str, platform: &str) -> Self {
         let clean_author = if author.trim().is_empty() { "viewer" } else { author.trim() };
         let clean_plat = if platform.trim().is_empty() { "chat" } else { platform.trim() };
@@ -105,29 +122,40 @@ impl SpeakerTag {
     }
 }
 
+/// A voice she knows. Saved in the memory database.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpeakerProfile {
+    /// "owner" for the owner, else made from the name.
     pub id: String,
     pub name: String,
+    /// "owner", "friend" or "guest".
     pub role: String,
     pub trusted: bool,
+    /// How many clips were averaged into `emb`.
     pub samples: u32,
     /// The owner saved this voice. Otherwise she picked it up herself and it is provisional.
     #[serde(default)]
     pub saved: bool,
+    /// The voiceprint, of length 1. Private: it never goes into the event log.
     pub emb: Vec<f32>,
 }
 
+/// Turns a voice into numbers that can be compared.
 pub trait SpeakerEmbedder: Send + Sync {
+    /// The voiceprint of 16 kHz mono audio, scaled to length 1, so that the dot product of two is
+    /// their cosine similarity.
     fn embed_voice(&self, samples_16k: &[f32]) -> Result<Vec<f32>>;
 }
 
+/// The ECAPA-TDNN model, on the CPU.
 pub struct EcapaOnnx {
     session: Mutex<ort::session::Session>,
+    // Some exports want the relative length as a second input.
     num_inputs: usize,
 }
 
 impl EcapaOnnx {
+    /// Fails when the file is missing; `scripts/fetch-models.sh` gets it.
     pub fn load(path: &str) -> Result<Self> {
         use ort::session::{Session, builder::GraphOptimizationLevel};
         let session = Session::builder()?
@@ -179,7 +207,9 @@ const LEARN_CLIPS: usize = 3;
 /// How alike two clips must be to count as one voice. Stricter than `match_threshold`, because a
 /// wrong clip here spoils every later answer.
 const SAME_VOICE: f32 = 0.40;
+// The oldest clip goes when there are more.
 const KEPT_CLIPS: usize = 12;
+// Older clips are forgotten: someone else may sit there by now.
 const CLIP_AGE: Duration = Duration::from_secs(600);
 /// A profile stops moving after this many clips, so that late ones cannot carry it off.
 const MAX_SAMPLES: u32 = 20;
@@ -261,6 +291,7 @@ impl SpeakerEmbedder for FakeSpeakerEmbedder {
     }
 }
 
+/// Knows the saved voices and learns the owner's. Shared by the speech recognition and the brain.
 pub struct SpeakerRegistry {
     cfg: IdentityConfig,
     embedder: Option<Arc<dyn SpeakerEmbedder>>,
@@ -271,6 +302,7 @@ pub struct SpeakerRegistry {
 }
 
 impl SpeakerRegistry {
+    /// Without an `embedder` everyone at the microphone counts as the owner.
     pub fn new(
         cfg: IdentityConfig,
         embedder: Option<Arc<dyn SpeakerEmbedder>>,
@@ -285,10 +317,12 @@ impl SpeakerRegistry {
         }
     }
 
+    /// The config it was made with.
     pub fn config(&self) -> &IdentityConfig {
         &self.cfg
     }
 
+    /// A copy of all known voices.
     pub fn profiles(&self) -> Vec<SpeakerProfile> {
         self.profiles.lock().unwrap().clone()
     }
@@ -301,6 +335,7 @@ impl SpeakerRegistry {
         }
     }
 
+    // With one second to spare, for the echo of her voice.
     fn heard_nova(&self, samples: usize) -> bool {
         let length = Duration::from_secs_f64(samples as f64 / 16_000.0 + 1.0);
         let nova = self.nova.lock().unwrap();
@@ -308,6 +343,7 @@ impl SpeakerRegistry {
     }
 
     /// Identifies a 16 kHz mono mic utterance. Pass what it heard to [`Self::learn`] once the words are known.
+    /// Never fails: a clip that cannot be read belongs to a guest once any voice is known.
     pub fn identify_mic(&self, samples_16k: &[f32]) -> (SpeakerTag, Option<HeardVoice>) {
         if self.cfg.untrusted_mic {
             return (SpeakerTag::guest_mic(), None);
@@ -397,6 +433,8 @@ impl SpeakerRegistry {
     }
 
     /// Saves a voice on request. It replaces a provisional profile, and one of a different voice.
+    /// An empty name means the owner's, and an unknown role means "friend". Owner and friends are
+    /// trusted. The caller has to store the returned profile.
     pub fn enroll_embedding(&self, name: &str, role: &str, emb: &[f32], samples: u32) -> SpeakerProfile {
         let clean_name = if name.trim().is_empty() {
             self.cfg.owner_name.as_str()
@@ -434,6 +472,8 @@ impl SpeakerRegistry {
     }
 
     /// Saves the voice of the last few sentences.
+    /// Needs three clear clips of one voice from the last ten minutes. The error says what is
+    /// missing, in words for the person.
     pub fn enroll_last(&self, name: &str, role: &str) -> Result<SpeakerProfile> {
         let mut recent = self.recent.lock().unwrap();
         recent.clips.retain(|c| c.at.elapsed() < CLIP_AGE);
@@ -475,6 +515,7 @@ fn newest_voice(clips: &VecDeque<Clip>) -> Option<(Vec<f32>, u32)> {
     Some((sum, n))
 }
 
+// Cuts silence off both ends, but never leaves fewer than `min_keep` samples.
 fn trim_quiet_edges(samples: &[f32], win: usize, min_rms: f32, min_keep: usize) -> &[f32] {
     if samples.len() <= min_keep || win == 0 {
         return samples;
@@ -498,6 +539,7 @@ fn trim_quiet_edges(samples: &[f32], win: usize, min_rms: f32, min_keep: usize) 
     }
 }
 
+// A name as an id: lower case letters and digits, the rest as dashes.
 fn slug(s: &str) -> String {
     let out: String = s
         .to_lowercase()
