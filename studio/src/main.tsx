@@ -257,7 +257,7 @@ function App() {
 
   return <div className="app-shell">
     <aside className="rail">
-      <div className="brand-mark" aria-label="Nova" role="img">N</div>
+      <img className="brand-mark" src="/favicon.png" alt="Nova" />
       <nav aria-label="Studio views">{(Object.keys(names) as View[]).filter(item => item !== 'controls').map(navButton)}
         {pages.map(page => <a key={page.id} className="nav-item" href={page.href} aria-label={page.about} title={page.about} {...(page.away && { target: '_blank', rel: 'noopener' })}>
           <span className="nav-glyph" aria-hidden="true">{page.glyph}</span><span className="nav-label">{page.name}</span>

@@ -39,6 +39,7 @@ pub fn run(
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1260., 840.])
             .with_min_inner_size([960., 680.])
+            .with_icon(icons::app_icon())
             .with_app_id("ai-vtuber"),
         ..Default::default()
     };

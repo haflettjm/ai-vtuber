@@ -396,6 +396,12 @@ pub async fn serve_with_avatar_and_mumble(
     // The pages and their files, then the data behind them.
     let battle = brain.as_ref().map(|b| b.battle()).unwrap_or_default();
     let app = Router::new()
+        .route("/favicon.png", get(|| async {
+            ([(CONTENT_TYPE, "image/png"), (CACHE_CONTROL, "no-cache")], &include_bytes!("ui/favicon.png")[..])
+        }))
+        .route("/favicon.ico", get(|| async {
+            ([(CONTENT_TYPE, "image/x-icon"), (CACHE_CONTROL, "no-cache")], &include_bytes!("ui/favicon.ico")[..])
+        }))
         .route("/avatar", get(|| async {
             ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/avatar.html")))
         }))
