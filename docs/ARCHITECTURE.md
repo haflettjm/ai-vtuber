@@ -448,7 +448,7 @@ To join or leave, Nova replaces herself with a fresh start of the program, with 
 
 `src/ui.rs` serves everything on `127.0.0.1`. The pages are compiled into the program, except the 3D stage, which is read from its folder. All routes are in [HTTP.md](HTTP.md).
 
-- **Nova Studio** (`/studio/`) is a React app in `studio/` with the views Conversation, Performance, Avatar and Session. Session shows the console in a frame. After a change run `npm ci && npm run build` in `studio/` and commit `src/ui/studio/`.
+- **Nova Studio** (`/studio/`) is a React app in `studio/` with the views Conversation, Performance, Avatar and Console. Console shows the console in a frame. After a change run `npm ci && npm run build` in `studio/` and commit `src/ui/studio/`.
 - **The console** (`/`) is `src/ui/index.html`.
 - **Memory** and **Learning** share `nova.css`, which follows the Studio's look.
 - `nav.js` holds the links between pages, also for the Studio. `feed.js` shares one live connection between tabs. `history.js` joins saved and live messages in the console and the Studio.

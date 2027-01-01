@@ -1,22 +1,24 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { UIMessage } from 'ai';
-import { IconMicrophone, IconMicrophoneOff, IconVolume, IconVolumeOff } from '@tabler/icons-react';
+import { IconMicrophone, IconMicrophoneOff, IconVideo, IconVideoOff, IconVolume, IconVolumeOff } from '@tabler/icons-react';
 import { ConversationView } from './ConversationView';
 import { PerformanceView, type PerformanceEntry } from './PerformanceView';
 import { createStudioEvents } from '../../src/ui/studio-events.js';
 import { createHistory } from '../../src/ui/history.js';
-import { pages } from '../../src/ui/nav.js';
+import { pages, settings } from '../../src/ui/nav.js';
 import './styles.css';
 import './shell.css';
 
 type View = 'conversation' | 'performance' | 'avatar' | 'controls';
 type Route = 'local' | 'mumble' | 'discord';
 type Mutes = Partial<Record<`${Route}_input` | `${Route}_output` | 'deafened', boolean>>;
+/** Her camera in a call, as /integrations/mumble tells it. Null without a call that can show it. */
+type Video = { on: boolean; state: 'off' | 'starting' | 'live'; message: string } | null;
 type Past = { busy: boolean; failed: string; more: boolean };
 type Message = { key: number; role: 'user' | 'assistant' | 'system'; eventType: string; source: string; author: string | null; text: string; stage?: string | null; wall: number | null };
 const filters = [['all', 'All'], ['mic', 'Local mic'], ['typed', 'Typed'], ['mumble', 'Mumble'], ['discord', 'Discord'], ['chat', 'TikTok and chat'], ['unknown', 'Other']] as const;
-const names: Record<View, string> = { conversation: 'Conversation', performance: 'Performance', avatar: 'Avatar studio', controls: 'Session controls' };
+const names: Record<View, string> = { conversation: 'Conversation', performance: 'Performance', avatar: 'Avatar studio', controls: 'Console' };
 
 async function post(path: string, body?: unknown) {
   const result = await fetch(path, { method: 'POST', headers: { 'x-vtuber': '1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }).catch(() => { throw new Error('Could not reach Nova.'); });
@@ -27,11 +29,11 @@ async function post(path: string, body?: unknown) {
   return result;
 }
 
-const navGlyphs: Record<View, string> = { conversation: '✉︎', performance: '∿', avatar: '✦', controls: '⚙︎' };
-const navLabels: Record<View, string> = { conversation: 'Conversation', performance: 'Performance', avatar: 'Avatar', controls: 'Session' };
-const hashes: Record<View, string> = { conversation: 'conversation', performance: 'performance', avatar: 'avatar', controls: 'session' };
+const navGlyphs: Record<View, string> = { conversation: '✉︎', performance: '∿', avatar: '✦', controls: settings.glyph };
+const navLabels: Record<View, string> = { conversation: 'Conversation', performance: 'Performance', avatar: 'Avatar', controls: settings.name };
+const hashes: Record<View, string> = { conversation: 'conversation', performance: 'performance', avatar: 'avatar', controls: settings.id };
 /** The view that the address asks for, so that other pages can link to it. */
-const viewFromHash = () => (Object.keys(hashes) as View[]).find(id => `#${hashes[id]}` === location.hash) ?? 'conversation';
+const viewFromHash = () => (Object.keys(hashes) as View[]).find(id => `#${hashes[id]}` === location.hash) ?? (location.hash === '#session' ? 'controls' : 'conversation'); // its old address
 const places: Record<Route, string> = { local: 'Local mic', mumble: 'Mumble call', discord: 'Discord call' };
 const sourceName = (source: string) => filters.find(([id]) => id === source)?.[1] ?? 'Other';
 /** The time, with the day when it was not today. */
@@ -81,13 +83,16 @@ function App() {
   const history = useMemo(() => createHistory(events.past(() => setVersion(v => v + 1), setPast)), [events]);
   const changing = useRef(false);
   const [soundBusy, setSoundBusy] = useState(false);
+  const [video, setVideo] = useState<Video>(null);
+  const videoChanging = useRef(false);
+  const [videoBusy, setVideoBusy] = useState(false);
 
   async function refreshMutes() {
     try { const r = await fetch('/mutes'); if (!r.ok) throw new Error('Mute state unavailable'); const now = await r.json(); if (!changing.current) setMutes(now); }
     catch { setMutes({}); }
     // The buttons are for the source in use, as in the console: a call turns the local mic off.
     try {
-      const [mumble, discord] = await Promise.all(['mumble', 'discord'].map(async id => { const r = await fetch(`/integrations/${id}`); return r.ok ? String((await r.json()).state) : 'none'; }));
+      const [mumble, discord] = await Promise.all(['mumble', 'discord'].map(async id => { const r = await fetch(`/integrations/${id}`); if (!r.ok) return 'none'; const now = await r.json(); if (id === 'mumble' && !videoChanging.current) setVideo(now.state === 'connected' ? now.video ?? null : null); return String(now.state); }));
       if (mumble === 'connected' || mumble === 'waiting') setRoute('mumble');
       else if (discord === 'connected') setRoute('discord');
       else if (mumble !== 'restarting' && discord !== 'restarting') setRoute('local');
@@ -197,6 +202,13 @@ function App() {
     } catch (reason) { setMutes({}); setError(`Could not change the mute. ${(reason as Error).message}`); }
     finally { changing.current = false; setSoundBusy(false); }
   }
+  async function toggleVideo() {
+    if (videoChanging.current) return;
+    videoChanging.current = true; setVideoBusy(true);
+    try { setVideo(await (await post('/integrations/mumble/video', { on: !video?.on })).json()); setError(''); }
+    catch (reason) { setError(`Could not change the video. ${(reason as Error).message}`); }
+    finally { videoChanging.current = false; setVideoBusy(false); }
+  }
   async function interrupt() {
     try { await post('/interrupt'); setError(''); } catch (reason) { setError(`Could not interrupt. ${(reason as Error).message}`); }
   }
@@ -214,15 +226,21 @@ function App() {
   const entries = useMemo(() => events.logs() as PerformanceEntry[], [events, version]);
   const status = thinking ? 'submitted' : 'ready';
 
+  const navButton = (item: View) => {
+    const about = item === 'controls' ? settings.about : names[item];
+    return <button key={item} type="button" className={`nav-item${view === item ? ' active' : ''}${item === 'controls' ? ' last' : ''}`} aria-current={view === item ? 'page' : undefined} aria-label={about} title={about} onClick={() => open(item)}>
+      <span className="nav-glyph" aria-hidden="true">{navGlyphs[item]}</span><span className="nav-label">{navLabels[item]}</span>
+    </button>;
+  };
+
   return <div className="app-shell">
     <aside className="rail">
       <div className="brand-mark" aria-label="Nova" role="img">N</div>
-      <nav aria-label="Studio views">{(Object.keys(names) as View[]).map(item => <button key={item} type="button" className={view === item ? 'nav-item active' : 'nav-item'} aria-current={view === item ? 'page' : undefined} aria-label={names[item]} title={names[item]} onClick={() => open(item)}>
-        <span className="nav-glyph" aria-hidden="true">{navGlyphs[item]}</span><span className="nav-label">{navLabels[item]}</span>
-      </button>)}
+      <nav aria-label="Studio views">{(Object.keys(names) as View[]).filter(item => item !== 'controls').map(navButton)}
         {pages.map(page => <a key={page.id} className="nav-item" href={page.href} aria-label={page.about} title={page.about} {...(page.away && { target: '_blank', rel: 'noopener' })}>
           <span className="nav-glyph" aria-hidden="true">{page.glyph}</span><span className="nav-label">{page.name}</span>
-        </a>)}</nav>
+        </a>)}
+        {navButton('controls')}</nav>
     </aside>
     <main className="workspace" data-view={view}>
       <header className="topbar">
@@ -236,13 +254,16 @@ function App() {
             <button className={speaks ? 'control' : 'control muted'} disabled={!known || soundBusy} aria-pressed={known && !speaks} aria-label="Mute Nova’s voice" title={`Voice ${!known ? 'unknown' : speaks ? 'on' : 'off'}`} onClick={() => void toggle('output', !speaks)}>
               {speaks ? <IconVolume className="ui-icon" aria-hidden="true" size={17} /> : <IconVolumeOff className="ui-icon" aria-hidden="true" size={17} />}<span>Voice</span>
             </button>
+            <button className={video?.on ? 'control on' : 'control'} disabled={!video || lost || videoBusy} aria-pressed={!!video?.on} aria-label="Show Nova on video" title={!video ? 'Video works while she is in a Mumble call' : video.state === 'starting' ? 'Video is starting' : video.on ? 'Video on · Mumble call' : `Video off · Mumble call${video.message ? ` · ${video.message}` : ''}`} onClick={() => void toggleVideo()}>
+              {video?.on ? <IconVideo className="ui-icon" aria-hidden="true" size={17} /> : <IconVideoOff className="ui-icon" aria-hidden="true" size={17} />}<span>{video?.state === 'starting' ? 'Starting' : 'Video'}</span>
+            </button>
             <button className="control interrupt" aria-label="Stop Nova" title="Interrupt Nova" onClick={() => void interrupt()}><span className="stop-glyph" aria-hidden="true">■</span><span>Stop</span></button>
           </>}
-          {view === 'controls' && <a className="control console-link" href="/console" target="_blank" rel="noreferrer">Console <span aria-hidden="true">↗</span></a>}
+          {view === 'controls' && <a className="control console-link" href="/console" target="_blank" rel="noreferrer">Full page <span aria-hidden="true">↗</span></a>}
         </div>
       </header>
       <div className="notices" role="alert">
-        {/* The console in Session controls shows the same notices, with buttons. */}
+        {/* The console shows the same notices, with buttons. */}
         {view !== 'controls' && (lost ? <div className="error-banner">Connection lost. Reconnecting…</div> : wrong && <div className="error-banner">{wrong}</div>)}
         {error && <div className="error-banner">{error}<button type="button" className="control" aria-label="Dismiss error" onClick={() => setError('')}>×</button></div>}
       </div>
@@ -258,7 +279,7 @@ function App() {
       </div>
       {view === 'performance' && <PerformanceView entries={entries} tab={performanceTab} onTabChange={setPerformanceTab} filter={logFilter} onFilterChange={setLogFilter} />}
       <section key="avatar-stage" className={profileMode ? 'embedded-panel avatar-stage avatar-profile' : view === 'performance' ? 'embedded-panel avatar-stage avatar-mini' : 'embedded-panel avatar-stage'} hidden={!stageVisible} style={profileMode && profileRect ? { left: profileRect.left, top: profileRect.top, width: profileRect.width, height: profileRect.height } : undefined}>{!avatarReady && <div role="status" aria-live="polite" style={{position:"absolute",top:12,left:"50%",transform:"translateX(-50%)",width:"max-content",maxWidth:"calc(100% - 12px)",zIndex:6,padding:"8px 12px",borderRadius:10,background:"rgba(13,13,15,.92)",color:"#f8fafc",fontSize:12,pointerEvents:"auto"}}>{avatarSlow ? <>The avatar is taking long to load. <button type="button" onClick={retryAvatar} style={{textDecoration:"underline",marginLeft:4}}>Try again</button></> : "Loading avatar"}</div>}<div className="panel-heading stage-heading">{view === 'performance' ? <h2>Live avatar</h2> : <a className="external-link" href="/avatar" target="_blank" rel="noreferrer">Open avatar <span aria-hidden="true">↗</span></a>}</div>{avatarLoaded && <iframe ref={avatarFrame} title="Nova avatar studio" aria-hidden={profileMode || undefined} tabIndex={view === 'avatar' ? 0 : -1} src="/avatar?cam=half" onLoad={() => { setAvatarReady(false); setAvatarSlow(false); setAvatarEpoch(n => n + 1); avatarFrame.current?.contentWindow?.postMessage({ type: 'nova-stage-visibility', active: stageVisible, compact: view !== 'avatar' }, location.origin); }} />}</section>
-      {view === 'controls' && <section key="controls" className="embedded-panel session-panel" aria-label="Session settings"><iframe title="Nova session controls" src="/console?embed=studio" /></section>}
+      {view === 'controls' && <section key="controls" className="embedded-panel session-panel" aria-label="Console"><iframe title="Nova console" src="/console?embed=studio" /></section>}
     </main>
   </div>;
 }

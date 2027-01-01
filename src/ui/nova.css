@@ -38,6 +38,8 @@ body { margin:0; min-width:320px; background:var(--bg); color:var(--fg); font:va
 .rail a:not(.brand)[aria-current] { color:#ffd2c8; background:linear-gradient(100deg,rgba(255,153,69,.18),rgba(255,202,154,.07)); border-color:rgba(255,153,69,.32); box-shadow:inset 2px 0 var(--accent) }
 .rail .glyph { font:18px/1 system-ui,sans-serif }
 .rail .label { display:none }
+.rail a.last { flex-direction:column; gap:4px; width:56px; height:52px; margin-top:auto }
+.rail a.last .label { display:block; font-size:10px; line-height:1.2 }
 .icon { flex:none; width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
 .workspace { position:relative; min-width:0; padding:var(--space-5) var(--space-6) var(--space-6) }
 .topbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:var(--space-3); min-height:var(--control); margin-bottom:var(--space-4) }
@@ -49,6 +51,7 @@ body { margin:0; min-width:320px; background:var(--bg); color:var(--fg); font:va
   .rail .brand { display:none }
   .rail a:not(.brand) { flex-direction:column; gap:3px; width:auto; height:auto; min-height:48px; padding:4px 2px; border-radius:10px }
   .rail .glyph { font-size:16px }
+  .rail a.last { margin-top:0 }
   .rail .label { display:block; font-size:clamp(9px,2.5vw,10px); line-height:1.5 }
   .workspace { padding:var(--space-4) var(--space-3) }
   .topbar { margin-bottom:var(--space-3) }

@@ -9,6 +9,7 @@
 .stop-glyph { font-size: 11px; }
 .rail a.nav-item { text-decoration: none; }
 .console-link { text-decoration: none; }
+.topbar .control.on { color: #ffd2c8; background: #35261e; border-color: rgba(255, 153, 69, .5); }
 .companion-actions { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; }
 .companion-route { color: var(--fg-2); font-size: 12px; }
 .context-panel .companion-actions .primary-link { width: auto; min-height: 36px; align-items: center; gap: 8px; margin: 0; pointer-events: auto; background: #35261e; padding: 7px 12px; border-radius: 999px; }
@@ -17,6 +18,13 @@
 .session-panel iframe { border-top: 0; }
 @media (min-width: 1001px) {
   .conversation-layout .context-panel > .companion-actions { position: relative; z-index: 4; background: rgba(13, 13, 15, .88); padding: 8px 10px; border: 1px solid var(--studio-line); border-radius: 14px; }
+}
+/* The console stands apart at the bottom, with its name, so that it is easy to find. */
+@media (min-width: 621px) {
+  .rail nav { flex: 1; display: flex; flex-direction: column; align-items: center; min-height: 0; }
+  .rail nav .nav-item { flex: none; }
+  .rail nav .nav-item.last { flex-direction: column; gap: 4px; width: 56px; height: 52px; padding: 0; margin-top: auto; }
+  .rail nav .nav-item.last .nav-label { display: block; width: auto; font-size: 10px; line-height: 1.2; }
 }
 @media (max-width: 620px) {
   .rail nav { display: grid; grid-template-columns: repeat(7, auto); overflow: auto visible; width: 100%; gap: 2px; }
