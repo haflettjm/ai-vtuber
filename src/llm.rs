@@ -685,7 +685,8 @@ in your first response, with only what is asked for.";
 pub fn strip_think_and_fences(s: &str) -> &str {
     let trimmed = s.trim();
     let after_think = if trimmed.starts_with("<think>") {
-        trimmed.find("</think>").map(|end| trimmed[end + "</think>".len()..].trim()).unwrap_or(trimmed)
+        // Cut off while still thinking: there is no answer, and the thoughts are not for the room.
+        trimmed.find("</think>").map_or("", |end| trimmed[end + "</think>".len()..].trim())
     } else if let Some(end) = trimmed.find("</think>") {
         trimmed[end + "</think>".len()..].trim()
     } else {
@@ -935,6 +936,15 @@ mod tests {
         assert!(done);
         assert_eq!(usage, (120, 18));
         assert_eq!(emitted, "MOOD: happy | 0.1 | 0.0 | warm\nHey bro.");
+    }
+
+    #[test]
+    fn thoughts_that_were_cut_off_are_never_an_answer() {
+        assert_eq!(strip_think_and_fences("<think>they seem sad, so I should"), "");
+        assert_eq!(strip_think_and_fences("<think>hm</think>Hey."), "Hey.");
+        let mut filter = ThinkStreamFilter::default();
+        assert_eq!(filter.push("<think>they seem sad, so I should"), None);
+        assert_eq!(filter.flush(), None);
     }
 }
 

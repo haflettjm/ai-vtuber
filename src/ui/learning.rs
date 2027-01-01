@@ -248,8 +248,17 @@ mod tests {
             let want = |s: StatusCode| s == 403 || (path == "forget" && s == 422);
             assert!(want(bare) && want(elsewhere), "{path}: {bare} {elsewhere}");
         }
-        for path in ["data", "status"] {
-            assert_eq!(c.get(format!("{}learning/{path}", p.url)).header("host", "evil.example").send().await.unwrap().status(), 403);
+        for path in ["", "events", "status", "speakers", "mutes", "voices", "situation", "audit/turns", "integrations/mumble", "studio/", "no-such-page", "learning/data", "learning/status"] {
+            for host in ["evil.example", "evil.example:8766", "127.0.0.1.evil.example", "localhost.evil.example:80"] {
+                assert_eq!(c.get(format!("{}{path}", p.url)).header("host", host).send().await.unwrap().status(), 403, "{path} {host}");
+            }
+        }
+        for path in ["say", "chat", "mute", "voice", "brain", "interrupt", "integrations/mumble/disconnect"] {
+            let r = c.post(format!("{}{path}", p.url)).header("x-vtuber", "1").header("host", "evil.example").json(&json!({})).send().await.unwrap();
+            assert_eq!(r.status(), 403, "{path}");
+        }
+        for host in ["127.0.0.1:8766", "localhost:8766", "[::1]:8766"] {
+            assert_eq!(c.get(format!("{}status", p.url)).header("host", host).send().await.unwrap().status(), 200, "{host}");
         }
         assert_eq!(c.post(format!("{}learning/forget", p.url)).json(&json!({"id": 1})).send().await.unwrap().status(), 403);
         assert_eq!(p.store.load("p1").unwrap().state.as_str(), "staged");

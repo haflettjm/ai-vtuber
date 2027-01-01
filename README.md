@@ -45,7 +45,7 @@ ears  ->  brain  ->  voice
 | Brain | Any OpenAI-compatible model, local or hosted |
 | Voice | ElevenLabs |
 | Memory | A local Turso database with embeddings |
-| Body | VRM avatars in the browser, on a stage forked from Project XiaoChun |
+| Body | VRM avatars on a 3D stage in the browser |
 | Calls | Mumble. Discord is experimental |
 | Control room | Nova Studio, in your browser, on your computer only |
 
@@ -93,8 +93,7 @@ Her memory and logs stay on your computer. Her words do not always: if you use a
 
 ## Credits
 
-- The 3D stage is a fork of Project XiaoChun by FireTable, MIT licensed. See [theater/](theater).
-- Notices for the other borrowed parts are in [licenses/](licenses).
+- Third-party code keeps its own license. The notices are in [licenses/](licenses) and [theater/LICENSE](theater/LICENSE).
 - Everyone in the voice channel who kept telling her she was wrong.
 
 There is no license for the rest of the code yet.
