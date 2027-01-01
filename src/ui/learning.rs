@@ -248,7 +248,7 @@ mod tests {
             let want = |s: StatusCode| s == 403 || (path == "forget" && s == 422);
             assert!(want(bare) && want(elsewhere), "{path}: {bare} {elsewhere}");
         }
-        for path in ["", "events", "status", "speakers", "mutes", "voices", "situation", "audit/turns", "integrations/mumble", "studio/", "no-such-page", "learning/data", "learning/status"] {
+        for path in ["", "events", "status", "speakers", "mutes", "voices", "situation", "audit/turns", "thoughts", "thoughts/1", "integrations/mumble", "studio/", "no-such-page", "learning/data", "learning/status"] {
             for host in ["evil.example", "evil.example:8766", "127.0.0.1.evil.example", "localhost.evil.example:80"] {
                 assert_eq!(c.get(format!("{}{path}", p.url)).header("host", host).send().await.unwrap().status(), 403, "{path} {host}");
             }

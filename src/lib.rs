@@ -53,6 +53,7 @@ pub mod mute;
 pub mod rejoin;
 pub mod perf;
 pub mod usage;
+pub mod thoughts;
 pub mod video;
 pub mod operator;
 pub mod persona;

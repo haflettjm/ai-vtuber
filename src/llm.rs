@@ -8,7 +8,7 @@
 pub mod brains;
 
 use anyhow::{anyhow, bail, Context, Result};
-use crate::usage;
+use crate::{thoughts, usage};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -323,14 +323,22 @@ impl Llm for OpenAiCompat {
         Box::pin(async move {
             let body = build_chat_body(&self.cfg, &messages, json_mode);
             let t = Instant::now();
-            let r = self.send(&body).await?;
+            let mut call = thoughts::Call::start(usage::job_now(), &self.cfg.model, &body);
+            let r = self.send(&body).await.inspect_err(|e| call.failed(format!("{e:#}")))?;
             let status = r.status();
-            let v: Value = r.json().await.context("chat response")?;
+            let v: Value = r.json().await.inspect_err(|e| call.failed(e)).context("chat response")?;
             if !status.is_success() {
-                bail!("LLM error ({status}): {}", if v["error"].is_null() { &v["detail"] } else { &v["error"] });
+                let why = format!("LLM error ({status}): {}", if v["error"].is_null() { &v["detail"] } else { &v["error"] });
+                call.failed(&why);
+                bail!(why);
             }
             self.answered();
-            let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+            let message = &v["choices"][0]["message"];
+            let raw = message["content"].as_str().unwrap_or_default();
+            call.answer = raw.into();
+            call.reasoning = reasoning_of(message).into();
+            call.tokens = (v["usage"]["prompt_tokens"].as_u64().unwrap_or(0), v["usage"]["completion_tokens"].as_u64().unwrap_or(0));
+            call.done();
             let text = strip_think_and_fences(raw).to_string();
             Ok(ChatReply {
                 text,
@@ -352,11 +360,14 @@ impl Llm for OpenAiCompat {
             body["stream"] = json!(true);
             body["stream_options"] = json!({"include_usage": true});
             let t = Instant::now();
-            let mut resp = self.send(&body).await?;
+            let mut call = thoughts::Call::start(usage::job_now(), &self.cfg.model, &body);
+            let mut resp = self.send(&body).await.inspect_err(|e| call.failed(format!("{e:#}")))?;
             let status = resp.status();
             if !status.is_success() {
                 let err_body = resp.text().await.unwrap_or_default();
-                bail!("LLM error ({status}): {err_body}");
+                let why = format!("LLM error ({status}): {err_body}");
+                call.failed(&why);
+                bail!(why);
             }
             let mut line_buf = Vec::<u8>::new();
             let mut filter = ThinkStreamFilter::default();
@@ -364,7 +375,7 @@ impl Llm for OpenAiCompat {
             let mut prompt_tokens = 0u64;
             let mut completion_tokens = 0u64;
             let mut done = false;
-            while let Some(chunk) = resp.chunk().await? {
+            while let Some(chunk) = resp.chunk().await.inspect_err(|e| call.failed(e))? {
                 line_buf.extend_from_slice(&chunk);
                 let mut consumed = 0usize;
                 while let Some(nl) = line_buf[consumed..].iter().position(|&b| b == b'\n') {
@@ -374,10 +385,17 @@ impl Llm for OpenAiCompat {
                         if let Some((pt, ct)) = ev.usage {
                             prompt_tokens = pt;
                             completion_tokens = ct;
+                            call.tokens = (pt, ct);
+                        }
+                        if !ev.reasoning.is_empty() {
+                            call.begun();
+                            call.reasoning.push_str(&ev.reasoning);
                         }
                         if !ev.delta.is_empty() {
                             if full_raw.is_empty() { self.answered(); }
                             full_raw.push_str(&ev.delta);
+                            call.begun();
+                            call.answer.push_str(&ev.delta);
                             if let Some(out) = filter.push(&ev.delta) {
                                 on_delta(&out);
                             }
@@ -399,9 +417,11 @@ impl Llm for OpenAiCompat {
                     if let Some((pt, ct)) = ev.usage {
                         prompt_tokens = pt;
                         completion_tokens = ct;
+                        call.tokens = (pt, ct);
                     }
                     if !ev.delta.is_empty() {
                         full_raw.push_str(&ev.delta);
+                        call.answer.push_str(&ev.delta);
                         if let Some(out) = filter.push(&ev.delta) {
                             on_delta(&out);
                         }
@@ -411,6 +431,7 @@ impl Llm for OpenAiCompat {
             if let Some(tail) = filter.flush() {
                 on_delta(&tail);
             }
+            call.done();
             self.answered();
             let text = strip_think_and_fences(&full_raw).to_string();
             Ok(ChatReply {
@@ -468,6 +489,8 @@ impl Llm for OpenAiCompat {
 #[derive(Default)]
 struct SseLineOutcome {
     delta: String,
+    /// Only for the Thoughts view; it is never part of the answer.
+    reasoning: String,
     /// Prompt and completion tokens.
     usage: Option<(u64, u64)>,
     done: bool,
@@ -494,7 +517,13 @@ fn parse_sse_line(line: &str) -> Option<SseLineOutcome> {
     if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
         out.delta = delta.to_string();
     }
+    out.reasoning = reasoning_of(&v["choices"][0]["delta"]).to_string();
     Some(out)
+}
+
+/// Reasoning that a server sends beside the answer. Servers do not agree on its name.
+fn reasoning_of(message: &Value) -> &str {
+    message["reasoning_content"].as_str().or_else(|| message["reasoning"].as_str()).unwrap_or_default()
 }
 
 /// Holds back a `<think>` block at the start of a stream. Once it is over, or once the answer
