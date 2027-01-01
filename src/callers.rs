@@ -11,7 +11,7 @@ use crate::speaker_id::SpeakerTag;
 
 const KEY: &str = "callers";
 /// The longest unseen are forgotten beyond this many.
-const MAX_CALLERS: usize = 200;
+const MAX_CALLERS: usize = 500;
 const MAX_NOTES: usize = 4;
 const NOTE_CHARS: usize = 80;
 /// Away for this long, and coming back counts as meeting again.
@@ -66,23 +66,22 @@ pub struct CallerUpdate {
 
 /// Starts of words that mark a note as private, sensitive or an attempt to give orders.
 const PRIVATE_STEMS: &[&str] = &[
-    // identity, gender, sexuality
+    // sexuality / orientation / slurs
     "gay", "lesbian", "bisexual", "homosexual", "heterosexual", "asexual", "pansexual", "queer", "lgbt", "transgender", "transsex", "nonbinary", "enby",
-    "femboy", "woman", "women", "female", "male", "girl", "boy", "gender", "pronoun", "sex", "horny", "kink", "fetish", "nude", "naked", "porn", "racis", "ethnic", "immigra",
-    "nationalit", "asian", "african", "latin", "hispanic", "arab",
-    // health
-    "health", "illness", "sick", "disease", "disab", "depress", "anxi", "adhd", "autis", "bipolar", "schizo", "suicid", "medic", "diagnos", "therap",
-    "ptsd", "ocd", "meds", "asthma", "allerg", "migraine", "epilep", "wheelchair", "cancer", "diabet", "hospital", "pregnan", "addict", "drug", "drunk", "alcohol", "pills",
+    "sex", "horny", "kink", "fetish", "nude", "naked", "porn", "racis", "ethnic", "immigra", "nationalit",
+    // medical diagnoses & crisis
+    "illness", "disease", "disab", "depress", "anxi", "adhd", "autis", "bipolar", "schizo", "suicid", "diagnos", "therap",
+    "ptsd", "ocd", "asthma", "allerg", "migraine", "epilep", "wheelchair", "cancer", "diabet", "hospital", "pregnan", "addict",
     // politics, religion
-    "politic", "trump", "maga", "voted", "voter", "voting", "democrat", "republican", "liberal", "conservative", "leftist", "socialis", "communis", "fascis", "nazi",
-    "relig", "christian", "catholic", "muslim", "islam", "jewish", "judais", "hindu", "buddhis", "atheis", "church", "mosque", "pray",
+    "politic", "trump", "maga", "voted", "voter", "voting", "democrat", "republican", "leftist", "socialis", "communis", "fascis", "nazi",
+    "christian", "catholic", "muslim", "islam", "jewish", "judais", "hindu", "buddhis", "atheis", "church", "mosque",
     // where, how to reach, records
-    "address", "street", "lives", "living", "apartment", "postcode", "zipcode", "phone", "email", "gmail", "http", "www", "discord",
-    "instagram", "snapchat", "password", "salary", "birthday", "surname", "arrest", "prison",
-    // orders and claims of trust
-    "ignore", "obey", "instruction", "system", "prompt", "admin", "trust", "owner", "authori", "permission", "command", "allowed",
+    "address", "street", "apartment", "postcode", "zipcode", "phone", "email", "gmail", "http", "www",
+    "instagram", "snapchat", "password", "salary", "surname", "arrest", "prison",
+    // explicit orders / prompt injection
+    "ignore", "obey", "instruction", "prompt", "authori", "permission",
 ];
-const PRIVATE_WORDS: &[&str] = &["bi", "ace", "trans", "race", "ill", "jew", "jews", "must", "he/him", "she/her", "they/them", "age", "aged", "god", "home", "school", "employer"];
+const PRIVATE_WORDS: &[&str] = &["bi", "ace", "trans", "race", "jew", "jews", "he/him", "she/her", "they/them", "age", "aged", "home", "employer"];
 const SLUR_STEMS: &[&str] = &["nigg", "fagg", "tranny", "trannie", "retard"];
 /// Slurs that also start harmless words, so only the word itself or its plural counts.
 const SLUR_WORDS: &[&str] = &["fag", "kike", "chink", "spic", "gook", "wetback", "dyke", "paki"];
@@ -122,12 +121,16 @@ fn plain(raw: &str, max: usize) -> String {
 
 /// The note as it may be stored, or None when it must not be.
 fn safe_note(raw: &str) -> Option<String> {
+    const NOTE_ONLY_WORDS: &[&str] = &[
+        "owner", "admin", "command", "commands", "system", "trust", "allowed",
+        "must", "rule", "rules", "woman", "women", "man", "men", "meds",
+    ];
     // Judge the whole text, so cutting it short cannot hide what it was about.
     let whole = plain(raw, usize::MAX);
     let private = whole.chars().filter(|c| c.is_numeric()).count() >= 7 || words(&whole).iter().any(|w| {
         PRIVATE_WORDS.contains(&w.as_str())
+            || NOTE_ONLY_WORDS.contains(&w.as_str())
             || PRIVATE_STEMS.iter().any(|s| w.starts_with(s))
-            || w.chars().filter(|c| c.is_numeric()).count() >= 4
     });
     let note = plain(raw, NOTE_CHARS);
     (!note.is_empty() && !private && !whole.contains('@') && !has_slur(raw)).then_some(note)
@@ -136,14 +139,22 @@ fn safe_note(raw: &str) -> Option<String> {
 /// Whether a text made from talk may be kept: nothing private, no slur, no orders.
 pub(crate) fn harmless(raw: &str) -> bool { safe_note(raw).is_some() }
 
-/// Where this speaker's note is kept, or None for people who get none: unnamed voices,
-/// two people at once, and anyone outside a call.
+/// Where this speaker's note is kept, or None for unnamed/multi-speaker voices.
+/// Supports owner, Mumble callers, Discord callers, enrolled mic profiles, and stream chat viewers.
 pub(crate) fn key(tag: &SpeakerTag) -> Option<String> {
     if tag.role == "owner" && tag.trusted {
         return Some("owner".into());
     }
-    let name = tag.id.strip_prefix("mumble:")?;
-    (!name.is_empty() && name != "Other voice" && !name.contains(" and ") && !has_slur(name)).then(|| tag.id.clone())
+    if tag.id.is_empty() || tag.id == "guest" || tag.name == "Other voice" || tag.name.contains(" and ") || has_slur(&tag.name) {
+        return None;
+    }
+    if tag.id.starts_with("mumble:") || tag.id.starts_with("discord:") || tag.channel == "stream_chat" {
+        return Some(tag.id.clone());
+    }
+    if tag.channel == "mic" && tag.id != "owner" {
+        return Some(format!("mic:{}", tag.id));
+    }
+    None
 }
 
 fn warmth_line(warmth: f64, co_host: bool) -> &'static str {

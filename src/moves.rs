@@ -566,19 +566,6 @@ pub(crate) fn wish_from(line: &str) -> bool {
     true
 }
 
-/// Now and then a reply comes without a description of her body. Then the move is made up from her
-/// words. `raw` is what has arrived of the reply. Does nothing with a local model, which cannot
-/// write a move while it writes a reply.
-pub(crate) fn improvise(raw: &str) {
-    if MAKER.lock().unwrap().as_ref().is_none_or(|m| m.llm.idle().is_some()) { return; }
-    if names().iter().any(|n| raw.contains(&format!("{{gesture:{n}}}"))) { return; }
-    let Some((_, words)) = crate::script::split_mood_note(crate::llm::strip_think_and_fences(raw)) else { return };
-    let words = crate::script::plain_text_str(&crate::script::performance(words).0);
-    let words: String = words.chars().filter(|c| c.is_alphanumeric() || " ,'-?!".contains(*c)).take(140).collect();
-    if words.trim().len() < 3 { return; }
-    if let Err(e) = make(&format!("lively body language while saying: {}", words.trim()), None, false, true) { eprintln!("New move: {e}"); }
-}
-
 /// The speaker's model with room for a long answer. It uses another slot, so that the prompt cache
 /// of her replies stays as it is.
 pub fn llm_config(speaker: &LlmConfig) -> LlmConfig {
@@ -587,6 +574,12 @@ pub fn llm_config(speaker: &LlmConfig) -> LlmConfig {
 
 /// Lets her make moves with this model.
 pub fn start(llm: Arc<dyn Llm>, bus: Bus) { *MAKER.lock().unwrap() = Some(Arc::new(Maker { llm: crate::usage::tagged(llm, crate::usage::MOVES), bus })); }
+
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    cancel();
+    *MAKER.lock().unwrap() = None;
+}
 
 /// Starts a new move in the background and returns its number. `mid_reply`: she wished for it while
 /// talking, so it is kept as one she made up. Such a job gives way to the next one; a job from the
@@ -616,6 +609,7 @@ pub(crate) fn make(about: &str, seconds: Option<f64>, looped: bool, mid_reply: b
     // Listen from this moment: the reply that asked for the move may end before the task starts.
     let talk = Talk::new(&maker.bus, mid_reply);
     // The rules for someone under 18 are in her general instructions, and nothing is added to those.
+    // Looping moves use JSON keyframe form; one-shot moves use POSE_FORM + motion skills.
     let skilled = !looped && !YOUNG.load(Ordering::Relaxed);
     let task = tokio::spawn(async move {
         let know = if skilled { know::choose(if too_far(&about) { NO_NO } else { &about }).await } else { vec![] };
@@ -661,7 +655,7 @@ impl Talk {
     fn hear(&mut self, kind: &str) -> Option<bool> {
         match kind {
             events::USER_TURN => { self.turn = Some(Instant::now()); Some(true) }
-            events::FINAL_TEXT | events::TYPED_TEXT | events::CHAT_MESSAGE => Some(true),
+            events::FINAL_TEXT | events::TYPED_TEXT => Some(true),
             events::REPLY | events::LLM_ERROR | events::TURN_CANCEL | events::SPEECH_END => { self.turn = None; Some(false) }
             _ => None,
         }
@@ -704,7 +698,7 @@ async fn think(llm: &dyn Llm, mut talk: Talk, id: u64, about: &str, seconds: Opt
     let mut ask = format!("Create this move: {wanted}\n");
     if live { ask.push_str("It goes with a line she is saying now: 3 to 6 seconds.\n"); }
     if let Some(s) = seconds { ask.push_str(&format!("It takes {s} seconds.\n")); }
-    if looped { ask.push_str("It repeats, so the last pose must equal the first pose.\n"); }
+    if looped { ask.push_str("It repeats seamlessly, so the last pose must match the first pose smoothly.\n"); }
     let system = if looped { system_prompt() } else { motion::now().prompt_with(know) };
     if let Some(job) = library().job.as_mut().filter(|j| j.id == id) { job.made_with = (version(&system), know.iter().map(know::KnowHow::tag).collect()); }
     let mut messages = vec![Msg::system(system), Msg::user(ask)];
@@ -1322,7 +1316,7 @@ pub(crate) mod tests {
     async fn she_can_ask_for_a_move_and_use_it_by_name_afterwards() {
         use crate::script::{performance, Cue};
         start(Arc::new(crate::llm::FakeLlm(|_, _| String::new())), Bus::new());
-        assert_eq!(version(&how()), "f77848d5", "without a learned copy it is the text from before");
+        assert_eq!(version(&how()), "b1e08678", "without a learned copy it is the text from before");
         let (script, m) = maker(&["2 happy\n0.5 hp 0 20 0 lh up\n1 hp 0 -10 0".to_string()], 1);
         start(m.llm, m.bus.clone());
         assert!(how().contains("{move:"));

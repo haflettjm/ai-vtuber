@@ -66,8 +66,8 @@ impl Default for OperatorConfig {
             wants_floor_yes: 0.70,
             wants_floor_no: 0.35,
             interject_yes: 0.60,
-            comedic_yes: 0.72,
-            chime_in_cooldown_s: 25.0,
+            comedic_yes: 0.62,
+            chime_in_cooldown_s: 15.0,
             hold_extra_ms: 650,
             ignore_unknown_speakers: false,
         }

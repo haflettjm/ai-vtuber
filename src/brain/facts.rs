@@ -97,10 +97,21 @@ fn voices(turns: &[TurnRow], owner_name: &str) -> Vec<Voice> {
         };
         cuts.sort();
         cuts.dedup();
-        if cuts.first().is_some_and(|c| c.0 == 0) {
-            for (i, (at, who)) in cuts.iter().enumerate() {
-                let end = cuts.get(i + 1).map_or(t.text.len(), |c| c.0);
-                say(who, false, &t.text[at + who.len() + 2..end]);
+        // Keep only strictly advancing, non-overlapping speaker prefix cuts.
+        let mut safe_cuts: Vec<(usize, &str)> = Vec::new();
+        for (at, who) in cuts {
+            let min_next = safe_cuts.last().map_or(0, |(p, w)| p + w.len() + 2);
+            if at >= min_next {
+                safe_cuts.push((at, who));
+            }
+        }
+        if safe_cuts.first().is_some_and(|c| c.0 == 0) {
+            for (i, (at, who)) in safe_cuts.iter().enumerate() {
+                let start = at + who.len() + 2;
+                let end = safe_cuts.get(i + 1).map_or(t.text.len(), |c| c.0);
+                if start <= end && end <= t.text.len() {
+                    say(who, false, &t.text[start..end]);
+                }
             }
         } else {
             say(&name, owner, &t.text);
@@ -198,8 +209,8 @@ pub(super) fn facts_block(facts: &[Hit]) -> String {
 
 /// What the thinker is asked to write down. The kinds are the ones in [`KINDS`].
 pub(super) const JOB: &str = "\
-- facts: usually an empty list. Only what will still matter in a month: who someone is, what they like or cannot stand, their work and projects, pets, how people know each other, \
-running plans, what you lived through together, how a thing or place is, and your own promises and opinions. When someone tells you about themselves, that is worth keeping. \
+- facts: capture details that help her actually know people (games, anime, music, hobbies, pet peeves, projects, pets, stream jokes, relationships, work, running plans, shared history, promises, and opinions). \
+Early rapport matters: even small personal tastes are worth keeping at importance 4 to 6. \
 Never keep who joined or left, what is on or working in this call, what somebody just asked, what you said a minute ago, how someone feels today, or a one-off joke. \
 A joke is a fact only when it came back, with kind \"running joke\". \
 Write one plain sentence of at most 15 words per fact, with the name of the one it is about, and no \"claims to\". Say they for a person unless somebody here said he or she: \"Robin builds stages for concerts.\" \

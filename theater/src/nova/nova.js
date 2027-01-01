@@ -399,12 +399,15 @@ function gesture(raw, tries = 0) {
   if (own) return perform(own);
   // Her own move says it all; a stock gesture would cut it off.
   if (performance.now() < ownUntil) return;
-  if (list) vrmEngine.playMotion(list[Math.floor(Math.random() * list.length)], { loop: false, fadeDuration: .45, mask: whole.has(name) ? 'all' : 'upperBody' })
-    .catch(e => console.warn('gesture', name, e));
+  if (list) {
+    gestureUntil = performance.now() + 1400;
+    vrmEngine.playMotion(list[Math.floor(Math.random() * list.length)], { loop: false, fadeDuration: .45, mask: whole.has(name) ? 'all' : 'upperBody' })
+      .catch(e => console.warn('gesture', name, e));
+  }
 }
 // Moves made from a description. Nova keeps the files; this is her list of them.
 const learned = new Map();
-let round = 0, ownUntil = 0, upNext = 0, onStage = null;
+let round = 0, ownUntil = 0, gestureUntil = 0, upNext = 0, onStage = null;
 const MOVES = '/avatar/animations/', fileOf = move => `${MOVES}${move.name}.vrma?v=${move.made}`;
 function learn(moves) {
   learned.clear();
@@ -420,8 +423,8 @@ async function catchUp() {
   learn(moves);
   if (job?.step === 'building') await buildMove(job, vrm);
 }
-// Her voice starts and ends in the middle of a move, and the move goes on.
-vrmEngine.chatDirector.keepMotion = () => performance.now() < ownUntil;
+// Her voice starts and ends in the middle of a move or stock gesture, so let it finish unless interrupted.
+vrmEngine.chatDirector.keepMotion = () => performance.now() < Math.max(ownUntil, gestureUntil);
 /** Tells Nova whether the move that played reached its end, once for each time it plays. */
 function ended(finished) {
   if (!onStage) return;
@@ -440,7 +443,7 @@ function perform(move) {
   const url = fileOf(move), mine = ++round;
   looks = { list: move.looks, url };
   ownUntil = performance.now() + move.seconds * 1000;
-  vrmEngine.playMotion(url, { loop: move.loop, fadeDuration: left > 0 ? 1.1 : .5 }).then(({ duration }) => {
+  vrmEngine.playMotion(url, { loop: move.loop, fadeDuration: left > 0 ? 1.1 : .5, enableFootIK: true }).then(({ duration }) => {
     // Fast parts get more time than was asked for, so the file knows best.
     if (mine === round && !move.loop) ownUntil = performance.now() + (duration || move.seconds) * 1000;
     // In the last part she only stands still, and the next move may begin there. Any other clip in between cut this one short.
@@ -568,7 +571,18 @@ function receive({ type, data, wall }) {
       clearTimeout(endTimer);
       endTimer = setTimeout(() => { if (laterMood) expression(laterMood); }, 4000);
       break;
-    case 'speech_cancel': case 'turn_cancel': case 'session_end': speaking = false; stopLine(true); state('idle'); break;
+    case 'speech_cancel': case 'turn_cancel': case 'session_end':
+      speaking = false;
+      clearTimeout(upNext);
+      ownUntil = 0;
+      gestureUntil = 0;
+      looks = null;
+      faceUntil = 0;
+      ended(false);
+      stopLine(true);
+      vrmEngine.stopMotion?.(.28);
+      state('idle');
+      break;
     case 'avatar_state':
       if (data.allowed !== true || !data.cmd) break;
       if (data.cmd.op === 'expression') expression(data.cmd.emotion);

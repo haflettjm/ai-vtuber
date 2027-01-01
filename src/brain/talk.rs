@@ -170,9 +170,14 @@ impl Brain {
         let known = self.familiar(who).await.unwrap_or_else(|e| { self.error("facts", &e); vec![] }).into_iter().next().filter(|f| f.name == who.name);
         let written = known.as_ref().map_or(0, |f| f.facts);
         let person = match self.callers.known(who).await {
-            Ok((_, None)) if who.trusted => talk::Person::Around,
-            // The co-host is no stranger, however little is written down.
-            Ok((notes, seen)) => talk::person(if who.trusted { 9 } else { notes.max(written) }, seen, wall()),
+            Ok((notes, seen)) => {
+                if who.trusted && seen.is_none() {
+                    talk::Person::Around
+                } else {
+                    let facts = if who.trusted { 9 } else { notes.max(written) };
+                    talk::person(facts, seen, wall())
+                }
+            }
             Err(e) => { self.error("callers", &e); return; }
         };
         let mut s = self.talk.live.lock().unwrap();
@@ -183,10 +188,10 @@ impl Brain {
     /// Remembers whom she answers, and says how curious she is about them. `ask`: this is no
     /// moment for questions when false.
     pub(super) fn curiosity(&self, who: &SpeakerTag, said: &str, ask: bool, recent: &[TurnRow]) -> String {
-        let others = self.talk.voices(MID_TALK).into_iter().any(|v| v != who.name.to_lowercase());
+        let others = self.talk.voices(MID_TALK).iter().any(|v| !v.eq_ignore_ascii_case(&who.name));
         let two_questions = {
-            let mine: Vec<_> = recent.iter().rev().filter(|r| r.speaker == "ai").take(2).collect();
-            mine.len() == 2 && mine.iter().all(|r| r.text.trim_end().ends_with('?'))
+            let mine: Vec<_> = recent.iter().rev().filter(|r| r.speaker == "ai").take(3).collect();
+            mine.len() == 3 && mine.iter().all(|r| r.text.trim_end().ends_with('?'))
         };
         let young = self.young.here(wall());
         let most = self.talk_cfg().max_questions;
@@ -194,10 +199,10 @@ impl Brain {
         s.answering = Some((who.id.clone(), said.to_string()));
         let Some(g) = s.guests.get_mut(&who.id) else { return String::new() };
         g.heard(said);
-        // A question of theirs comes first, and two people at once are no one to get to know.
-        let busy = !ask || young || others || two_questions || who.name.contains(" and ") || said.contains('?') && said.split_whitespace().count() > 5;
+        // Only hold curiosity back during busy 3+ person cross-talk or long questions.
+        let busy = !ask || young || others || two_questions || who.name.contains(" and ") || said.contains('?') && said.split_whitespace().count() > 8;
         if busy { return String::new(); }
-        let named = !matches!(who.name.as_str(), "" | "Other voice" | "Guest" | "viewer") && who.channel != "mic";
+        let named = !matches!(who.name.as_str(), "" | "Other voice" | "Guest" | "viewer") && who.id != "guest";
         let note = g.note(named, most);
         if note.is_empty() { note } else { format!("\n## The person you talk with\n{note}\n") }
     }

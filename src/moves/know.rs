@@ -10,8 +10,8 @@ use crate::persona::{parse_skill, Skill, SkillFolders, Skills};
 pub(crate) const PREFIX: &str = "motion-";
 /// Most that go into one request.
 const MOST: usize = 2;
-/// Closest trigger or description, by the numbers in `the_right_know_how_is_chosen`.
-const CUTOFF: f32 = 0.70;
+/// Closest trigger or description, slightly relaxed so natural phrasings match motion skills.
+const CUTOFF: f32 = 0.62;
 /// A second one has to fit nearly as well as the first.
 const NEAR: f32 = 0.03;
 /// Characters of one skill in a request, so two of them stay under 2700.

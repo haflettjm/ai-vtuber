@@ -51,16 +51,16 @@ impl Default for TalkConfig {
             min_topics: 4,
             topic_rest_days: 14.0,
             unanswered: 2,
-            stream_unanswered: 6,
-            stream_idle_s: 12.0,
-            stream_gap_s: 30.0,
+            stream_unanswered: 8,
+            stream_idle_s: 8.0,
+            stream_gap_s: 20.0,
             busy_voices: 2,
             busy_window_s: 90.0,
-            busy_idle_s: 75.0,
-            busy_gap_s: 300.0,
+            busy_idle_s: 90.0,
+            busy_gap_s: 180.0,
             hush_min: 10.0,
             curious: true,
-            max_questions: 4,
+            max_questions: 6,
             stale_after_s: 4.0,
         }
     }
@@ -219,28 +219,28 @@ pub fn rests_on(text: &str, used: &[String]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape { Tiny, Question, Line, Long }
 
-/// Up to 4 words is `Tiny` and more than 18 is `Long`. A question mark at the end comes first.
+/// Up to 4 words is `Tiny` and more than 20 is `Long`. A question mark at the end comes first.
 pub fn shape(text: &str) -> Shape {
     let n = text.split_whitespace().count();
-    if text.trim_end().ends_with('?') { Shape::Question } else if n <= 4 { Shape::Tiny } else if n > 18 { Shape::Long } else { Shape::Line }
+    if text.trim_end().ends_with('?') { Shape::Question } else if n <= 4 { Shape::Tiny } else if n > 20 { Shape::Long } else { Shape::Line }
 }
 
 /// One hint when her last lines (the newest last) were all alike, else nothing.
 pub fn shape_hint(last: &[&str], long_ok: bool) -> &'static str {
     let tail = &last[last.len().saturating_sub(3)..];
     let shapes: Vec<Shape> = tail.iter().map(|l| shape(l)).collect();
-    if shapes.len() >= 2 && shapes[shapes.len() - 2..] == [Shape::Question; 2] {
-        return "You asked something twice in a row. No question this time: react, or tell them something of your own.";
+    if tail.len() >= 2 && shapes[tail.len() - 2..] == [Shape::Question; 2] {
+        return "You asked something twice in a row. No question this time: lead with your own take or reaction.";
     }
-    if shapes.last() == Some(&Shape::Long) { return "Your last line was long. Keep this one under ten words, unless they ask for more."; }
+    if shapes.last() == Some(&Shape::Long) { return "Your last line was long. Answer in under ten words unless they asked for more."; }
     if shapes.len() < 3 || shapes.iter().any(|s| *s != shapes[0]) { return ""; }
     match shapes[0] {
         Shape::Line => match tail.iter().map(|l| l.len()).sum::<usize>() % 3 {
-            0 => "Your last lines were all one quip long. A few plain words can be enough this time.",
+            0 => "Your last lines were all one quip long. Mix it up: react warmly or drop a real take.",
             1 if long_ok => "Your last lines were all one quip long. Stay on this one for a few sentences and mean it.",
             _ => "Your last lines were all one quip long. Just talk this time, no joke needed.",
         },
-        Shape::Tiny => "Your last lines were tiny. Give them something to work with.",
+        Shape::Tiny => "Your last lines were tiny. Give them something to work with: a take, a tease, or a real question.",
         Shape::Long | Shape::Question => "",
     }
 }
@@ -381,14 +381,14 @@ pub struct Pace { pub wait_s: f64, pub gap_s: f64, pub most: u32 }
 /// How long it must be quiet before she brings something up, how long since she last did, and how
 /// often in a row without an answer. Every time nobody answers, both waits double.
 pub fn pace(cfg: &TalkConfig, idle_s: f64, gap_s: f64, scene: SceneKind, voices: usize, unanswered: u32) -> Pace {
-    let (wait_s, gap_s, most) = if voices >= cfg.busy_voices.max(1) {
-        (cfg.busy_idle_s.max(idle_s), cfg.busy_gap_s.max(gap_s), 1)
-    } else if scene == SceneKind::Livestream {
+    let (wait_s, gap_s, most) = if scene == SceneKind::Livestream {
         (cfg.stream_idle_s, cfg.stream_gap_s, cfg.stream_unanswered)
+    } else if voices >= cfg.busy_voices.max(1) {
+        (cfg.busy_idle_s.max(idle_s), cfg.busy_gap_s.max(gap_s), 1)
     } else {
         (idle_s, gap_s, cfg.unanswered)
     };
-    let back_off = f64::from(1u32 << unanswered.min(if scene == SceneKind::Livestream { 2 } else { 4 }));
+    let back_off = f64::from(1u32 << unanswered.min(if scene == SceneKind::Livestream { 1 } else { 3 }));
     Pace { wait_s: wait_s * back_off, gap_s: gap_s * back_off, most }
 }
 
@@ -397,6 +397,10 @@ pub fn wants_quiet(text: &str) -> Option<bool> {
     let w = format!(" {} ", words(text).join(" "));
     let has = |list: &[&str]| list.iter().any(|p| w.contains(&format!(" {p} ")));
     if has(&["talk to me", "talk to us", "say something", "you can talk", "nova talk", "start talking", "come back nova", "don't be quiet", "why are you so quiet", "why so quiet"]) { return Some(false); }
+    // Skip third-person anecdotes like "told him to shut up" or "my dog won't shut up".
+    if has(&["to shut up", "to be quiet", "won't shut up", "wont shut up", "telling him", "telling her", "telling them", "told him", "told her", "told them"]) && !w.contains(" nova ") {
+        return None;
+    }
     has(&["shut up", "be quiet", "stop talking", "quiet nova", "nova quiet", "hush", "shush", "zip it", "not now nova", "nova not now", "leave us alone", "give us a minute",
         "stop interrupting", "stop bothering", "go quiet", "stay quiet", "pipe down"]).then_some(true)
 }
