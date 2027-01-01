@@ -6,6 +6,8 @@ Nova is an AI e-girl VTuber who hangs out in voice chat, flirts badly, argues ab
 
 So here we are. She has long-term memory, a learning system, balance checks for her dance moves, and opinions about inverted controls. Nobody asked for this.
 
+> **This is a very rough proof of concept.** Things break, settings change without warning, and some parts only work on the computer it was made on. It exists to see if the idea works, not to be relied on.
+>
 > **Please do not take this seriously.** It is a silly hobby project, not a product, not a startup, and not financial, romantic or life advice. She is a program. She will tell you so herself if you ask.
 
 ## What she does

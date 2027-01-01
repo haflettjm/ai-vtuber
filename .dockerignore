@@ -11,6 +11,7 @@
 !persona
 persona/*
 !persona/actor.md
+!persona/topics.md
 !skills
 skills/*
 !skills/*.md
