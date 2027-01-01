@@ -7,6 +7,8 @@ import collections
 import contextlib
 import json
 import os
+import re
+import secrets
 import signal
 import ssl
 import subprocess
@@ -76,7 +78,7 @@ class AudioGate:
         self.pre.clear()
 
 
-MUTE_FIELDS = {'local_input', 'mumble_input', 'mumble_output', 'discord_input', 'discord_output'}
+MUTE_FIELDS = {'local_input', 'local_output', 'mumble_input', 'mumble_output', 'discord_input', 'discord_output', 'deafened'}
 
 
 def output_muted(path):
@@ -127,9 +129,12 @@ class OutgoingAudio:
 
 class PipeWireRoutes:
     """Own only modules created by this process; don't change default audio devices."""
-    def __init__(self):
+    def __init__(self, record=None):
         self.modules = []
-        self.prefix = f'nova_mumble_{os.getpid()}'
+        # Containers share the host's PipeWire but not its process ids, so an id alone is not unique.
+        self.prefix = f'nova_mumble_{os.getpid()}{secrets.randbelow(10**6):06}'
+        # Remembers our name, so the next bridge can remove what a killed one left behind.
+        self.record = record
         self.in_sink = self.prefix + '_incoming'
         self.in_source = self.prefix + '_to_nova'
         self.out_sink = self.prefix + '_outgoing'
@@ -137,10 +142,29 @@ class PipeWireRoutes:
 
     def load(self, *args):
         result = subprocess.run(['pactl', 'load-module', *args], text=True,
-                                check=True, stdout=subprocess.PIPE)
+                                check=True, stdout=subprocess.PIPE, timeout=10)
         self.modules.append(result.stdout.strip())
 
+    def remove_leftovers(self):
+        try:
+            with open(self.record, encoding='utf-8') as f:
+                old = f.read(100).strip()
+        except (OSError, ValueError):
+            return
+        if not re.fullmatch(r'nova_mumble_\d+', old):
+            return
+        listed = subprocess.run(['pactl', 'list', 'short', 'modules'], text=True, check=False,
+                                stdout=subprocess.PIPE, timeout=10).stdout
+        for line in reversed(listed.splitlines()):
+            if f'={old}_' in line:
+                subprocess.run(['pactl', 'unload-module', line.split()[0]], check=False, timeout=10,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def open(self):
+        if self.record:
+            self.remove_leftovers()
+            with contextlib.suppress(OSError), open(self.record, 'w', encoding='utf-8') as f:
+                f.write(self.prefix)
         try:
             self.load('module-null-sink', 'sink_name=' + self.in_sink)
             self.load('module-remap-source', 'source_name=' + self.in_source,
@@ -154,8 +178,9 @@ class PipeWireRoutes:
 
     def close(self):
         for module in reversed(self.modules):
-            subprocess.run(['pactl', 'unload-module', module], check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(['pactl', 'unload-module', module], check=False, timeout=5,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.modules.clear()
 
 
@@ -205,7 +230,75 @@ async def create_process(binary, target, *, capture):
         stdout=asyncio.subprocess.PIPE if capture else asyncio.subprocess.DEVNULL)
 
 
-async def receive_events(client, mixer):
+class Removed(Exception):
+    """Someone removed Nova from the server: do not come back by ourselves."""
+
+
+def error_report(error, password=None):
+    """The line that tells Nova why the bridge stops. `kind` is set when trying again is no use."""
+    message = str(error) or type(error).__name__
+    if password:
+        message = message.replace(password, '[redacted]')
+    report = {'error': message[:300]}
+    if isinstance(error, Removed):
+        report['kind'] = 'removed'
+    elif getattr(error, 'kind', None) in ('WrongUserPW', 'WrongServerPW'):
+        report['kind'] = 'password'
+    return report
+
+
+class Talkers:
+    """Tell Nova who is in the call and who is talking: the mixed audio cannot say."""
+    def __init__(self, client, write, camera=None):
+        self.client, self.write, self.camera = client, write, camera
+        self.levels = {}
+        self.people = None
+
+    def room(self, user):
+        channel = self.client.state.channels.get(user.channel_id)
+        return channel.name if channel else ''
+
+    def heard(self, session, pcm):
+        samples = array.array('h')
+        samples.frombytes(pcm[:len(pcm) // 2 * 2])
+        if sys.byteorder != 'little':
+            samples.byteswap()
+        if samples:
+            level = sum(map(abs, samples)) / FRAME
+            self.levels[session] = self.levels.get(session, 0) + level
+
+    def report(self):
+        state = self.client.state
+        me = state.myself
+        users = [] if me is None else [u for u in state.users_in(me.channel_id) if u.session != me.session]
+        people = [{'name': u.name[:100], 'room': self.room(u)[:100]} for u in users[:100]]
+        if self.camera:
+            # A session number can be given to someone else later.
+            for session in [s for s in self.camera.others if s not in state.users]:
+                del self.camera.others[session]
+            for person, user in zip(people, users):
+                if self.camera.shares(user.session):
+                    person['video'] = True
+        out = {}
+        if people != self.people:
+            self.people = out['people'] = people
+        levels, self.levels = self.levels, {}
+        # Someone can be heard from another room by whispering or through linked rooms.
+        heard = [{'name': u.name[:100], 'room': self.room(u)[:100], 'level': round(level, 1)}
+                 for u, level in ((state.users.get(s), v) for s, v in levels.items())
+                 if u is not None and level >= 1][:100]
+        if heard:
+            out['heard'] = heard
+        if out:
+            self.write(json.dumps(out))
+
+    async def watch(self):
+        while True:
+            self.report()
+            await asyncio.sleep(.1)
+
+
+async def receive_events(client, mixer, talkers=None):
     from pymumble_rev import events, opus
     decoders = {}
     try:
@@ -215,7 +308,13 @@ async def receive_events(client, mixer):
                     decoder = decoders.get(event.sender_session)
                     if decoder is None:
                         decoder = decoders[event.sender_session] = opus.Decoder(channels=1)
-                    mixer.push(event.sender_session, decoder.decode(event.opus_data))
+                    try:
+                        pcm = decoder.decode(event.opus_data)
+                    except opus.OpusError:
+                        continue  # one broken packet must not end the call
+                    mixer.push(event.sender_session, pcm)
+                    if talkers:
+                        talkers.heard(event.sender_session, pcm)
                 if event.is_terminator:
                     decoder = decoders.pop(event.sender_session, None)
                     if decoder:
@@ -225,6 +324,9 @@ async def receive_events(client, mixer):
                 if decoder:
                     decoder.close()
                 mixer.remove(event.user.session)
+                me = client.state.session
+                if event.user.session == me and (event.actor is not None or event.reason or event.ban):
+                    raise Removed(event.reason or 'no reason given')
         raise ConnectionError(f'Mumble disconnected: {client.close_reason}')
     finally:
         for decoder in decoders.values():
@@ -236,7 +338,8 @@ async def play_incoming(proc, mixer):
     deadline = loop.time()
     while True:
         proc.stdin.write(mixer.frame())
-        await proc.stdin.drain()
+        async with asyncio.timeout(5):
+            await proc.stdin.drain()
         deadline += .02
         if deadline < loop.time() - .1:
             deadline = loop.time()
@@ -257,7 +360,10 @@ async def watch_channel(client, target):
     while True:
         if not client.connected:
             raise ConnectionError(f'Mumble disconnected: {client.close_reason}')
-        if client.state.myself.channel_id != target:
+        me = client.state.myself
+        if me is None:
+            raise ConnectionError('Mumble disconnected')
+        if me.channel_id != target:
             raise RuntimeError('Mumble moved the bot out of the requested channel; stopping audio')
         await asyncio.sleep(.02)
 
@@ -267,12 +373,20 @@ async def run(args, password=None):
     from pymumble_rev.audio import PcmBuffer
     config = ClientConfig(username=args.username, password=password,
                           client_type='bot')
-    routes = PipeWireRoutes()
+    routes = PipeWireRoutes('data/mumble/audio-route' if args.managed else None)
     processes = []
     tasks = []
+    write = lambda line: print(line, flush=True)
+    camera = None
+    if args.managed:
+        import nova_video
+        nova_video.Camera.announce_support()
     try:
-        async with MumbleClient(args.host, config, port=args.port, receive_audio=False,
-                                ssl_context=ssl_for(args)) as client:
+        connection = MumbleClient(args.host, config, port=args.port, receive_audio=False,
+                                  ssl_context=ssl_for(args))
+        if args.managed:
+            camera = nova_video.Camera(connection, lambda news: write(json.dumps(news)))
+        async with connection as client:
             target = None
             if args.channel:
                 target = channel_id(client.state, args.channel)
@@ -292,6 +406,7 @@ async def run(args, password=None):
             client.play(buffer)
             outgoing = OutgoingAudio(buffer)
             mixer = Mixer()
+            talkers = Talkers(client, write, camera) if args.managed else None
             # Ignore audio from the server's initial channel before an optional move.
             client.receive_audio = True
             if args.managed:
@@ -301,20 +416,28 @@ async def run(args, password=None):
                 print(f'cargo run --release --bin listen -- --device {routes.in_source} '
                       f'--voice-sink {routes.out_sink} --remote-audio', flush=True)
                 print('Leave this process running; Ctrl+C disconnects and removes its audio devices.', flush=True)
-            tasks = [asyncio.create_task(receive_events(client, mixer)),
+            tasks = [asyncio.create_task(receive_events(client, mixer, talkers)),
                      asyncio.create_task(play_incoming(player, mixer)),
                      asyncio.create_task(send_outgoing(recorder, outgoing)),
                      asyncio.create_task(outgoing.watch())]
+            if talkers:
+                tasks += [asyncio.create_task(talkers.watch()), asyncio.create_task(camera.keep_alive()),
+                          asyncio.create_task(nova_video.read_pictures(camera))]
             if target is not None:
                 tasks.append(asyncio.create_task(watch_channel(client, target)))
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
+            # The event that says why the connection ended can come just after another task noticed.
+            await asyncio.wait(tasks[:1], timeout=.3)
+            for task in (tasks[0], *done):
+                if task.done():
+                    task.result()
     finally:
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if camera:
+            camera.close()
         try:
             for process in processes:
                 if process.returncode is None:
@@ -349,13 +472,11 @@ def main():
     except asyncio.CancelledError:
         pass
     except Exception as e:
-        message = str(e)
-        if password:
-            message = message.replace(password, '[redacted]')
+        report = error_report(e, password)
         if args.managed:
-            print(json.dumps({'error': message or 'connection failed'}), flush=True)
+            print(json.dumps(report), flush=True)
         else:
-            print(f'Mumble bridge: {message}', file=sys.stderr)
+            print(f"Mumble bridge: {report['error']}", file=sys.stderr)
         return 1
     return 0
 

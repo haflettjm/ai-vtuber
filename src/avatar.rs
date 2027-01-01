@@ -434,6 +434,7 @@ impl AvatarRig {
                 return deny(&format!("invalid tracker slot: {slot}"));
             }
         }
+        if let AvatarCmd::Gesture { name } = cmd { crate::moves::began(name); }
         let result = self.backend.send(cmd).await?;
         let d = AvatarDecision { allowed: true, reason: "allowed".into(), result };
         self.bus.publish(Event::new(

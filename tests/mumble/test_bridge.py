@@ -29,6 +29,31 @@ class BridgeTests(unittest.TestCase):
         mixer.push(1, pcm(5, bridge.FRAME * 20))
         self.assertEqual(len(mixer.pending[1]), bridge.FRAME_BYTES * 10)
 
+    def test_reports_who_is_in_the_room_and_who_is_talking(self):
+        from types import SimpleNamespace as NS
+        me, al, bo = (NS(session=s, name=n, channel_id=c) for s, n, c in [(1, 'Nova', 0), (2, 'Al', 0), (3, 'Bo', 5)])
+        users = {u.session: u for u in (me, al, bo)}
+        state = NS(myself=me, users=users, channels={0: NS(name='Lobby'), 5: NS(name='Games')},
+                   users_in=lambda c: [u for u in users.values() if u.channel_id == c])
+        lines = []
+        talkers = bridge.Talkers(NS(state=state), lambda line: lines.append(bridge.json.loads(line)))
+        talkers.report()
+        self.assertEqual(lines.pop(), {'people': [{'name': 'Al', 'room': 'Lobby'}]})
+        talkers.report()
+        self.assertEqual(lines, [])  # nothing changed
+        talkers.heard(2, pcm(-500)); talkers.heard(2, pcm(500)); talkers.heard(3, pcm(0)); talkers.heard(9, pcm(500))
+        talkers.report()
+        self.assertEqual(lines.pop(), {'heard': [{'name': 'Al', 'room': 'Lobby', 'level': 1000.0}]})
+        talkers.heard(3, pcm(100))
+        talkers.report()
+        self.assertEqual(lines.pop()['heard'][0]['room'], 'Games')
+        camera = NS(others={2: {1}, 77: {1}})
+        camera.shares = lambda session: session in camera.others
+        talkers.camera = camera
+        talkers.report()
+        self.assertEqual(lines.pop(), {'people': [{'name': 'Al', 'room': 'Lobby', 'video': True}]})
+        self.assertEqual(camera.others, {2: {1}})  # that user has left the server
+
     def test_silence_gate_preserves_preroll_and_stops(self):
         gate = bridge.AudioGate(hangover=2)
         self.assertEqual(gate.feed(pcm(0)), b'')
@@ -61,7 +86,7 @@ class BridgeTests(unittest.TestCase):
             mixer = bridge.Mixer()
             mixer.push(1, pcm(100))
             self.assertEqual(mixer.frame(), pcm(100))
-            path.write_text('{"mumble_output":false,"discord_output":true}')
+            path.write_text('{"local_output":true,"mumble_output":false,"discord_output":true}')
             out.refresh()
             out.feed(pcm(80))
             self.assertEqual(bytes(buf.data), pcm(80))  # no stale pre-roll
@@ -109,6 +134,30 @@ class BridgeTests(unittest.TestCase):
                 routes.open()
             self.assertEqual(run.call_args.args[0], ['pactl', 'unload-module', '7'])
             self.assertEqual(routes.modules, [])
+
+    def test_leftovers_of_the_last_bridge_are_removed_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            record = pathlib.Path(tmp) / 'audio-route'
+            record.write_text('nova_mumble_12')
+            routes = bridge.PipeWireRoutes(str(record))
+            self.assertRegex(routes.prefix, r'^nova_mumble_\d+$')
+            listed = ('7\tmodule-null-sink\tsink_name=nova_mumble_12_incoming\n'
+                      '8\tmodule-null-sink\tsink_name=nova_mumble_123_incoming\n'
+                      '9\tmodule-null-sink\tsink_name=music\n')
+            with patch.object(routes, 'load'), patch('subprocess.run') as run:
+                run.return_value.stdout = listed
+                routes.open()
+            unloaded = [c.args[0][2] for c in run.call_args_list if c.args[0][1] == 'unload-module']
+            self.assertEqual(unloaded, ['7'])
+            self.assertEqual(record.read_text(), routes.prefix)
+
+    def test_error_report_says_when_trying_again_is_no_use(self):
+        class Rejected(Exception):
+            kind = 'WrongServerPW'
+        self.assertEqual(bridge.error_report(Rejected('no'))['kind'], 'password')
+        self.assertEqual(bridge.error_report(bridge.Removed('too loud')), {'error': 'too loud', 'kind': 'removed'})
+        self.assertEqual(bridge.error_report(TimeoutError()), {'error': 'TimeoutError'})
+        self.assertLessEqual(len(bridge.error_report(ValueError('x' * 5000))['error']), 300)
 
     def test_tls_defaults_to_verification(self):
         args = bridge.args_parser().parse_args(['example.org'])

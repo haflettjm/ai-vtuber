@@ -12,7 +12,7 @@ import { EndBehaviorType, StreamType, VoiceConnectionStatus,
 import prism from 'prism-media';
 import { FRAME, Gate, Mixer } from './audio.mjs';
 
-const muteFields = new Set(['local_input', 'mumble_input', 'mumble_output', 'discord_input', 'discord_output']);
+const muteFields = new Set(['local_input', 'local_output', 'mumble_input', 'mumble_output', 'discord_input', 'discord_output', 'deafened']);
 
 export function outputMuted(path) {
   try {

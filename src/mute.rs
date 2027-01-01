@@ -11,10 +11,13 @@ use std::sync::{Arc, Mutex};
 #[serde(rename_all = "snake_case")]
 pub enum MuteRoute {
     LocalInput,
+    LocalOutput,
     MumbleInput,
     MumbleOutput,
     DiscordInput,
     DiscordOutput,
+    /// Every input at once, over the separate mutes, which it leaves as they are.
+    Deafened,
 }
 
 /// `true` means muted. Missing settings default to unmuted.
@@ -22,30 +25,36 @@ pub enum MuteRoute {
 #[serde(default, deny_unknown_fields)]
 pub struct MuteSettings {
     pub local_input: bool,
+    pub local_output: bool,
     pub mumble_input: bool,
     pub mumble_output: bool,
     pub discord_input: bool,
     pub discord_output: bool,
+    pub deafened: bool,
 }
 
 impl MuteSettings {
     fn route_mut(&mut self, route: MuteRoute) -> &mut bool {
         match route {
             MuteRoute::LocalInput => &mut self.local_input,
+            MuteRoute::LocalOutput => &mut self.local_output,
             MuteRoute::MumbleInput => &mut self.mumble_input,
             MuteRoute::MumbleOutput => &mut self.mumble_output,
             MuteRoute::DiscordInput => &mut self.discord_input,
             MuteRoute::DiscordOutput => &mut self.discord_output,
+            MuteRoute::Deafened => &mut self.deafened,
         }
     }
 
     fn route(&self, route: MuteRoute) -> bool {
         match route {
             MuteRoute::LocalInput => self.local_input,
+            MuteRoute::LocalOutput => self.local_output,
             MuteRoute::MumbleInput => self.mumble_input,
             MuteRoute::MumbleOutput => self.mumble_output,
             MuteRoute::DiscordInput => self.discord_input,
             MuteRoute::DiscordOutput => self.discord_output,
+            MuteRoute::Deafened => self.deafened,
         }
     }
 }
@@ -54,8 +63,10 @@ struct Inner {
     path: PathBuf,
     settings: Mutex<MuteSettings>,
     local_input: MuteGate,
+    local_output: MuteGate,
     mumble_input: MuteGate,
     discord_input: MuteGate,
+    deafened: MuteGate,
     unsaved_input_mutes: AtomicBool,
 }
 
@@ -122,9 +133,11 @@ impl MuteStore {
         let settings = read_settings(&path)?.unwrap_or_default();
         Ok(Self(Arc::new(Inner {
             path,
-            local_input: MuteGate::new(settings.local_input),
-            mumble_input: MuteGate::new(settings.mumble_input),
-            discord_input: MuteGate::new(settings.discord_input),
+            local_input: MuteGate::new(settings.local_input || settings.deafened),
+            local_output: MuteGate::new(settings.local_output),
+            mumble_input: MuteGate::new(settings.mumble_input || settings.deafened),
+            discord_input: MuteGate::new(settings.discord_input || settings.deafened),
+            deafened: MuteGate::new(settings.deafened),
             unsaved_input_mutes: AtomicBool::new(false),
             settings: Mutex::new(settings),
         })))
@@ -149,17 +162,39 @@ impl MuteStore {
         }
     }
 
+    pub fn output_gate(&self) -> MuteGate { self.0.local_output.clone() }
+
+    /// Closed while she is deafened; turns that no input gate covers register here.
+    pub fn deafen_gate(&self) -> MuteGate { self.0.deafened.clone() }
+
+    /// Publish the settings: an input is closed by its own mute or by deafening.
+    fn publish(&self, s: &MuteSettings) {
+        self.0.deafened.update(s.deafened);
+        self.0.local_output.update(s.local_output);
+        self.0.local_input.update(s.local_input || s.deafened);
+        self.0.mumble_input.update(s.mumble_input || s.deafened);
+        self.0.discord_input.update(s.discord_input || s.deafened);
+    }
+
+    fn gate_for_route(&self, route: MuteRoute) -> Option<MuteGate> {
+        match route {
+            MuteRoute::LocalOutput => Some(self.output_gate()),
+            MuteRoute::Deafened => Some(self.deafen_gate()),
+            _ => self.input_gate(route),
+        }
+    }
+
     /// Persist the change before publishing it to readers.
     pub fn set(&self, route: MuteRoute, muted: bool) -> io::Result<()> {
         let mut state = self.0.settings.lock().unwrap_or_else(|e| e.into_inner());
         // Engage an input mute immediately, even if validation or persistence fails.
         // Failed unmute attempts never change the live gate.
-        let safety_mute = muted && self.input_gate(route).is_some();
+        let safety_mute = muted && self.gate_for_route(route).is_some();
         if safety_mute { self.0.unsaved_input_mutes.store(true, Ordering::SeqCst); }
         if muted {
-            if let Some(gate) = self.input_gate(route) {
+            if safety_mute {
                 *state.route_mut(route) = true;
-                gate.update(true);
+                self.publish(&state);
             }
         }
         // Validate the current file without replacing live fail-closed state with an
@@ -178,9 +213,7 @@ impl MuteStore {
                 return Err(e);
             }
         };
-        self.0.local_input.update(next.local_input);
-        self.0.mumble_input.update(next.mumble_input);
-        self.0.discord_input.update(next.discord_input);
+        self.publish(&next);
         *state = next;
         self.0.unsaved_input_mutes.store(false, Ordering::SeqCst);
         Ok(())
@@ -263,6 +296,45 @@ mod tests {
         reopened.set(MuteRoute::MumbleInput, false).unwrap();
         assert!(!reopened.get(MuteRoute::MumbleInput));
         assert!(reopened.get(MuteRoute::DiscordOutput));
+    }
+
+    #[test]
+    fn deafening_closes_every_input_and_gives_the_mutes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mute.json");
+        let store = MuteStore::open(&path).unwrap();
+        let inputs = [MuteRoute::LocalInput, MuteRoute::MumbleInput, MuteRoute::DiscordInput];
+        let closed = |store: &MuteStore| inputs.map(|r| store.input_gate(r).unwrap().snapshot().muted);
+        store.set(MuteRoute::LocalInput, true).unwrap();
+        let heard = crate::harness::CancelToken::new();
+        let call = store.input_gate(MuteRoute::MumbleInput).unwrap();
+        assert!(call.register_turn(call.snapshot().generation, &heard));
+        store.set(MuteRoute::Deafened, true).unwrap();
+        assert!(heard.is_cancelled(), "a reply to the call must stop");
+        assert_eq!(closed(&store), [true; 3]);
+        assert!(!store.output_gate().snapshot().muted);
+        // Unmuting one input does not let her hear while deafened.
+        store.set(MuteRoute::LocalInput, false).unwrap();
+        store.set(MuteRoute::MumbleInput, true).unwrap();
+        assert_eq!(closed(&store), [true; 3]);
+        let reopened = MuteStore::open(&path).unwrap();
+        assert!(reopened.get(MuteRoute::Deafened) && reopened.deafen_gate().snapshot().muted);
+        assert_eq!(closed(&reopened), [true; 3]);
+        reopened.set(MuteRoute::Deafened, false).unwrap();
+        assert_eq!(closed(&reopened), [false, true, false]);
+    }
+
+    #[test]
+    fn deafening_that_cannot_be_saved_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mute.json");
+        let store = MuteStore::open(&path).unwrap();
+        fs::write(&path, b"{not json").unwrap();
+        assert!(store.set(MuteRoute::Deafened, true).is_err());
+        assert!(store.has_unsaved_mutes());
+        assert!(store.input_gate(MuteRoute::MumbleInput).unwrap().snapshot().muted);
+        assert!(store.set(MuteRoute::Deafened, false).is_err());
+        assert!(store.input_gate(MuteRoute::MumbleInput).unwrap().snapshot().muted);
     }
 
     #[test]

@@ -32,14 +32,20 @@ pub struct Session {
     pub meter: Arc<Mutex<Meter>>,
     /// When set, mic audio is replaced with silence before anything processes or saves it.
     pub muted: Arc<AtomicBool>,
-    /// A temporary remote source; None returns to the configured local input.
+    /// A temporary remote source; None returns to the configured local input. An empty name
+    /// means a call she is still on her way to: she hears nothing until it is filled in.
     pub remote_source: tokio::sync::watch::Sender<Option<String>>,
-    /// A temporary remote speech sink; None uses the configured output.
+    /// A temporary remote speech sink; None uses the configured output. An empty name means
+    /// a call she is still on her way to: she stays silent instead of using the speakers.
     pub remote_sink: Arc<Mutex<Option<String>>>,
     pub remote_service: Mutex<Option<String>>,
     pub mutes: Option<crate::mute::MuteStore>,
+    /// Lent to the window, so a page can have a sentence written down.
+    pub ear: crate::asr::Ear,
+    pub call_voices: Arc<crate::call_voices::CallVoices>,
     speaker_registry: Mutex<Option<Arc<crate::speaker_id::SpeakerRegistry>>>,
     smart_turn_path: Option<PathBuf>,
+    reactions: Option<crate::reactions::ReactionConfig>,
 }
 
 impl Default for Session {
@@ -125,8 +131,11 @@ impl Session {
             remote_sink: Arc::new(Mutex::new(None)),
             remote_service: Mutex::new(None),
             mutes: None,
+            ear: Default::default(),
+            call_voices: Default::default(),
             speaker_registry: Mutex::new(None),
             smart_turn_path: None,
+            reactions: None,
         }
     }
 
@@ -139,6 +148,12 @@ impl Session {
     /// Enable local semantic endpoint detection using the supplied ONNX model.
     pub fn with_smart_turn(mut self, path: impl Into<PathBuf>) -> Self {
         self.smart_turn_path = Some(path.into());
+        self
+    }
+
+    /// Listen for laughter and cheering next to the words.
+    pub fn with_reactions(mut self, cfg: crate::reactions::ReactionConfig) -> Self {
+        self.reactions = Some(cfg);
         self
     }
 
@@ -178,6 +193,7 @@ impl Session {
         let gate = self.active_input_gate();
         let state_gate = gate.clone();
         let mut state_rx = bus.subscribe();
+        let voices = self.speaker_registry.lock().unwrap().clone();
         let state_task = tokio::spawn(async move {
             let mut s = ConversationState::default();
             loop {
@@ -196,6 +212,7 @@ impl Session {
                             SPEECH_END | TURN_CANCEL => nova_flag.store(false, Ordering::Relaxed),
                             _ => {}
                         }
+                        if let Some(voices) = &voices { voices.nova_speaking(nova_flag.load(Ordering::Relaxed)); }
                         s.apply(&e);
                         if e.kind == SESSION_END {
                             break;
@@ -211,12 +228,15 @@ impl Session {
         });
 
         let mut transcriber = Transcriber::new(engine, &cfg.asr, bus.clone());
+        transcriber.lend(&self.ear);
         if let Some(reg) = self.speaker_registry.lock().unwrap().clone() {
             transcriber.set_speaker_registry(reg);
         }
+        transcriber.set_call_voices(self.call_voices.clone());
         if let Some(gate) = &gate { transcriber.set_input_gate(gate.clone()); }
         let mut gate_rx = gate.as_ref().map(|g| g.subscribe());
-        let mut seg = Segmenter::new(cfg.vad.clone(), vad).with_speaking_flag(nova_speaking);
+        let mut seg = Segmenter::new(cfg.vad.clone(), vad).with_speaking_flag(nova_speaking.clone());
+        let mut ears = self.reactions.as_ref().and_then(|cfg| crate::reactions::Ears::start(cfg, bus.clone()));
         let smart_worker = if let Some(path) = self.smart_turn_path.as_ref() {
             seg = seg.with_smart_turn();
             Some(SmartTurnWorker::start(path.clone(), bus.clone()))
@@ -224,16 +244,18 @@ impl Session {
         let mut smart_pending: Option<(u64, Instant, tokio::sync::oneshot::Receiver<Result<f32, String>>)> = None;
         let utter = Arc::new(Mutex::new(Vec::<f32>::new()));
         // Pin the source for this entire session. Route changes require a fresh runtime.
-        let remote_device = self.remote_source.borrow().clone();
+        let mut route_rx = self.remote_source.subscribe();
+        let remote_device = route_rx.borrow_and_update().clone();
         let remote = remote_device.is_some();
+        let mut waiting_for_call = remote_device.as_deref() == Some("");
         let service = remote.then(|| self.remote_service.lock().unwrap().clone().unwrap_or_else(|| "mumble".into()));
-        let initial = remote_device.map(|device| Source::Mic { device }).unwrap_or_else(|| source.clone());
+        let mut initial = remote_device.map(|device| Source::Mic { device }).unwrap_or_else(|| source.clone());
         #[cfg(test)]
-        let initial = if matches!(source, Source::TestProcess { .. }) { source.clone() } else { initial };
+        if matches!(source, Source::TestProcess { .. }) { initial = source.clone(); }
         let initial_gate = gate.as_ref().map(|g| g.snapshot());
         let mut capture_generation = initial_gate.map(|s| s.generation);
         let replay_start = Instant::now();
-        let (mut frames, mut child) = if initial_gate.is_some_and(|s| s.muted) {
+        let (mut frames, mut child) = if waiting_for_call || initial_gate.is_some_and(|s| s.muted) {
             (None, None)
         } else {
             let (frames, child) = initial.start(cfg.audio.frame_samples)?;
@@ -281,6 +303,7 @@ impl Session {
                     }
                     transcriber.discard(uid);
                     seg.reset();
+                    if let Some(ears) = &mut ears { ears.clear(); }
                     smart_pending = None;
                     utter.lock().unwrap().clear();
                     stats = UttStats::default();
@@ -294,7 +317,7 @@ impl Session {
                         bus.publish(Event::new(ERROR, json!({"where":"audio.mute", "message":"Non-realtime file replay stopped after input mute changed"})));
                         break;
                     }
-                    if !state.muted {
+                    if !state.muted && !waiting_for_call {
                         // For file replay, continue at elapsed playback time instead of
                         // replaying audio that was already heard or muted.
                         let (new_frames, new_child) = initial.start_at(cfg.audio.frame_samples, replay_start.elapsed().as_secs_f64())?;
@@ -304,6 +327,23 @@ impl Session {
                     continue;
                 },
                 _ = &mut shutdown => break,
+                changed = route_rx.changed(), if waiting_for_call => {
+                    if changed.is_err() { break; }
+                    let Some(device) = route_rx.borrow_and_update().clone().filter(|d| !d.is_empty()) else { continue };
+                    #[cfg(test)]
+                    let test_source = matches!(initial, Source::TestProcess { .. });
+                    #[cfg(not(test))]
+                    let test_source = false;
+                    if !test_source { initial = Source::Mic { device }; }
+                    waiting_for_call = false;
+                    // A mute that is still on its way through gate_rx starts or stops the capture there.
+                    if capture_generation.is_none_or(|n| gate.as_ref().is_some_and(|g| g.permits(n))) {
+                        let (new_frames, new_child) = initial.start(cfg.audio.frame_samples)?;
+                        frames = Some(new_frames);
+                        child = Some(new_child);
+                    }
+                    continue;
+                },
                 f = async {
                     match frames.as_mut() {
                         Some(frames) => frames.recv().await,
@@ -344,6 +384,16 @@ impl Session {
             }
             if let Some(r) = &recorder {
                 r.push(&frame.samples);
+            }
+            if let Some(ears) = &mut ears {
+                // On local speakers the microphone also picks up her own laugh.
+                if muted || (!remote && nova_speaking.load(Ordering::Relaxed)) {
+                    ears.clear();
+                } else {
+                    ears.push(&frame.samples, gate.clone().zip(capture_generation), |from| {
+                        service.as_deref().map(|s| crate::asr::remote_speaker(s, Some(&self.call_voices), Some(from)))
+                    });
+                }
             }
             let level = rms(&frame.samples);
             let speaking_before = seg.speaking();
@@ -656,6 +706,44 @@ except BrokenPipeError: pass
         exercise_capture_restart(None, MuteRoute::LocalInput).await;
         exercise_capture_restart(Some("mumble"), MuteRoute::MumbleInput).await;
         exercise_capture_restart(Some("discord"), MuteRoute::DiscordInput).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_for_a_call_opens_no_input_until_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("capture.py");
+        let counter = dir.path().join("started");
+        std::fs::write(&script, "import pathlib, sys, time\npathlib.Path(sys.argv[1]).write_text('yes')\ntime.sleep(2)\n").unwrap();
+        let store = MuteStore::open(dir.path().join("mutes.json")).unwrap();
+        store.set(MuteRoute::Deafened, true).unwrap();
+        let session = Arc::new(Session::new().with_mutes(store.clone()));
+        session.remote_source.send_replace(Some(String::new()));
+        *session.remote_service.lock().unwrap() = Some("mumble".into());
+        let mut cfg = Config::default();
+        cfg.audio.record_session = false;
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let (running, source, log) = (session.clone(), Source::TestProcess { script, counter: counter.clone() }, dir.path().join("s.jsonl"));
+        let task = tokio::spawn(async move {
+            running.run(&cfg, source, log, FakeAsr, Box::new(|_: &[f32]| 0.0), async move { let _ = stopped.changed().await; }).await
+        });
+        let pause = || tokio::time::sleep(Duration::from_millis(200));
+        pause().await;
+        store.set(MuteRoute::Deafened, false).unwrap();
+        pause().await;
+        assert!(!counter.exists(), "unmuting while waiting must not open an input");
+        store.set(MuteRoute::Deafened, true).unwrap();
+        pause().await;
+        session.remote_source.send_replace(Some("call".into()));
+        pause().await;
+        assert!(!counter.exists(), "the saved mute holds when the call arrives");
+        store.set(MuteRoute::Deafened, false).unwrap();
+        for _ in 0..100 {
+            if counter.exists() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(counter.exists());
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
     }
 
     #[test]

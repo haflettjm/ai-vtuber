@@ -1,0 +1,6 @@
+# Tools to build the desktop app. The release must match the desktop's system libraries.
+ARG FEDORA=44
+FROM registry.fedoraproject.org/fedora:${FEDORA}
+RUN dnf -y install --setopt=install_weak_deps=False cargo rust gcc pkgconf-pkg-config \
+    webkit2gtk4.1-devel gtk3-devel libsoup3-devel librsvg2-devel openssl-devel \
+    libayatana-appindicator-gtk3-devel && dnf clean all

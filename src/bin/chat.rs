@@ -20,6 +20,7 @@ use vtuber::memory::Memory;
 #[tokio::main]
 async fn main() -> Result<()> {
     let cfg = config::load(std::path::Path::new("config.toml"))?;
+    let _usage = vtuber::usage::open(vtuber::usage::PATH, None);
     let speaker = from_config(&cfg.llm).await?;
     let thinker = from_config(&LlmConfig {
         reasoning_effort: cfg.brain.thinker_effort.clone(),

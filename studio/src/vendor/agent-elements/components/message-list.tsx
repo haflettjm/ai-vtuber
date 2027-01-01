@@ -187,6 +187,7 @@ function CopyButton({
     <button
       type="button"
       tabIndex={-1}
+      aria-label={copied ? "Copied" : "Copy message"}
       onClick={handleCopy}
       onPointerDown={(event) => {
         event.stopPropagation();
@@ -449,7 +450,7 @@ export const MessageList = memo(function MessageList({
     }
   }, [lastUserMessageId, scrollToBottomSettled]);
 
-  const planningLabel = "Processing...";
+  const planningLabel = "Nova is thinking...";
   const turns = useMemo(
     () => groupMessagesIntoTurns(normalizedMessages),
     [normalizedMessages],
@@ -459,7 +460,8 @@ export const MessageList = memo(function MessageList({
     if (!lastMessage) return false;
     const lastTurn = turns[turns.length - 1];
     const hasAssistant = Boolean(lastTurn && lastTurn.assistantMsgs.length > 0);
-    if (lastMessage.role === "user" && !hasAssistant) return true;
+    // Nova: she may leave a message unanswered, so wait only while she is thinking.
+    if (lastMessage.role === "user" && !hasAssistant) return isStreaming;
     return isStreaming && !getLastAssistantHasContent(normalizedMessages);
   }, [isStreaming, normalizedMessages, turns]);
   const isNewAssistantMessage =

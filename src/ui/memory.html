@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory - Nova Studio</title>
+<link rel="stylesheet" href="/nova.css">
+<style>
+/* Only what this page has and no other: choosing facts, a person's page, and tidying up. */
+.pick { display:grid; grid-template-columns:18px minmax(0,1fr); gap:var(--space-3) }
+.pick > input { margin-top:2px !important }
+.sheet .bar select { width:auto; max-width:100%; flex:0 1 auto }
+.sheet .bar input:not([type]) { width:auto; flex:1 1 140px }
+.sheet .bar .fill { flex:1 1 220px }
+.pair { display:flex; flex-wrap:wrap; align-items:center; gap:var(--space-1) }
+.sheet .wipe { margin:0 } .sheet .wipe input:not([type]) { flex:0 1 140px }
+.names { display:flex; flex-wrap:wrap; gap:4px; margin:var(--space-2) 0 }
+.name { font:inherit; font-weight:650; text-align:left }
+button.name { min-height:0; padding:2px 0; color:var(--accent-soft); white-space:normal; overflow-wrap:anywhere }
+.item h2 { overflow-wrap:anywhere }
+form.edit + #list { margin-top:var(--space-4) }
+.item ul { margin:6px 0 0; padding-left:18px; color:var(--muted); font-size:var(--text-sm); overflow-wrap:anywhere }
+.item details { margin-top:6px; color:var(--muted); font-size:var(--text-sm) }
+.item summary { cursor:pointer; min-height:24px }
+.chosen { position:sticky; top:var(--space-2); z-index:5; padding:var(--space-3); background:var(--surface-2); border:1px solid var(--accent-line); border-radius:var(--radius-md) }
+fieldset { margin:0; padding:0; border:0; display:grid; gap:6px } legend { padding:0; margin-bottom:4px; color:var(--muted); font-size:var(--text-sm) }
+form.edit fieldset label { display:flex; align-items:flex-start; gap:8px; color:var(--fg); overflow-wrap:anywhere }
+@media (max-width:620px) { .chosen { position:static } .item .acts { margin-left:0; width:100%; flex-wrap:wrap } }
+</style>
+</head>
+<body>
+<div class="shell">
+<nav class="rail" data-here="memory" aria-label="Nova"></nav>
+<main class="workspace page">
+<header class="topbar"><h1>Memory</h1><p class="lead">What Nova knows and remembers.</p></header>
+<div class="sheet">
+  <div role="tablist" aria-label="Kinds of memory">
+    <button role="tab" id="tab-facts" aria-controls="panel" data-shelf="facts">Facts</button>
+    <button role="tab" id="tab-people" aria-controls="panel" data-shelf="people">People</button>
+    <button role="tab" id="tab-things" aria-controls="panel" data-shelf="things">Things and places</button>
+    <button role="tab" id="tab-diary" aria-controls="panel" data-shelf="diary">Diary</button>
+    <button role="tab" id="tab-opinions" aria-controls="panel" data-shelf="opinions">Opinions</button>
+    <button role="tab" id="tab-lore" aria-controls="panel" data-shelf="lore">Lorebook</button>
+    <button role="tab" id="tab-tidy" aria-controls="panel" data-shelf="tidy">Tidy up</button>
+    <button role="tab" id="tab-try" aria-controls="panel" data-shelf="try">What comes to mind</button>
+    <button role="tab" id="tab-manage" aria-controls="panel" data-shelf="manage">Back up and forget</button>
+  </div>
+  <div id="undo" class="notice soft" hidden></div>
+  <div id="note" role="status" aria-live="polite"></div>
+  <section id="panel" role="tabpanel" tabindex="-1"></section>
+</div>
+</main>
+</div>
+<script type="module" src="/nav.js"></script>
+<script src="/memory.js"></script>
+</body>
+</html>

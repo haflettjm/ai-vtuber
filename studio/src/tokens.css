@@ -1,20 +1,19 @@
 /* design-systems/mission-control/tokens.css
- * Structured graphite and orange token bindings for Nova Studio.
- * Dark graphite panels, electric orange accents, and legible operational status.
+ * Nova Studio tokens aligned with the XiaoChun stage interface.
  */
 
 :root {
   --bg: #0b0c0e;
   --surface: #171719;
   --surface-warm: #242322;
-  --fg: #f7f3ef;
-  --fg-2: #e4dcd4;
-  --muted: #bcb1a8;
-  --meta: #ff9d45;
-  --border: #403b36;
-  --border-soft: #302d2a;
-  --accent: #ff9d45;
-  --accent-on: #1a1009;
+  --fg: #f7f6fa;
+  --fg-2: #e3e2e9;
+  --muted: #aaaebd;
+  --meta: #ff9945;
+  --border: #393e50;
+  --border-soft: #292e3f;
+  --accent: #ff9945;
+  --accent-on: #fffafa;
   --accent-hover: color-mix(in oklab, var(--accent), black 8%);
   --accent-active: color-mix(in oklab, var(--accent), black 14%);
   --success: #26de81;
@@ -52,7 +51,7 @@
   --elev-flat: none;
   --elev-ring: 0 0 0 1px var(--border);
   --elev-raised: 0 24px 72px rgba(0, 0, 0, 0.42);
-  --focus-ring: 0 0 0 4px rgba(255, 157, 69, 0.28);
+  --focus-ring: 0 0 0 4px rgba(255, 153, 69, 0.28);
   --motion-fast: 100ms;
   --motion-base: 180ms;
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
@@ -63,7 +62,7 @@
 }
 
 :focus-visible {
-  outline: 2px solid var(--accent, #ff9d45);
+  outline: 2px solid var(--accent, #ff9945);
   outline-offset: 2px;
 }
 

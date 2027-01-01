@@ -66,7 +66,7 @@ test('output watcher reloads each service flag independently without new audio',
   const outgoing = new OutgoingAudio(() => {}, () => {}, () => stops++);
   const timer = watchOutputMute(outgoing, path);
   try {
-    writeFileSync(path, '{"discord_output":true,"mumble_output":false}');
+    writeFileSync(path, '{"local_output":true,"discord_output":true,"mumble_output":false}');
     await delay(85);
     assert.equal(outgoing.muted, true); assert.equal(stops, 1);
     writeFileSync(path, '{"discord_output":false,"mumble_output":true}');

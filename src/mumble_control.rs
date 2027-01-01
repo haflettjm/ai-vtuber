@@ -1,11 +1,14 @@
 //! Controls Mumble by restarting the listening runtime with a fixed audio route.
 use crate::mumble::{MumbleConnection, MumbleSettings};
 use crate::discord::{DiscordConnection, DiscordSettings};
+use crate::rejoin::{self, LastCall, Rejoin};
 use anyhow::{Result, bail};
+use futures::future::BoxFuture;
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 #[derive(Clone, Serialize)]
@@ -25,7 +28,16 @@ pub struct DiscordStatus {
 }
 
 /// Credentials are only held in memory until the replacement process is started.
-pub enum RestartTarget { Mumble(Option<String>), Discord(String), Local }
+pub enum RestartTarget {
+    Mumble(Option<String>),
+    /// Back to the call she was in, without falling back to the local microphone.
+    Rejoin(Option<String>, Rejoin),
+    Discord(String),
+    Local,
+}
+
+/// Opens a Mumble connection; replaced in tests.
+type Join = Box<dyn Fn(MumbleSettings, Option<String>) -> BoxFuture<'static, Result<MumbleConnection>> + Send + Sync>;
 
 pub enum VoiceConnection {
     Mumble(MumbleConnection),
@@ -98,7 +110,10 @@ impl RestartCoordinator {
 
 pub struct MumbleController {
     connection: tokio::sync::Mutex<Option<VoiceConnection>>,
+    voices: Mutex<Option<Arc<crate::call_voices::CallVoices>>>,
     active: Option<Service>,
+    /// Set when the call starts, which can be after a wait to rejoin.
+    video: Mutex<Option<Arc<crate::video::VideoLink>>>,
     status: Mutex<MumbleStatus>,
     discord_status: Mutex<DiscordStatus>,
     restart: Arc<RestartCoordinator>,
@@ -106,11 +121,112 @@ pub struct MumbleController {
     mutes: Mutex<Option<crate::mute::MuteStore>>,
     local_muted: Mutex<Option<Arc<AtomicBool>>>,
     actions: tokio::sync::Mutex<()>,
+    /// The current call, or the one she is waiting to get back to.
+    call: Mutex<Call>,
+    last_call: PathBuf,
+}
+
+/// Held in memory only.
+#[derive(Default)]
+struct Call {
+    password: Option<String>,
+    tries: u32,
+    joined: Option<Instant>,
+    /// On her way back into the call: she has no connection and hears nothing.
+    waiting: bool,
 }
 
 impl MumbleController {
     pub fn new(connection: Option<VoiceConnection>, restart: Arc<RestartCoordinator>,
                can_connect: bool, startup_error: Option<String>, startup_discord: bool) -> Arc<Self> {
+        Self::build(connection, restart, can_connect, startup_error, startup_discord, Call::default(), rejoin::PATH.into())
+    }
+
+    /// In a Mumble call. `password` is kept to come back by herself when the connection drops.
+    pub fn in_call(connection: MumbleConnection, restart: Arc<RestartCoordinator>, password: Option<String>) -> Arc<Self> {
+        let call = Call { password, joined: Some(Instant::now()), ..Default::default() };
+        let this = Self::build(Some(VoiceConnection::Mumble(connection)), restart, true, None, false, call, rejoin::PATH.into());
+        this.remember(true);
+        this
+    }
+
+    /// Not in the call yet, but meant to be: tries until it works, or waits for Connect when
+    /// `rejoin.hold` says why. `on_join` gets the new connection before anyone else.
+    pub fn waiting(restart: Arc<RestartCoordinator>, password: Option<String>, rejoin: Rejoin,
+                   on_join: impl Fn(&mut MumbleConnection) + Send + Sync + 'static) -> Arc<Self> {
+        let join: Join = Box::new(|settings, password| Box::pin(async move {
+            MumbleConnection::connect(&settings, password.as_deref()).await
+        }));
+        Self::waiting_with(restart, password, rejoin, on_join, join, rejoin::PATH.into())
+    }
+
+    fn waiting_with(restart: Arc<RestartCoordinator>, password: Option<String>, rejoin: Rejoin,
+                    on_join: impl Fn(&mut MumbleConnection) + Send + Sync + 'static, join: Join, last_call: PathBuf) -> Arc<Self> {
+        let call = Call { password, tries: rejoin.tries, joined: None, waiting: true };
+        let this = Self::build(None, restart.clone(), true, None, false, call, last_call);
+        if let Some(why) = rejoin.hold {
+            this.set_state("waiting", &why);
+            return this;
+        }
+        let weak = Arc::downgrade(&this);
+        let mut quit = restart.quit.subscribe();
+        let mut last_error = rejoin.last_error;
+        tokio::spawn(async move {
+            loop {
+                let Some(this) = weak.upgrade() else { return };
+                let wait = rejoin::wait(this.call.lock().unwrap().tries);
+                if !wait.is_zero() {
+                    let why = last_error.take().unwrap_or_else(|| "The call dropped".into());
+                    this.set_state("waiting", &format!("{why}. Trying again in {} seconds. Nova is not listening to the local microphone.", wait.as_secs()));
+                }
+                let (settings, password) = (this.status().settings, this.call.lock().unwrap().password.clone());
+                drop(this);
+                tokio::select! {
+                    _ = quit.wait_for(|q| *q) => return,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                let Some(this) = weak.upgrade() else { return };
+                this.set_state("waiting", "Joining the Mumble call…");
+                drop(this);
+                let result = tokio::select! {
+                    _ = quit.wait_for(|q| *q) => return,
+                    result = join(settings, password) => result,
+                };
+                let Some(this) = weak.upgrade() else { return };
+                let _action = this.actions.lock().await;
+                match result {
+                    // Connect, Disconnect or a stop came first.
+                    Ok(connection) if this.restart.is_pending() => return connection.stop().await,
+                    Ok(mut connection) => {
+                        on_join(&mut connection);
+                        *this.video.lock().unwrap() = Some(connection.video.clone());
+                        *this.connection.lock().await = Some(VoiceConnection::Mumble(connection));
+                        {
+                            let mut call = this.call.lock().unwrap();
+                            call.waiting = false;
+                            call.joined = Some(Instant::now());
+                        }
+                        this.set_state("connected", "Connected to Mumble");
+                        this.remember(true);
+                        return;
+                    }
+                    Err(e) if e.is::<crate::mumble::WrongPassword>() => {
+                        this.set_state("waiting", rejoin::NEEDS_PASSWORD);
+                        return;
+                    }
+                    Err(e) => {
+                        last_error = Some(format!("{e:#}"));
+                        let mut call = this.call.lock().unwrap();
+                        call.tries = call.tries.saturating_add(1);
+                    }
+                }
+            }
+        });
+        this
+    }
+
+    fn build(connection: Option<VoiceConnection>, restart: Arc<RestartCoordinator>, can_connect: bool,
+             startup_error: Option<String>, startup_discord: bool, call: Call, last_call: PathBuf) -> Arc<Self> {
         let (settings, load_error) = match MumbleSettings::load() {
             Ok(settings) => (settings, String::new()),
             Err(e) => (MumbleSettings::default(), format!("Could not load Mumble settings: {e:#}")),
@@ -119,33 +235,31 @@ impl MumbleController {
             Ok(settings) => (settings, String::new()),
             Err(e) => (DiscordSettings::default(), format!("Could not load Discord settings: {e:#}")),
         };
-        let active = connection.as_ref().map(VoiceConnection::service);
-        let mumble_connected = active == Some(Service::Mumble);
+        let active = connection.as_ref().map(VoiceConnection::service).or(call.waiting.then_some(Service::Mumble));
+        let video = match &connection { Some(VoiceConnection::Mumble(c)) => Some(c.video.clone()), _ => None };
+        let mumble_connected = active == Some(Service::Mumble) && !call.waiting;
         let discord_connected = active == Some(Service::Discord);
         let message = if !startup_discord { startup_error.clone() } else { None }
             .unwrap_or_else(|| if mumble_connected { "Connected to Mumble".into() } else { load_error });
         let discord_message = if startup_discord { startup_error } else { None }
             .unwrap_or_else(|| if discord_connected { "Connected to Discord".into() } else { discord_load_error });
         let this = Arc::new(Self { connection: tokio::sync::Mutex::new(connection),
+            voices: Mutex::new(None),
             active,
-            status: Mutex::new(MumbleStatus { settings, state: if mumble_connected { "connected" } else { "disconnected" }.into(), message, pid: std::process::id() }),
+            video: Mutex::new(video),
+            status: Mutex::new(MumbleStatus { settings, state: if mumble_connected { "connected" } else if call.waiting { "waiting" } else { "disconnected" }.into(), message, pid: std::process::id() }),
             discord_status: Mutex::new(DiscordStatus { settings: discord_settings, state: if discord_connected { "connected" } else { "disconnected" }.into(), message: discord_message, pid: std::process::id() }),
             restart, can_connect, mutes: Mutex::new(None), local_muted: Mutex::new(None),
-            actions: tokio::sync::Mutex::new(()) });
+            actions: tokio::sync::Mutex::new(()), call: Mutex::new(call), last_call });
         let weak: Weak<Self> = Arc::downgrade(&this);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let Some(this) = weak.upgrade() else { break };
                 let _action = this.actions.lock().await;
-                let mut connection = this.connection.lock().await;
-                if connection.as_mut().is_some_and(|c| !c.is_running()) {
-                    if this.unsaved_mutes() {
-                        this.restart.close_without_restart();
-                        this.set_service_state(this.active.unwrap(), "restarting", "Mute could not be saved; closing Nova");
-                    } else if this.restart.request(RestartTarget::Local).is_ok() {
-                        this.set_service_state(this.active.unwrap(), "restarting", "Connection ended; restarting local audio");
-                    }
+                let ended = this.connection.lock().await.as_mut().is_some_and(|c| !c.is_running());
+                if ended {
+                    this.restart_after_loss().await;
                     break;
                 }
             }
@@ -157,12 +271,80 @@ impl MumbleController {
     pub fn output_is_active(&self, route: crate::mute::MuteRoute) -> bool {
         output_for(self.active, route)
     }
+    pub fn attach_voices(&self, voices: Arc<crate::call_voices::CallVoices>) { *self.voices.lock().unwrap() = Some(voices); }
+    /// Her camera, while she is in a Mumble call.
+    pub fn video(&self) -> Option<Arc<crate::video::VideoLink>> { self.video.lock().unwrap().clone() }
+    /// Everyone in the call, and who is talking.
+    pub fn people(&self) -> Vec<crate::call_voices::InCall> {
+        self.voices.lock().unwrap().as_ref().map(|v| v.people()).unwrap_or_default()
+    }
     pub fn attach_mutes(&self, store: crate::mute::MuteStore, local_muted: Arc<AtomicBool>) {
         *self.mutes.lock().unwrap() = Some(store);
         *self.local_muted.lock().unwrap() = Some(local_muted);
     }
     pub fn mute_snapshot(&self) -> Option<crate::mute::MuteSettings> {
         self.mutes.lock().unwrap().as_ref().map(|s| s.snapshot())
+    }
+    /// In a call right now.
+    pub fn is_connected(&self) -> bool {
+        self.active.is_some() && !self.call.lock().unwrap().waiting
+    }
+    /// Where she is, and whether she is still on her way into that call.
+    pub(crate) fn place(&self) -> (crate::awareness::Place, bool) {
+        use crate::awareness::Place;
+        let (place, state) = match self.active {
+            None => return (Place::Local, false),
+            Some(Service::Mumble) => (Place::Mumble, self.status().state),
+            Some(Service::Discord) => (Place::Discord, self.discord_status().state),
+        };
+        (place, state != "connected")
+    }
+    /// Whether to be back in the Mumble call after a restart.
+    fn remember(&self, connected: bool) {
+        if self.active != Some(Service::Mumble) { return; }
+        let needed_password = connected && self.call.lock().unwrap().password.is_some();
+        if let Err(e) = (LastCall { connected, needed_password }).save(&self.last_call) {
+            eprintln!("Mumble: {e:#}");
+            // Never come back to a call the operator left.
+            if !connected { let _ = std::fs::remove_file(&self.last_call); }
+        }
+    }
+    /// A mute that is not on disk would be forgotten: stop, and do not come back into the call.
+    fn close_for_mute(&self) {
+        self.remember(false);
+        self.restart.close_without_restart();
+    }
+    /// The call audio is gone. Mumble is joined again; Discord has no saved way back.
+    async fn restart_after_loss(&self) {
+        let Some(service) = self.active else { return };
+        if self.unsaved_mutes() {
+            self.close_for_mute();
+            self.set_service_state(service, "restarting", "Mute could not be saved; closing Nova");
+            return;
+        }
+        if self.restart.is_pending() { return; }
+        if service == Service::Discord {
+            if self.restart.request(RestartTarget::Local).is_ok() {
+                self.set_service_state(service, "restarting", "Connection ended; restarting local audio");
+            }
+            return;
+        }
+        let removed = match self.connection.lock().await.as_mut() {
+            Some(VoiceConnection::Mumble(c)) => c.removed().await,
+            _ => None,
+        };
+        let (target, message) = {
+            let call = self.call.lock().unwrap();
+            let hold = removed.map(|why| {
+                format!("Nova was removed from the Mumble server ({why}). Press Connect to join again, or Disconnect to use the local microphone.")
+            });
+            let steady = call.joined.is_some_and(|t| t.elapsed() >= rejoin::STEADY);
+            let message = if hold.is_some() { "Removed from the call" } else { "Call dropped; joining again…" };
+            let tries = if steady { 0 } else { call.tries.saturating_add(1) };
+            (RestartTarget::Rejoin(call.password.clone(), Rejoin { tries, hold, last_error: None }), message)
+        };
+        if matches!(&target, RestartTarget::Rejoin(_, Rejoin { hold: Some(_), .. })) { self.remember(false); }
+        if self.restart.request(target).is_ok() { self.set_state("restarting", message); }
     }
     fn unsaved_mutes(&self) -> bool {
         self.mutes.lock().unwrap().as_ref().is_some_and(|s| s.has_unsaved_mutes())
@@ -175,14 +357,14 @@ impl MumbleController {
             if let Some(flag) = self.local_muted.lock().unwrap().as_ref() { flag.store(store.get(route), Ordering::Relaxed); }
         }
         if self.unsaved_mutes() && self.restart.is_pending() {
-            self.restart.close_without_restart();
+            self.close_for_mute();
         }
         if result.is_err() && muted && self.output_is_active(route) {
             // The helper cannot observe an unwritable settings file. Stop the
             // active connection instead of allowing audio to keep transmitting.
             if let Some(connection) = self.connection.lock().await.take() { connection.stop().await; }
-            if self.unsaved_mutes() { self.restart.close_without_restart(); }
-            else { let _ = self.restart.request(RestartTarget::Local); }
+            if self.unsaved_mutes() { self.close_for_mute(); }
+            else { self.remember(false); let _ = self.restart.request(RestartTarget::Local); }
             if let Some(service) = self.active {
                 self.set_service_state(service, "restarting", "Mute could not be saved; disconnecting for safety");
             }
@@ -231,9 +413,11 @@ impl MumbleController {
     pub async fn disconnect(&self) {
         let _action = self.actions.lock().await;
         let guard = self.connection.lock().await;
-        if !matches!(guard.as_ref(), Some(VoiceConnection::Mumble(_))) { return; }
+        let waiting = self.call.lock().unwrap().waiting;
+        if !waiting && !matches!(guard.as_ref(), Some(VoiceConnection::Mumble(_))) { return; }
+        self.remember(false);
         if self.unsaved_mutes() {
-            self.restart.close_without_restart();
+            self.close_for_mute();
             self.set_state("restarting", "Mute could not be saved; closing Nova");
         } else if self.restart.request(RestartTarget::Local).is_ok() {
             self.set_state("restarting", "Restarting Nova with local audio…");
@@ -241,13 +425,7 @@ impl MumbleController {
     }
     pub async fn connection_lost(&self) {
         let _action = self.actions.lock().await;
-        if self.unsaved_mutes() {
-            self.restart.close_without_restart();
-        } else if self.restart.request(RestartTarget::Local).is_ok() {
-            if let Some(service) = self.active {
-                self.set_service_state(service, "restarting", "Call audio ended; restarting local audio…");
-            }
-        }
+        self.restart_after_loss().await;
     }
     pub async fn discord_connect(&self, settings: DiscordSettings, token: String) -> Result<()> {
         let _action = self.actions.lock().await;
@@ -267,6 +445,7 @@ impl MumbleController {
         if self.restart.is_pending() { bail!("Nova is already restarting"); }
         settings.save()?;
         self.discord_status.lock().unwrap().settings = settings;
+        if self.call.lock().unwrap().waiting { self.remember(false); }
         self.restart.request(RestartTarget::Discord(token))?;
         self.set_service_state(Service::Discord, "restarting", "Restarting Nova to connect to Discord…");
         Ok(())
@@ -276,7 +455,7 @@ impl MumbleController {
         let guard = self.connection.lock().await;
         if !matches!(guard.as_ref(), Some(VoiceConnection::Discord(_))) { return; }
         if self.unsaved_mutes() {
-            self.restart.close_without_restart();
+            self.close_for_mute();
             self.set_service_state(Service::Discord, "restarting", "Mute could not be saved; closing Nova");
         } else if self.restart.request(RestartTarget::Local).is_ok() {
             self.set_service_state(Service::Discord, "restarting", "Restarting Nova with local audio…");
@@ -291,6 +470,93 @@ impl MumbleController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn waiting(dir: &tempfile::TempDir, rejoin: Rejoin, password: Option<&str>, join: Join) -> (Arc<MumbleController>, Arc<RestartCoordinator>, Arc<AtomicBool>) {
+        let (restart, _) = RestartCoordinator::new();
+        let joined = Arc::new(AtomicBool::new(false));
+        let flag = joined.clone();
+        let c = MumbleController::waiting_with(restart.clone(), password.map(str::to_owned), rejoin,
+            move |_| flag.store(true, Ordering::SeqCst), join, dir.path().join("call.json"));
+        (c, restart, joined)
+    }
+
+    async fn state(c: &MumbleController, wanted: &str) {
+        for _ in 0..200 {
+            if c.status().state == wanted { return; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("still {}: {}", c.status().state, c.status().message);
+    }
+
+    #[tokio::test]
+    async fn rejoins_the_call_and_goes_back_again_when_it_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, restart, joined) = waiting(&dir, Rejoin::default(), Some("secret"), Box::new(|_, password| Box::pin(async move {
+            assert_eq!(password.as_deref(), Some("secret"));
+            Ok(MumbleConnection::fake("exec sleep 0.3"))
+        })));
+        assert!(!c.is_connected() && c.video().is_none());
+        state(&c, "connected").await;
+        assert!(joined.load(Ordering::SeqCst) && c.is_connected());
+        assert!(c.video().is_some(), "her camera works after coming back too");
+        let saved = std::fs::read_to_string(dir.path().join("call.json")).unwrap();
+        assert!(!saved.contains("secret"));
+        assert_eq!(serde_json::from_str::<LastCall>(&saved).unwrap(), LastCall { connected: true, needed_password: true });
+        state(&c, "restarting").await;
+        match restart.take_target().unwrap() {
+            RestartTarget::Rejoin(password, rejoin) => {
+                assert_eq!(password.as_deref(), Some("secret"));
+                assert_eq!(rejoin, Rejoin { tries: 1, hold: None, last_error: None }, "a short call counts as a failed try");
+            }
+            _ => panic!("must not fall back to local audio"),
+        }
+        assert!(LastCall::load(&dir.path().join("call.json")).connected);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_is_tried_again_and_disconnect_ends_the_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        LastCall { connected: true, needed_password: false }.save(&dir.path().join("call.json")).unwrap();
+        let (c, restart, joined) = waiting(&dir, Rejoin::default(), None, Box::new(|_, _| Box::pin(async { bail!("no route to server") })));
+        for _ in 0..100 {
+            if c.status().message.contains("5 seconds") { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let status = c.status();
+        assert_eq!(status.state, "waiting");
+        assert!(status.message.contains("no route to server. Trying again in 5 seconds"), "{}", status.message);
+        assert!(!joined.load(Ordering::SeqCst) && !*restart.quit.borrow());
+        c.disconnect().await;
+        assert!(matches!(restart.take_target(), Some(RestartTarget::Local)));
+        assert!(!LastCall::load(&dir.path().join("call.json")).connected);
+    }
+
+    #[tokio::test]
+    async fn a_missing_password_waits_for_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, _, _) = waiting(&dir, Rejoin::default(), None, Box::new(|_, _| Box::pin(async { Err(crate::mumble::WrongPassword.into()) })));
+        for _ in 0..100 {
+            if c.status().message == rejoin::NEEDS_PASSWORD { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!((c.status().state.as_str(), c.status().message.as_str()), ("waiting", rejoin::NEEDS_PASSWORD));
+    }
+
+    #[tokio::test]
+    async fn someone_removing_her_is_respected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, restart, _) = waiting(&dir, Rejoin::default(), None, Box::new(|_, _| Box::pin(async {
+            let mut c = MumbleConnection::fake(r#"echo '{"error":"too loud","kind":"removed"}'; exec sleep 0.2"#);
+            c.report_to(Default::default());
+            Ok(c)
+        })));
+        state(&c, "restarting").await;
+        match restart.take_target().unwrap() {
+            RestartTarget::Rejoin(_, rejoin) => assert!(rejoin.hold.unwrap().contains("too loud")),
+            _ => panic!("unexpected restart target"),
+        }
+        assert!(!LastCall::load(&dir.path().join("call.json")).connected);
+    }
 
     #[test]
     fn inactive_service_output_mute_does_not_interrupt_active_output() {

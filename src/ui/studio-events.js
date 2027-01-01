@@ -1,5 +1,5 @@
-// Adapt Nova's live event stream for the studio views. This module intentionally
-// does not touch the DOM or attempt to reconstruct history before subscription.
+// Nova's events, put into the messages and the log that the Studio shows. It does not touch the
+// page. `past()` is the view that history.js needs to join the saved conversation to the live one.
 const SOURCE_FILTERS = new Set(["all", "mic", "typed", "mumble", "discord", "chat", "unknown", "nova", "system"]);
 
 function limitOr(value, fallback) {
@@ -28,6 +28,13 @@ function inputSource(speaker) {
     case "stream_chat": return "chat";
     default: return "unknown";
   }
+}
+
+function savedMessage(turn) {
+  const nova = turn.role === "nova", source = inputSource({ channel: turn.channel });
+  return { eventType: "saved", id: turn.id, wall: turn.wall, t: null, role: nova ? "assistant" : "user",
+    source: nova ? "nova" : source, ...(nova ? { answers: turn.to == null || source === "unknown" ? null : source } : {}),
+    author: nova ? "Nova" : turn.name || null, text: turn.lines.map(line => line.text).join("\n") || turn.text, timings: {} };
 }
 
 function messageFrom(event, data) {
@@ -111,24 +118,43 @@ export function createStudioEvents({ messageLimit = 500, logLimit = 500 } = {}) 
   const maxLogs = limitOr(logLimit, 500);
   const conversation = [];
   const performance = [];
+  let keys = 0;
+  let answering = null; // The source of the turn she is working on. Her reply goes with it.
+
+  function has(id) { return conversation.some(message => message.id === id); }
+  function keep(message, at = conversation.length) {
+    message.key = ++keys; // Stays the same when older messages come before it.
+    conversation.splice(at, 0, message);
+    if (conversation.length > maxMessages) conversation.shift();
+  }
 
   function ingest(event) {
     if (!event || typeof event !== "object" || typeof event.type !== "string") return { message: null, log: null };
     const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data : {};
-    const message = messageFrom(event, data);
+    if (event.type === "user_turn") { const source = inputSource(data.speaker); answering = source === "unknown" ? null : source; }
+    let message = messageFrom(event, data);
     const log = logFrom(event, data);
-    if (message) { conversation.push(message); if (conversation.length > maxMessages) conversation.shift(); }
-    if (log) { performance.push(log); if (performance.length > maxLogs) performance.shift(); }
+    if (message && event.type === "reply") {
+      message.answers = data.proactive === true ? null : answering;
+      if (Number.isSafeInteger(data.turn_id)) message.id = data.turn_id;
+      if (message.id !== undefined && has(message.id)) message = null; // The saved conversation was faster.
+    }
+    if (message) keep(message);
+    if (log) {
+      log.key = ++keys;
+      performance.push(log);
+      if (performance.length > maxLogs) performance.shift();
+    }
     return { message, log };
   }
 
   function messages(filter = "all") {
     if (!SOURCE_FILTERS.has(filter)) return [];
-    // Replies have no reliable source linkage in the live payload. Include them
-    // and system messages in each source view rather than inventing a linkage.
-    const shared = !["all", "nova", "system"].includes(filter);
+    // Problems, and replies that answer nobody in particular, belong to every source.
+    const everywhere = message => message.source === "system" || (message.source === "nova" && !message.answers);
+    const oneSource = !["all", "nova", "system"].includes(filter);
     return conversation.filter(message => filter === "all" || message.source === filter ||
-      (shared && (message.source === "nova" || message.source === "system")))
+      (oneSource && (message.answers === filter || everywhere(message))))
       .map(message => ({ ...message, timings: { ...message.timings } }));
   }
 
@@ -136,6 +162,27 @@ export function createStudioEvents({ messageLimit = 500, logLimit = 500 } = {}) 
     return performance.map(entry => ({ ...entry, metrics: { ...entry.metrics },
       ...(entry.warnings ? { warnings: [...entry.warnings] } : {}) }));
   }
-  function clear() { conversation.length = 0; performance.length = 0; }
-  return { ingest, messages, logs, clear };
+  function clear() { conversation.length = 0; performance.length = 0; answering = null; }
+
+  /** The view for createHistory. `changed` runs after each change, `show` gets { busy, failed, more }. */
+  function past(changed, show) {
+    return {
+      live: () => conversation.filter(message => message.id === undefined && message.role !== "system")
+        .map(message => ({ role: message.role === "assistant" ? "nova" : "user", who: message.author ?? "", text: message.text, wall: message.wall ?? 0, message })),
+      own({ message }, turn) { message.id = turn.id; },
+      add(turn) {
+        if (has(turn.id)) return;
+        let at = conversation.length;
+        while (at && !(conversation[at - 1].id !== undefined ? conversation[at - 1].id < turn.id : (conversation[at - 1].wall ?? 0) <= turn.wall)) at--;
+        keep(savedMessage(turn), at);
+      },
+      update() {},
+      drop({ message }) { conversation.splice(conversation.indexOf(message), 1); },
+      clear() { conversation.splice(0, conversation.length, ...conversation.filter(message => message.id === undefined)); },
+      steady(change) { change(); changed(); },
+      session() {},
+      show,
+    };
+  }
+  return { ingest, messages, logs, clear, past };
 }

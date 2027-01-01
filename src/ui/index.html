@@ -1,314 +1,720 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<script>if (new URLSearchParams(location.search).get('embed') === 'studio') document.documentElement.classList.add('studio-embed');</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nova Console</title>
+<script src="/feed.js"></script>
 <style>
 :root{
-  --bg:#111317;--panel:#171A20;--card:#1E222A;--line:#313846;
+  color-scheme:dark;
+  --bg:#111317;--panel:#171A20;--card:#1E222A;--line:#313846;--edge:#667389;
   --ink:#ECEFF4;--mute:#a7b2c4;--blue:#64caff;--green:#34D399;
-  --amber:#F59E0B;--red:#F87171;--radius:10px;
+  --amber:#F5B041;--red:#FF9A9A;--radius:10px;
 }
 *{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
 html,body{height:100%;margin:0}
 body{
   background:var(--bg);color:var(--ink);
   font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
-  display:grid;grid-template-rows:auto minmax(0,1fr);overflow:hidden;
+  display:flex;flex-direction:column;overflow:hidden;
 }
-header,.brand,.controls,h1,h2,button,nav{display:flex;align-items:center;gap:9px}
-header{padding:13px 20px;background:var(--panel);border-bottom:1px solid var(--line);gap:18px}
-h1,h2{margin:0;font-weight:650}
-h1{font-size:21px;letter-spacing:-.04em}
-h2{font-size:15px}
+h1,h2,h3,p{margin:0}
+h1,h2,button,nav,.brand{display:flex;align-items:center;gap:8px}
+h1{font-size:20px;font-weight:650;letter-spacing:-.03em}
+h2{font-size:14px;font-weight:650}
+h3{font-size:12.5px;font-weight:600;color:var(--mute);margin:12px 0 6px}
+a{color:var(--blue)}
 svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-h2 svg,summary svg{color:var(--blue)}
+h2 svg{color:var(--blue)}
 h1 svg{width:32px;height:32px;padding:5px;border-radius:10px;color:#091c29;background:linear-gradient(135deg,#78e6ee,#67adff)}
-.pill{
-  display:inline-flex;align-items:center;gap:7px;padding:3px 10px;
-  border-radius:999px;background:var(--card);border:1px solid var(--line);
-  font-size:12.5px;color:var(--mute);
-}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--mute)}
-.dot.live{background:var(--green)}
+select,button,input{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--edge);border-radius:8px}
+select,button{min-height:36px;padding:0 12px;cursor:pointer;justify-content:center;font-size:13px;font-weight:550}
+input:not([type=checkbox],[type=radio]){width:100%;min-height:36px;padding:0 10px;background:var(--panel)}
+input[type=checkbox],input[type=radio]{width:17px;height:17px;margin:0;flex:none;accent-color:var(--blue)}
+button:hover:enabled,select:hover{border-color:#94a3b8;filter:brightness(1.12)}
+button:disabled{opacity:.55;cursor:not-allowed}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.primary{background:var(--blue);border-color:var(--blue);color:#0b1720;font-weight:650}
+.sub{font-size:12.5px;color:var(--mute)}
+.bad{color:var(--red)}
+
+.links{display:flex;align-items:center;flex-wrap:wrap;gap:4px 14px;font-size:13px}
+.links a{white-space:nowrap}
+header{display:flex;align-items:center;gap:10px 18px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+.pill,.chip{display:inline-flex;align-items:center;gap:7px;padding:2px 10px;border-radius:999px;border:1px solid var(--line);background:var(--card);font-size:12.5px;color:var(--mute);white-space:nowrap;flex:none}
+.dot,.chip::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--mute);flex:none}
+.dot.live,.chip.on::before{background:var(--green)}
 .dot.listen{background:var(--blue)}
-.dot.think{background:var(--amber)}
+.dot.think,.chip.busy::before{background:var(--amber)}
 .dot.muted{background:var(--red)}
-#brain{font-size:12.5px;color:var(--mute)}
-#brain.off{color:var(--amber)}
-.meters{
-  display:grid;
-  grid-template-columns:56px 1fr 48px;gap:8px;align-items:center;
-  font-size:12px;color:var(--mute);
-}
-.bar{height:6px;background:var(--card);border:1px solid var(--line);border-radius:3px;overflow:hidden}
+.chip.on{color:var(--green)}.chip.busy{color:var(--amber)}
+.brand,.sound,.sound button{flex:none}
+.sound{display:flex;align-items:center;gap:8px;margin-left:auto}
+.sound-for{font-size:12px;line-height:1.3;color:var(--mute);margin-right:4px}
+.sound-for b{display:block;font-size:13.5px;color:var(--ink)}
+.sound button{white-space:nowrap}
+.sound button b{color:var(--green)}
+.sound .off{display:none}
+.sound [aria-pressed=true]{background:#4a1f25;border-color:#c96a72;color:#ffd9d9}
+.sound [aria-pressed=true] b{color:#ffd9d9}
+.sound [aria-pressed=true] .off{display:block}
+.sound [aria-pressed=true] .on{display:none}
+
+.notice{display:flex;align-items:center;gap:10px 14px;padding:10px 16px;background:#7a1f2a;color:#fff;font-size:15px;border-bottom:1px solid #c96a72}
+.notice.soft{background:#3b2d10;border-color:#8a6a22}
+.notice svg{width:22px;height:22px}
+.notice p{flex:1;overflow-wrap:anywhere}
+.notice button{background:#fff;color:#4a1018;border-color:#fff;font-weight:700;white-space:nowrap}
+.notice.soft button{color:#3b2d10}
+.notice :focus-visible{outline-color:#fff}
+
+main{flex:1;display:grid;grid-template-columns:clamp(264px,22vw,320px) minmax(0,1fr) clamp(276px,24vw,350px);grid-template-rows:minmax(0,1fr);min-height:0}
+aside{background:var(--panel);padding:14px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;overflow-wrap:anywhere;scrollbar-width:thin}
+#setup{border-right:1px solid var(--line)}
+#inspector{border-left:1px solid var(--line)}
+aside>*{flex:none}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:13px}
+.group{font-size:13px;font-weight:650;color:var(--mute);margin:4px 2px -4px}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.card label.field{display:grid;gap:4px;font-size:12.5px;color:var(--mute);margin-top:10px}
+label.check{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px}
+.card select{width:100%;background:var(--panel)}
+.actions{display:flex;gap:8px;margin-top:10px}
+.actions button{flex:1}
+details summary{cursor:pointer;font-size:13px;font-weight:600;padding:3px 0;border-radius:4px}
+.card>details{margin-top:8px}
+.card>details:first-child{margin-top:0}
+details details{margin:10px 0 0;padding-left:10px;border-left:2px solid var(--line)}
+fieldset{border:0;padding:0;margin:0}
+.voice{display:flex;align-items:center;gap:8px;padding:5px 0}
+.voice+.voice{border-top:1px solid var(--line)}
+.voice label{flex:1;display:flex;align-items:center;gap:9px;cursor:pointer;min-height:32px;font-size:14px}
+.voice button{min-height:32px;padding:0 10px;min-width:76px;font-size:12.5px}
+.voice small{display:block;color:var(--mute);font-size:12px}
+.mutes{display:grid;grid-template-columns:1fr auto auto;gap:9px 16px;align-items:center;font-size:13px;margin-top:10px}
+.mutes>:not(:nth-child(3n+1)){justify-self:center}
+.mutes b{font-size:12px;color:var(--mute);font-weight:600}
+#bones{height:210px;border-radius:var(--radius);overflow:hidden;margin:8px 0}
+
+#conversation{display:flex;flex-direction:column;min-height:0;padding:12px 18px 16px;gap:10px}
+.feed-head{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;margin-left:auto}
+.tabs button{min-height:32px;padding:0 11px;background:none;border-color:transparent;color:var(--mute);gap:6px}
+.tabs button[aria-pressed=true]{background:#203143;border-color:var(--blue);color:var(--blue)}
+.count{min-width:19px;padding:0 5px;border-radius:999px;background:var(--blue);color:#0b1720;font-size:12px;font-weight:700;line-height:19px;text-align:center}
+.feed{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
+#turns{flex:1;overflow-y:auto;overflow-anchor:none;overflow-wrap:anywhere;padding:2px 4px 2px 2px;scrollbar-width:thin;border-radius:6px}
+#turns>:first-child{margin-top:auto}
+.turn{background:#15181e;border:1px solid var(--line);border-left:3px solid var(--who,var(--line));border-radius:8px;padding:8px 13px 9px;margin-bottom:8px}
+.turn.nova{--who:var(--green);background:#17241f}
+.turn.err{--who:var(--red);background:#24161A}
+.turn.newest{border-color:var(--who);box-shadow:0 0 0 1px var(--who)}
+.turn-head{display:flex;align-items:center;flex-wrap:wrap;gap:2px 8px;margin-bottom:2px;font-size:12.5px;color:var(--mute)}
+.who{font-weight:650;font-size:13.5px;color:var(--who)}
+.meta{margin-left:auto;font-variant-numeric:tabular-nums;font-size:12px}
+.badge{padding:1px 7px;border-radius:4px;background:#262B36;color:var(--mute);font-size:12px}
+.fresh{display:none;padding:0 7px;border-radius:4px;background:var(--ink);color:var(--bg);font-size:11.5px;font-weight:700}
+.newest .fresh{display:inline}
+.nums{display:flex;flex-wrap:wrap;gap:2px 14px;margin-top:5px;font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}
+.nums b{color:var(--ink);font-weight:600}
+.nums .slow b{color:var(--amber)}
+.text{font-size:15.5px;line-height:1.45}
+.line{display:block}
+.tag{display:inline-block;padding:0 5px;margin:0 2px;border-radius:4px;background:#2B2416;color:var(--amber);font-size:13px}
+.note{text-align:center;font-size:13px;color:var(--mute);margin:0 0 8px}
+.note b{font-weight:600}
+.divider{display:flex;align-items:center;gap:12px;margin:14px 0}
+.divider::before,.divider::after{content:"";flex:1;border-top:1px solid var(--line)}
+#older button{display:inline-flex;margin-left:8px}
+#jump{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);box-shadow:0 4px 18px #000b;border-radius:999px;white-space:nowrap}
+#empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;color:var(--mute);padding:16px;pointer-events:none}
+#empty svg{width:52px;height:52px;color:var(--blue);padding:12px;background:#192c3c;border-radius:16px}
+#empty strong{font-size:17px;color:var(--ink);margin:10px 0 2px}
+#live{font-size:15px;color:var(--blue);max-height:25%;overflow:auto;overflow-wrap:anywhere;flex:none}
+#live:empty{display:none}
+#think:empty{display:none}
+#think{color:var(--amber);font-size:14px}
+#say{display:flex;gap:8px}
+#say input{flex:1;min-height:44px;font-size:15px}
+#say button{min-height:44px;padding:0 16px}
+#say-note:empty{display:none}
+
+.meters,.kv{display:grid;gap:6px 8px;align-items:center;font-size:12.5px;color:var(--mute)}
+.meters{grid-template-columns:auto 1fr 48px}
+.kv{grid-template-columns:auto 1fr 40px}
+.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--ink)}
+.bar{height:7px;background:var(--panel);border:1px solid #465065;border-radius:4px;overflow:hidden}
 .bar i{display:block;height:100%;width:100%;transform-origin:left center;transform:scaleX(0);background:var(--green);transition:transform 80ms linear}
 .bar.p i{background:var(--blue)}
 .bar.a i{background:var(--amber)}
-.meters .val{text-align:right;font-variant-numeric:tabular-nums;color:var(--ink);font-family:ui-monospace,monospace}
-.brand,.controls{flex:none}
-.controls{margin-left:auto}
-select,button,input{
-  font:inherit;color:var(--ink);background:var(--card);
-  border:1px solid var(--line);border-radius:var(--radius);
-}
-select,button{min-height:36px;padding:0 12px;cursor:pointer;justify-content:center;font-size:13px;font-weight:550;border-radius:8px}
-select:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
-#mute[aria-pressed=true]{background:#381C20;border-color:#5E2A30;color:var(--red)}
-#stop{background:#381C20;border-color:#5E2A30;color:var(--red)}
-#conn{font-size:12.5px;color:var(--mute)}
-button:hover,select:hover{border-color:#64758c;filter:brightness(1.12)}
-#brain{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-#conn{margin-right:6px;text-transform:capitalize}
-#mute[aria-pressed=false] .off,#mute[aria-pressed=true] .on{display:none}
-main{display:grid;grid-template-columns:clamp(264px,23vw,326px) minmax(0,1fr) clamp(284px,25vw,360px);min-height:0}
-section{display:flex;flex-direction:column;min-height:0;padding:20px;gap:15px}
-#live{overflow-wrap:anywhere;font-size:15px;color:var(--blue);max-height:25%;overflow:auto}
-#live:empty{display:none}
-#empty{margin:auto;text-align:center;color:var(--mute);padding:16px 0}
-#empty svg{width:56px;height:56px;color:var(--blue);padding:13px;background:#192c3c;border-radius:18px}
-#empty strong{display:block;font-size:18px;color:var(--ink);margin:10px 0 4px}
-#turns:not(:empty)~#empty,#live:not(:empty)~#empty{display:none}
-#turns{overflow-y:auto;display:flex;flex-direction:column-reverse;gap:12px;overflow-wrap:anywhere}
-#turns:not(:empty){flex:1}
-.turn{flex:none}
-.turn{
-  background:var(--card);border:1px solid var(--line);
-  border-radius:var(--radius);padding:10px 14px;
-}
-.turn.you{background:#151921}
-.turn.err{border-color:#5E2A30;background:#24161A;color:var(--red)}
-.turn.thinking{color:var(--mute)}
-.turn-head{display:flex;align-items:center;gap:8px;margin-bottom:4px;font-size:12.5px}
-.who{font-weight:650;font-size:13.5px}
-.who.nova{color:var(--green)}
-.who.you{color:var(--blue)}
-.badge{
-  padding:1px 7px;border-radius:4px;background:#262B36;
-  color:var(--mute);font-size:12px;
-}
-.meta{margin-left:auto;color:var(--mute);font-family:ui-monospace,monospace;font-size:12px}
-.turn .text{font-size:15.5px;line-height:1.5}
-.line{display:block;margin:2px 0}
-.tag{
-  display:inline-block;padding:0 5px;margin:0 2px;border-radius:4px;
-  background:#2B2416;color:var(--amber);font-size:13.5px;
-}
-.nums{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:6px;font-size:12px;color:var(--mute)}
-.nums b{color:var(--ink);font-weight:600}
-.slow b{color:var(--amber)}
-#say{display:flex;gap:8px;margin-top:auto}
-#say input{flex:1;min-height:44px;padding:0 12px;background:var(--panel)}
-#say button{min-height:44px;padding:0 16px;background:var(--blue);border-color:var(--blue);color:var(--bg);font-weight:650}
-aside{
-  background:var(--panel);border-left:1px solid var(--line);
-  padding:16px;overflow-y:auto;display:flex;flex-direction:column;gap:14px;overflow-wrap:anywhere;scrollbar-width:thin;
-}
-.card{
-  background:var(--card);border:1px solid var(--line);
-  border-radius:var(--radius);padding:14px;
-}
-.card-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
-.card h2{font-size:14px;font-weight:650;margin:0;color:var(--ink)}
-.sub{font-size:12px;color:var(--mute);font-family:ui-monospace,monospace}
-.gate-action{font-size:14px;font-weight:650;margin-bottom:6px;color:var(--mute)}
+.bar.mid{position:relative}
+.bar.mid i{position:absolute;left:50%;width:50%}
+.scale{display:grid;grid-template-columns:58px 1fr 48px;gap:8px;align-items:center;font-size:12.5px;color:var(--mute)}
+.scale+.scale{margin-top:6px}
+.scale span:last-child{text-align:right}
+ul{list-style:none;margin:0;padding:0}
+.people li{display:flex;align-items:center;gap:8px;padding:4px 0;font-size:14px;color:var(--who)}
+.people li::before{content:"";width:9px;height:9px;border-radius:50%;border:2px solid var(--edge);flex:none}
+.people li.on::before{background:var(--green);border-color:var(--green)}
+.people span{margin-left:auto;font-size:12.5px;color:var(--mute)}
+.people .on span{color:var(--green);font-weight:650}
+.heard{margin:0 0 6px;font-size:13.5px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.heard b{color:var(--who);margin-right:6px}
+.gate-action{font-weight:650;margin-bottom:6px;color:var(--mute)}
 .gate-action.reply{color:var(--green)}
 .gate-action.chime{color:var(--amber)}
 .gate-action.other{color:var(--blue)}
-.kv{display:grid;grid-template-columns:64px 1fr 40px;gap:6px 8px;align-items:center;font-size:12.5px;color:var(--mute)}
-.kv .num{text-align:right;font-family:ui-monospace,monospace;color:var(--ink)}
-#mood-label{font-size:15px;font-weight:650;margin-bottom:6px}
-#mood-reason{font-size:12.5px;color:var(--mute);margin:6px 0 0}
-.goal-text{font-size:13.5px;margin:0 0 6px}
-ul.list{margin:0;padding-left:16px;font-size:13px;display:grid;gap:4px}
-ul.list .d{color:var(--mute)}
+.rows{font-size:13px;display:grid;gap:6px}
+.rows .badge{margin-right:6px;white-space:nowrap}
+.rows .hot{background:#2B2416;color:var(--amber)}
+.rows .new{background:#16302A;color:var(--green)}
+.rows .d{color:var(--mute)}
+[data-age]{white-space:nowrap}
+.wait{margin:0 0 8px;font-size:12.5px;color:var(--mute)}
+.wait b{font-size:22px;font-weight:650;color:var(--green);margin-right:4px}
+.wait b.mid{color:var(--amber)}.wait b.slow{color:var(--red)}
+.parts{display:flex;gap:2px;height:8px;margin-bottom:8px}
+.parts i{border-radius:2px;min-width:2px}
+#wait-parts dt::before{content:"";display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:7px;background:var(--c)}
+#stage-view{display:block;width:100%;aspect-ratio:16/9;border:0;border-radius:8px;margin:8px 0}#stage-view[hidden]{display:none}
+.camera{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px}
+.camera b{margin-right:auto;color:var(--green)}.camera b.off{color:var(--mute)}
+#gate-meta{display:block;margin-bottom:6px}
+#gate-meta:empty{display:none}
+#mood-label{font-weight:650;text-transform:capitalize}
+#mood-reason{font-size:12.5px;color:var(--mute);margin-top:6px}
 dl{display:grid;grid-template-columns:1fr auto;gap:4px 10px;margin:0;font-size:12.5px}
-dt{color:var(--mute)}dd{margin:0;font-family:ui-monospace,monospace;text-align:right}
-#bones{height:210px;border-radius:var(--radius);overflow:hidden;margin-top:8px}
-details summary{cursor:pointer;font-size:13.5px;font-weight:600;color:var(--ink)}
-#setup{border:0;border-right:1px solid var(--line)}
-#setup label{display:grid;gap:5px;font-size:12px;color:var(--mute);margin-top:12px}
-#setup select,#enroll-btn{width:100%;background:var(--panel);border-color:#3b4454}
-#enroll-btn{margin-top:14px}
-#enrollment{font-size:12px;color:var(--mute)}
-summary svg{vertical-align:middle;margin:0 6px}
+dt{color:var(--mute)}dd{margin:0;font-variant-numeric:tabular-nums;text-align:right}
+
 nav{display:none}
+@media(max-width:1180px){
+  header{flex-wrap:wrap;gap:10px 12px;padding:10px 12px}
+  .sound{flex:1 1 100%;margin:0}
+  .sound button{flex:1}
+}
 @media(max-width:950px){
-  body{grid-template-rows:auto auto minmax(0,1fr)}
-  nav{display:flex;justify-content:center;padding:6px;background:var(--panel);gap:4px}
-  nav button{flex:1;background:none;border:0;color:var(--mute);padding:0 5px;gap:5px}
-  nav button[aria-pressed=true]{color:var(--blue);background:#203143}
-  main{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr)}
-  main>*:not(.current){display:none}
-  #setup,aside{border:none}
-  #brain{display:none}
-  #bones{height:280px}
+  nav{display:flex;padding:6px;background:var(--panel);border-bottom:1px solid var(--line);gap:4px}
+  nav button{flex:1;background:none;border-color:transparent;color:var(--mute);min-height:40px}
+  nav button[aria-pressed=true]{color:var(--blue);background:#203143;border-color:var(--blue)}
+  main{grid-template-columns:minmax(0,1fr)}
+  main>:not(.current){display:none!important}
+  #setup,#inspector{border:0}
+  aside{padding:14px max(14px,calc(50% - 300px))}
 }
 @media(max-width:620px){
-  header{padding:10px;gap:6px;flex-wrap:wrap}
-  .controls,.brand{gap:6px}
-  .controls button{padding:0 8px;gap:5px}
-  .pill{padding:3px 6px;gap:4px}
-  #conn{display:none}
-  h1{font-size:18px}
-  section{padding:14px}
-  #empty{font-size:13px;overflow:auto}
+  .sound{flex-wrap:wrap;gap:6px}
+  .sound-for{flex:1 1 100%;margin:0}
+  .sound-for b{display:inline;margin-left:4px}
+  .sound button{flex:1 1 0;flex-direction:column;gap:2px;padding:6px 2px;font-size:12.5px;line-height:1.25}
+  .notice{flex-wrap:wrap;padding:10px 12px;font-size:14px}
+  .notice p{flex:1 1 200px}
+  .notice button{flex:1 1 100%;min-height:42px}
+  #conversation{padding:10px 12px 12px}
+  .feed-head h2{display:none}
+  .tabs{margin:0;gap:2px}
+  .tabs button{padding:0 9px}
 }
-@media(max-height:430px){#empty{display:none}}
+@media(max-height:480px){#empty svg{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+/* Compact Session layout when this console is embedded in Nova Studio. */
+.studio-embed { --blue:#ffba81; --panel:#151416; --card:#201e21; --line:#393439; --edge:#504751; }
+.studio-embed header { padding:8px 12px; }
+.studio-embed header .brand,.studio-embed header .links { display:none; }
+.studio-embed .sound { flex:1; display:flex; flex-wrap:wrap; margin:0; }
+.studio-embed .sound button { flex:1; }
+.studio-embed nav { display:flex; padding:4px 10px; gap:4px; border-bottom:1px solid var(--line); }
+.studio-embed nav button { background:transparent; border-color:transparent; color:var(--mute); min-height:40px; }
+.studio-embed nav button[aria-pressed=true] { background:#3a2820; color:#ffd7b2; border-color:#74513a; }
+.studio-embed main { grid-template-columns:minmax(0,1fr); }
+.studio-embed main > :not(.current) { display:none!important; }
+.studio-embed main > .current { border:0; padding:12px; }
+.studio-embed #setup.current { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,265px),1fr)); gap:10px; align-items:start; align-content:start; }
+.studio-embed #setup .group,.studio-embed #setup #brain { grid-column:1 / -1; }
+.studio-embed #setup .card .sub:empty { display:none; }
+.studio-embed #inspector > .card { max-width:720px; width:100%; margin-inline:auto; }
+@media (max-width:620px) {
+  .studio-embed .sound button,.studio-embed nav button { min-height:44px; }
+  .studio-embed nav button { flex:1; }
+}
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <a href="/avatar" target="_blank" rel="noopener" style="color:var(--blue)">3D Avatar</a>
     <h1><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/></svg>Nova</h1>
     <span class="pill"><span class="dot" id="dot"></span><span id="state-label">Connecting</span></span>
   </div>
-  <span id="brain">Checking…</span>
-  <div class="controls">
-    <span id="conn">connecting</span>
-    <button id="mute" type="button" aria-pressed="false" title="Toggle local microphone (M)">
-      <svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5a3 3 0 0 1 6 0v5M5 11a7 7 0 0 0 12 5m2-5v1m-7 6v4m-4 0h8"/></svg><span>Mute local mic</span>
-    </button>
-    <button id="stop" type="button" title="Interrupt current turn"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5h14v14H5z"/></svg>Interrupt</button>
+  <div class="links controls">
+    <button class="primary" id="open-stage" type="button">Open her stage</button>
+    <a href="/studio/" target="_blank" rel="noopener">Studio</a>
+    <a href="/memory" target="_blank" rel="noopener">Memory</a>
+    <a href="/learning" target="_blank" rel="noopener">Learning</a>
+    <a href="/theater/" target="_blank" rel="noopener">Theater</a>
+    <a href="/stage" target="_blank" rel="noopener">Stage only</a>
+  </div>
+  <div class="sound" role="group" aria-label="Sound controls">
+    <p class="sound-for">Controls for<b id="route-name">Checking</b></p>
+    <button id="mute" type="button" aria-pressed="false" disabled><svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5a3 3 0 0 1 6 0v5M5 11a7 7 0 0 0 12 5m2-5v1m-7 6v4m-4 0h8"/></svg><span>Hearing <b id="hear-state">...</b></span></button>
+    <button id="voice-mute" type="button" aria-pressed="false" disabled><svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16 9q3 3 0 6m3-9q5 6 0 12"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16 9l6 6m0-6-6 6"/></svg><span>Voice <b id="talk-state">...</b></span></button>
+    <button id="deafen" type="button" aria-pressed="false" disabled title="Nova stops hearing every source and stops replying. You can still type to her."><svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0M4 13v5h4v-6H4m16 1v5h-4v-6h4"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0M4 13v5h4v-6H4m16 1v5h-4v-6h4M3 3l18 18"/></svg><span id="deafen-label">Deafen</span></button>
+    <button id="stop" type="button" title="Stop what Nova is saying or thinking now"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg>Interrupt</button>
   </div>
 </header>
+<div id="notices" role="alert"></div>
 <nav aria-label="Console views">
-  <button aria-controls="setup" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z"/></svg>Setup</button>
-  <button aria-controls="conversation" aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4h12q3 0 3 3v8q0 3-3 3H9l-6 4V7q0-3 3-3Z M8 10h8m-8 4h5"/></svg>Chat</button>
-  <button aria-controls="inspector" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM14 4v16"/></svg>Inspector</button>
+  <button type="button" aria-controls="setup" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z"/></svg>Setup</button>
+  <button type="button" aria-controls="conversation" aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4h12q3 0 3 3v8q0 3-3 3H9l-6 4V7q0-3 3-3Z M8 10h8m-8 4h5"/></svg>Chat</button>
+  <button type="button" aria-controls="inspector" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Activity</button>
 </nav>
 <main>
-  <aside id="setup" aria-label="Session setup">
+  <aside id="setup" aria-label="Setup">
+    <p class="group">Audio & calls</p>
     <div class="card">
-      <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z"/></svg>Session</h2>
-      <label>Conversation mode
-        <select id="situation-select" aria-label="Situation mode" title="Conversation situation">
-          <option value="auto">Auto (detect)</option>
-          <option value="direct">Direct 1:1</option>
+      <div class="card-head" style="margin:0"><h2>Local mic</h2><span class="chip" id="local-chip">Checking</span></div>
+    </div>
+    <form class="card" id="mumble-form" novalidate autocomplete="off">
+      <div class="card-head"><h2>Mumble</h2><span class="chip" id="mumble-chip">Checking</span></div>
+      <p id="mumble-status" class="sub" role="status"></p>
+      <div class="actions"><button id="mumble-connect" class="primary" type="submit" disabled>Connect</button><button id="mumble-disconnect" type="button" hidden>Disconnect</button></div>
+      <details id="mumble-settings">
+        <summary>Server settings</summary>
+        <label class="field">Server<input id="mumble-host"></label>
+        <label class="field">Channel (optional)<input id="mumble-channel"></label>
+        <label class="field">Password (optional)<input id="mumble-password" type="password" autocomplete="new-password"></label>
+        <details id="mumble-advanced">
+          <summary>Advanced</summary>
+          <label class="field">Port<input id="mumble-port" type="number" min="1" max="65535" value="64738"></label>
+          <label class="field">Nova’s username<input id="mumble-user" value="Nova"></label>
+          <label class="field">Server CA certificate file (optional)<input id="mumble-ca"></label>
+          <label class="check"><input id="mumble-insecure" type="checkbox"> Skip the server certificate check</label>
+          <p class="sub" style="margin-top:10px">Nova’s own certificate: data/mumble/nova-cert.pem</p>
+        </details>
+      </details>
+    </form>
+    <form class="card" id="discord-form" novalidate autocomplete="off">
+      <div class="card-head"><h2>Discord</h2><span class="chip" id="discord-chip">Checking</span></div>
+      <p id="discord-status" class="sub" role="status"></p>
+      <div class="actions"><button id="discord-connect" class="primary" type="submit" disabled>Connect</button><button id="discord-disconnect" type="button" hidden>Disconnect</button></div>
+      <details id="discord-settings">
+        <summary>Server settings</summary>
+        <p class="sub">Discord voice is experimental and may not work.</p>
+        <label class="field">Server ID<input id="discord-guild" inputmode="numeric"></label>
+        <label class="field">Voice channel ID<input id="discord-channel" inputmode="numeric"></label>
+        <label class="field">Bot token (asked for each time)<input id="discord-token" type="password" autocomplete="new-password"></label>
+      </details>
+    </form>
+    <div class="card">
+      <details data-keep="mutes">
+        <summary>Mutes for each source</summary>
+        <p class="sub">Set mutes before joining a call.</p>
+        <div class="mutes">
+          <b>Mute</b><b>Hearing</b><b>Voice</b>
+          <span>Local mic</span><input type="checkbox" data-mute-route="local_input" aria-label="Mute hearing from the local mic"><span class="sub">see below</span>
+          <span>Mumble</span><input type="checkbox" data-mute-route="mumble_input" aria-label="Mute hearing from Mumble"><input type="checkbox" data-mute-route="mumble_output" aria-label="Mute Nova’s voice in Mumble">
+          <span>Discord</span><input type="checkbox" data-mute-route="discord_input" aria-label="Mute hearing from Discord"><input type="checkbox" data-mute-route="discord_output" aria-label="Mute Nova’s voice in Discord">
+          <span>Everywhere</span><input type="checkbox" data-mute-route="deafened" aria-label="Deafen Nova everywhere"><input type="checkbox" data-mute-route="local_output" aria-label="Mute Nova’s voice everywhere">
+        </div>
+      </details>
+    </div>
+    <p class="group">Voice & behavior</p>
+    <div class="card" id="brain-card" hidden>
+      <fieldset><legend class="card-head"><h2>Nova’s brain</h2></legend><div id="brain-list"></div></fieldset>
+      <p class="sub" id="brain-note" role="status">Applies from the next reply.</p>
+    </div>
+    <div class="card">
+      <fieldset><legend class="card-head"><h2>Nova’s voice</h2></legend><div id="voice-list"><p class="sub">Loading voices</p></div></fieldset>
+      <p class="sub" id="voice-note" role="status">Samples play in this browser.</p>
+    </div>
+    <div class="card">
+      <label class="field" style="margin:0">Conversation type
+        <select id="situation-select">
+          <option value="auto">Work it out</option>
+          <option value="direct">One to one</option>
           <option value="voice_call">Voice call</option>
           <option value="video_call">Video call</option>
           <option value="livestream">Livestream</option>
         </select>
       </label>
-      <label>Nova’s voice<select id="voice-select" title="Switch ElevenLabs voice"></select></label>
     </div>
     <div class="card">
-      <details>
-        <summary>Mumble integration</summary>
-        <p class="sub">A call replaces local input and output. One call at a time.</p>
-        <p id="mumble-status" role="status">Disconnected</p>
-        <label style="display:flex;align-items:center"><input type="checkbox" data-mute-route="mumble_input"> Mute Mumble listening</label>
-        <label style="display:flex;align-items:center"><input type="checkbox" data-mute-route="mumble_output"> Mute Mumble speech</label>
-        <label>Server<input id="mumble-host" autocomplete="off"></label>
-        <label>Port<input id="mumble-port" type="number" min="1" max="65535" value="64738"></label>
-        <label>Nova’s username<input id="mumble-user" value="Nova" autocomplete="off"></label>
-        <label>Channel path (optional)<input id="mumble-channel" autocomplete="off"></label>
-        <label>Server password (optional)<input id="mumble-password" type="password" autocomplete="new-password"></label>
-        <label>Server CA certificate path (optional)<input id="mumble-ca" autocomplete="off"></label>
-        <label style="display:flex;align-items:center"><input id="mumble-insecure" type="checkbox"> Skip server certificate check</label>
-        <p class="sub">Nova’s certificate: data/mumble/nova-cert.pem</p>
-        <button id="mumble-connect" type="button">Connect</button>
-        <button id="mumble-disconnect" type="button">Disconnect</button>
-      </details>
+      <div class="card-head"><h2>Recognize your voice</h2></div>
+      <p class="sub" id="enroll-help">Say at least three full sentences, then save.</p>
+      <div class="actions"><button id="enroll-btn" type="button">Save my voice</button></div>
+      <output id="enrollment" class="sub"></output>
     </div>
     <div class="card">
-      <details>
-        <summary>Discord voice (experimental)</summary>
-        <p class="sub">A call replaces local input and output. One call at a time. Voice receive is experimental.</p>
-        <p id="discord-status" role="status">Disconnected</p>
-        <label style="display:flex;align-items:center"><input type="checkbox" data-mute-route="discord_input"> Mute Discord listening</label>
-        <label style="display:flex;align-items:center"><input type="checkbox" data-mute-route="discord_output"> Mute Discord speech</label>
-        <label>Server ID<input id="discord-guild" inputmode="numeric" autocomplete="off"></label>
-        <label>Voice channel ID<input id="discord-channel" inputmode="numeric" autocomplete="off"></label>
-        <label>Bot token<input id="discord-token" type="password" autocomplete="new-password"></label>
-        <button id="discord-connect" type="button">Connect</button>
-        <button id="discord-disconnect" type="button">Disconnect</button>
-      </details>
-    </div>
-    <div class="card">
-      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg>Active audio input</h2></div>
-      <div class="meters">
-        <span>Level</span><div class="bar"><i id="lvl"></i></div><span class="val" id="lvl-v">--</span>
-        <span>Speech</span><div class="bar p"><i id="prob"></i></div><span class="val" id="prob-v">0%</span>
-      </div>
-      <button id="enroll-btn" type="button" title="Use the last microphone recording as the host’s voice"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 21v-2q0-5 6-5t6 5v2m1-12h7m-3.5-3.5v7"/></svg>Enroll host voice</button>
-      <output id="enrollment"></output>
-    </div>
-    <div class="card">
-      <details open>
-        <summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v13H3zM12 17v4m-5 0h10"/></svg>Rig preview <a href="/avatar?cam=half" target="_blank" style="margin-left:auto;font-size:12px;color:#70dcd9;text-decoration:none">Open 3D Stage</a></summary>
+      <details data-keep="motion">
+        <summary>Movement preview</summary>
         <motion-preview id="bones"></motion-preview>
+        <a href="/stage" target="_blank" rel="noopener">Open the 3D stage</a>
       </details>
     </div>
+    <p class="sub" id="brain">Checking Nova’s brain</p>
   </aside>
-  <section id="conversation" class="current">
-    <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4h12q3 0 3 3v8q0 3-3 3H9l-6 4V7q0-3 3-3Z M8 10h8m-8 4h5"/></svg>Conversation</h2>
-    <div id="turns"></div>
+  <section id="conversation" class="current" aria-label="Conversation">
+    <div class="feed-head">
+      <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4h12q3 0 3 3v8q0 3-3 3H9l-6 4V7q0-3 3-3Z M8 10h8m-8 4h5"/></svg>Conversation</h2>
+      <div class="tabs" role="group" aria-label="Show messages from">
+        <button type="button" data-tab="all">All</button>
+        <button type="button" data-tab="mumble">Mumble</button>
+        <button type="button" data-tab="discord">Discord</button>
+        <button type="button" data-tab="chat" title="TikTok and other live chat">TikTok and chat</button>
+        <button type="button" data-tab="local">Local</button>
+      </div>
+    </div>
+    <div class="feed">
+      <div id="turns" role="log" aria-label="Messages" tabindex="0"><p id="older" class="note" hidden></p></div>
+      <div id="empty"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/></svg><strong id="empty-title">Nothing said yet</strong><span id="empty-text"></span></div>
+      <button id="jump" class="primary" type="button" hidden>Go to newest</button>
+    </div>
     <div id="live"></div>
-    <div id="empty"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/></svg><strong>Start a conversation</strong>Speak into your mic or send Nova a message.</div>
+    <div id="think" role="status"></div>
     <form id="say" autocomplete="off">
-      <input id="say-text" placeholder="Message Nova" aria-label="Message Nova">
-      <button type="submit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l19 9-19 9 3-9zM6 12h16"/></svg>Send</button>
+      <input id="say-text" placeholder="Type to Nova" aria-label="Type to Nova" maxlength="2000">
+      <button class="primary" type="submit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l19 9-19 9 3-9zM6 12h16"/></svg>Send</button>
     </form>
+    <p id="say-note" class="bad" role="alert"></p>
   </section>
-  <aside id="inspector" aria-label="Inspector">
-    <div class="card">
-      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 21V3m0 12q14 0 14-11m-5 4 5-4 3 5"/></svg>Turn gate</h2><span class="sub" id="gate-meta">--</span></div>
-      <div class="gate-action" id="gate-action">Waiting for speech</div>
-      <div class="kv">
-        <span>Direct</span><div class="bar p"><i id="g-addr"></i></div><span class="num" id="g-addr-v">--</span>
-        <span>Comedy</span><div class="bar a"><i id="g-com"></i></div><span class="num" id="g-com-v">--</span>
-        <span>Done</span><div class="bar"><i id="g-done"></i></div><span class="num" id="g-done-v">--</span>
+  <aside id="inspector" aria-label="Activity">
+    <div class="card" id="stage-card">
+      <div class="card-head"><h2>Her stage</h2><button id="stage-btn" type="button" aria-expanded="true">Hide</button></div>
+      <iframe id="stage-view" title="Nova on her stage"></iframe>
+      <p class="sub"><a href="/avatar" target="_blank" rel="noopener">Change her outfit, scene and camera</a></p>
+    </div>
+    <div class="card" id="route-card">
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg><span id="people-title">Sound coming in</span></h2></div>
+      <div id="people" hidden><ul class="people" id="people-list"></ul></div>
+      <div class="camera" id="video-row" hidden><span>Camera</span><b id="video-state" class="off">Off</b><button id="video-btn" type="button">Show her on video</button></div>
+      <p class="sub" id="video-note" role="status" hidden></p>
+      <h3 id="meters-title" hidden>Sound coming in</h3>
+      <div class="meters">
+        <span>Loudness</span><div class="bar"><i id="lvl"></i></div><span class="num" id="lvl-v">--</span>
+        <span>Is it speech</span><div class="bar p"><i id="prob"></i></div><span class="num" id="prob-v">0%</span>
       </div>
     </div>
     <div class="card">
-      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M8 10h.1m7.9 0h.1M8 15q4 4 8 0"/></svg>Mood</h2><span class="sub" id="mood-label">--</span></div>
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 21V3m0 12q14 0 14-11m-5 4 5-4 3 5"/></svg>Last thing heard</h2><span class="sub" data-age="gate"></span></div>
+      <p class="heard"><b id="heard-who"></b><span id="heard">Nothing yet</span></p>
+      <div class="gate-action" id="gate-action">Waiting for speech</div>
+      <span class="sub" id="gate-meta"></span>
       <div class="kv">
-        <span>Valence</span><div class="bar"><i id="mood-v"></i></div><span class="num" id="mood-v-num">--</span>
-        <span>Energy</span><div class="bar p"><i id="mood-e"></i></div><span class="num" id="mood-e-num">--</span>
+        <span>Talking to her</span><div class="bar p"><i id="g-addr"></i></div><span class="num" id="g-addr-v">--</span>
+        <span>Finished talking</span><div class="bar"><i id="g-done"></i></div><span class="num" id="g-done-v">--</span>
+        <span>Room for a joke</span><div class="bar a"><i id="g-com"></i></div><span class="num" id="g-com-v">--</span>
       </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M8 10h.1m7.9 0h.1M8 15q4 4 8 0"/></svg>Mood</h2><span id="mood-label">--</span></div>
+      <div class="scale"><span>Unhappy</span><div class="bar mid"><i id="mood-v"></i></div><span>Happy</span></div>
+      <div class="scale"><span>Calm</span><div class="bar p"><i id="mood-e"></i></div><span>Excited</span></div>
       <p id="mood-reason"></p>
     </div>
     <div class="card">
-      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg>Focus and memory</h2></div>
-      <p class="goal-text" id="goal-text">--</p>
-      <ul class="list" id="queue-list"></ul>
-      <ul class="list" id="mem-list" style="margin-top:8px"><li class="d">No memories retrieved yet</li></ul>
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg>What she’s aiming for</h2><span class="sub" data-age="thought"></span></div>
+      <p class="goal-text" id="goal-text">Nothing yet</p>
+      <h3>Wants to bring up</h3>
+      <ul class="rows" id="queue-list"><li class="d">Nothing planned</li></ul>
     </div>
     <div class="card">
-      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 19V5m0 14h18M8 15v-4m5 4V6m5 9V9"/></svg>Pipeline timings</h2><span class="sub" id="a-n">0 turns</span></div>
-      <dl>
-        <dt>VAD avg</dt><dd id="p-vad">--</dd>
-        <dt>Whisper RTF</dt><dd id="m-rtf">--</dd>
-        <dt>Speaker LLM</dt><dd id="b-spk">--</dd>
-        <dt>First audio</dt><dd id="b-ttfa">--</dd>
-        <dt>Total reply</dt><dd id="b-total">--</dd>
-      </dl>
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg>Memory</h2><span class="sub" data-age="memory"></span></div>
+      <h3>Learned this session</h3>
+      <ul class="rows" id="fact-list"><li class="d">Nothing new yet</li></ul>
+      <h3>Remembered for her last reply</h3>
+      <ul class="rows" id="mem-list"><li class="d">Nothing yet</li></ul>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 7v5l3 2M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0"/></svg>Reply speed</h2><span class="sub" id="a-n">0 replies</span></div>
+      <p class="wait"><b id="wait-total">--</b> <span id="wait-note">from the end of speech to her voice</span></p>
+      <div class="parts" id="wait-bar" aria-hidden="true"></div>
+      <dl id="wait-parts"></dl>
+      <details open data-keep="technical"><summary>Technical</summary>
+        <dl>
+          <dt>Average wait</dt><dd id="wait-avg">--</dd>
+          <dt>Voice detection</dt><dd id="p-vad">--</dd>
+          <dt>Whisper, times real time</dt><dd id="m-rtf">--</dd>
+          <dt>Language model</dt><dd id="b-spk">--</dd>
+        </dl>
+      </details>
     </div>
   </aside>
 </main>
+<script src="/perf.js"></script>
 <script src="/bones.js?v=2"></script>
 <script>
 {
 const $=id=>document.getElementById(id);
-const rig=$('bones'),live=$('live'),turns=$('turns');
+const rig=$('bones'),live=$('live'),feed=$('turns');
 const fmt=(x,u='s')=>x==null?'--':u==='x'?x.toFixed(2)+'x':u==='us'?Math.round(x)+' us':u==='ms'?Math.round(x)+' ms':x.toFixed(2)+' s';
 const pct=x=>x==null?'--':Math.round(x*100)+'%';
-let thinking=null,muted=false;
+const str=x=>typeof x==='string'?x:'';
+const set=(el,text)=>{if(el.textContent!==text)el.textContent=text;}; // Screen readers repeat a status that is written again.
+const make=(tag,cls,text)=>{const el=document.createElement(tag);if(cls)el.className=cls;if(text!=null)el.textContent=text;return el;};
+const store={get(k){try{return localStorage.getItem('nova.'+k);}catch(_){return null;}},set(k,v){try{localStorage.setItem('nova.'+k,v);}catch(_){}}};
+async function post(path,body){
+  try{
+    const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify(body||{})});
+    let data=null;try{data=await r.json();}catch(_){}
+    return {ok:r.ok,data,error:r.ok?'':str(data?.error)||'Nova refused that ('+r.status+')'};
+  }catch(_){return {ok:false,data:null,error:'Could not reach Nova'};}
+}
+const sentence=s=>{s=s.trim();return s&&s[0].toUpperCase()+s.slice(1)+(/[.!?]$/.test(s)?'':'.');};
+/** Runs `work` and ignores more clicks on `button` until it is done. */
+async function once(button,work){if(button.disabled)return;button.disabled=true;try{await work();}finally{button.disabled=false;}}
 
 const views=document.querySelectorAll('nav button');
-for(const button of views)button.addEventListener('click',()=>{
+const studioEmbed=document.documentElement.classList.contains('studio-embed');
+function openView(id){
+  if(studioEmbed && id==='inspector' && !$('stage-view').hidden && !$('stage-view').src) $('stage-view').src='/stage';
   for(const view of views){
-    const active=view===button;
+    const active=view.getAttribute('aria-controls')===id;
     view.setAttribute('aria-pressed',String(active));
     $(view.getAttribute('aria-controls')).classList.toggle('current',active);
   }
+  if(studioEmbed)sendEmbeddedStageVisibility();
+}
+if(studioEmbed)openView('setup');
+for(const b of views)b.addEventListener('click',()=>openView(b.getAttribute('aria-controls')));
+document.querySelectorAll('details[data-keep]').forEach(el=>{
+  const kept=store.get('open.'+el.dataset.keep);if(kept!==null)el.open=kept==='1'; // Until someone changes it, as the page has it.
+  el.addEventListener('toggle',()=>store.set('open.'+el.dataset.keep,el.open?'1':'0'));
 });
 
-function setLive(text,speaking){
-  live.textContent=text||(speaking?'Listening…':'');
+// ---- Which source is in use ----
+let mutes=null,mutesKnown=false,meterMuted=false,link='starting',ended=false;
+let mumbleState='starting',discordState='starting',route='local';
+const PLACES={mumble:'Mumble call',discord:'Discord call',local:'Local mic and speakers'};
+const waiting=()=>mumbleState==='waiting';
+const known=()=>mutesKnown&&mumbleState!=='starting'&&discordState!=='starting';
+function pickRoute(){
+  if(mumbleState==='connected'||mumbleState==='waiting')route='mumble'; // While she waits to rejoin, the local mic is off too.
+  else if(discordState==='connected')route='discord';
+  else if(mumbleState!=='restarting'&&discordState!=='restarting')route='local'; // Mid switch, keep the last one.
+}
+const cannotHear=()=>mutes?!!(mutes.deafened||mutes[route+'_input']):meterMuted;
+const cannotTalk=()=>!!mutes&&!!(mutes.local_output||mutes[route+'_output']);
+
+// ---- Conversation ----
+const SOURCES={mumble:'Mumble',discord:'Discord',chat:'TikTok and chat',local:'Local'};
+const KEEP=250; // Messages kept for each source, so a busy chat cannot push a call out.
+const unread={mumble:0,discord:0,chat:0,local:0};
+const entries=()=>[...feed.children].filter(el=>el.dataset.src); // Messages and small lines, without the dividers.
+let tab=store.get('tab');if(tab!=='all'&&!(tab in SOURCES))tab='all';
+let stuck=true,missed=0,moving=false,setTop=0;
+const shows=src=>tab==='all'||src==='system'||src===tab;
+const sourceOf=ch=>({mumble:'mumble',discord:'discord',stream_chat:'chat',mic:'local',typed:route})[ch]||route;
+const platformSource=p=>({mumble:'mumble',discord:'discord'})[p.toLowerCase()]||'chat';
+
+function toBottom(){
+  if(moving)return;moving=true;
+  requestAnimationFrame(()=>{
+    moving=false;if(!stuck)return;
+    // Above where this last put it means the reader has just scrolled up, so leave it there.
+    if(feed.scrollTop<Math.min(setTop,feed.scrollHeight-feed.clientHeight)-2){stuck=false;showJump();return;}
+    feed.scrollTop=feed.scrollHeight;setTop=feed.scrollTop;
+  });
+}
+feed.addEventListener('scroll',()=>{
+  if(!feed.clientHeight||moving)return;
+  stuck=feed.scrollHeight-feed.scrollTop-feed.clientHeight<48;
+  if(stuck)missed=0;
+  showJump();loadOlder();
+});
+function follow(){stuck=true;missed=0;setTop=0;showJump();toBottom();}
+new ResizeObserver(()=>{if(stuck)follow();loadOlder();}).observe(feed);
+function showJump(){
+  $('jump').hidden=stuck;
+  set($('jump'),missed?missed+(missed===1?' new message':' new messages'):'Go to newest');
+}
+$('jump').addEventListener('click',()=>{follow();feed.focus({preventScroll:true});});
+
+function showTabs(){
+  let all=0;for(const k in unread)all+=unread[k];
+  document.querySelectorAll('[data-tab]').forEach(b=>{
+    const k=b.dataset.tab,n=k==='all'?all:unread[k];
+    b.setAttribute('aria-pressed',String(k===tab));
+    let c=b.querySelector('.count');
+    if(!n){c?.remove();return;}
+    if(!c){c=make('span','count');b.append(c);}
+    c.textContent=n>99?'99+':n;c.setAttribute('aria-label',n+' unread');
+  });
+}
+function openTab(k){
+  tab=k;store.set('tab',k);
+  for(const s in unread)if(shows(s))unread[s]=0;
+  for(const el of entries())el.hidden=!shows(el.dataset.src);
+  showTabs();divide();markNewest();showEmpty();showLive();follow();
+  searched=0;requestAnimationFrame(loadOlder);
+}
+document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>openTab(b.dataset.tab)));
+let newest=null;
+function markNewest(){
+  let el=feed.lastElementChild;
+  while(el&&(el.hidden||!el.classList.contains('turn')))el=el.previousElementSibling;
+  if(el===newest)return;
+  newest?.classList.remove('newest');el?.classList.add('newest');newest=el;
+}
+function showEmpty(){
+  $('empty').hidden=link==='down'||(older.busy&&!older.more)||entries().some(el=>!el.hidden);
+  if($('empty').hidden)return;
+  const away=tab!=='all'&&tab!==route;
+  set($('empty-title'),tab==='all'?'Nothing said yet':'Nothing from '+SOURCES[tab]+' yet');
+  set($('empty-text'),waiting()?'Nova is waiting to rejoin the Mumble call.':away&&tab==='chat'?'Messages from live chat show up here.':away?'Nova is using '+(route==='local'?'the local mic':'the '+PLACES[route])+' now.':
+    route==='local'?'Speak into your mic or type to Nova below.':'What people say in the '+PLACES[route]+' shows up here.');
+}
+/** Adds a message or a small line to the feed. Two in a row with the same `again` become one with a count. */
+function addToFeed(el,src,again,wall){
+  const last=feed.lastElementChild;
+  if(again&&last&&last.dataset.again===again&&last.dataset.src===src){
+    const n=Number(last.dataset.times||1)+1;last.dataset.times=n;
+    let c=last.querySelector('.times');if(!c){c=make('span','times badge');const at=last.querySelector('.meta');at?at.before(c):last.append(' ',c);}
+    c.textContent=n+' times';return;
+  }
+  el.dataset.src=src;if(again)el.dataset.again=again;
+  el.wall=wall||Date.now()/1000;
+  el.hidden=!shows(src);
+  const before=lastTurn();
+  feed.append(el);
+  if(el.said&&!el.hidden)divideAt(before,el);
+  trim(src);
+  if(el.classList.contains('turn')){count(el);if(!el.hidden)markNewest();}
+  showEmpty();if(stuck)toBottom();
+}
+/** A new message that is not in view counts for the button or for its tab. */
+function count(el){
+  if(el.hidden){unread[el.dataset.src]++;showTabs();}
+  else if(!stuck){missed++;showJump();}
+}
+/** Keeps the page small. Saved messages go from the top on, and come back when someone scrolls there. */
+function trim(src){
+  const all=entries(),loose=all.filter(el=>el.dataset.src===src&&el.said?.id==null);
+  const gone=loose.slice(0,Math.max(0,loose.length-(stuck?KEEP:KEEP*2))); // Someone reading back keeps more.
+  if(stuck&&tab==='all'){
+    const saved=all.filter(el=>el.said?.id!=null);
+    if(saved.length>KEEP*2)gone.push(...all.slice(0,all.indexOf(saved[saved.length-KEEP*2])));
+  }
+  if(!gone.length)return;
+  steady(()=>{for(const el of gone)el.remove();past?.forget(gone.map(el=>el.said?.id).filter(id=>id!=null));});
+}
+
+// ---- Earlier messages ----
+let past=null,liveSession='',older={busy:true,failed:'',more:false},searched=0,wentBack=false,changing=false;
+const lastTurn=()=>{let el=feed.lastElementChild;while(el&&(el.hidden||!el.said))el=el.previousElementSibling;return el;};
+/** Changes the feed and leaves what is being read where it is. */
+function steady(change){
+  if(changing)return change();
+  changing=true;
+  if(stuck&&feed.scrollTop<Math.min(setTop,feed.scrollHeight-feed.clientHeight)-2)stuck=false; // Has just scrolled up.
+  const edge=feed.getBoundingClientRect().top,seen=[];
+  if(!stuck)for(const el of feed.children){
+    const box=el.said&&!el.hidden&&el.getBoundingClientRect();
+    if(box&&box.bottom>edge&&seen.push([el,box.top])>4)break;
+  }
+  try{change();}finally{changing=false;}
+  divide();markNewest();showEmpty();
+  if(stuck){feed.scrollTop=feed.scrollHeight;setTop=feed.scrollTop;}
+  else{const same=seen.find(([el])=>el.isConnected);if(same)feed.scrollTop+=same[0].getBoundingClientRect().top-same[1];}
+  showJump();
+}
+const dayOf=wall=>new Date(wall*1000).toDateString();
+function dayName(wall){
+  const now=new Date(),d=new Date(wall*1000),yesterday=new Date(now.getFullYear(),now.getMonth(),now.getDate()-1);
+  if(dayOf(wall)===now.toDateString())return 'Today';
+  if(dayOf(wall)===yesterday.toDateString())return 'Yesterday';
+  return d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long',...(d.getFullYear()!==now.getFullYear()&&{year:'numeric'})});
+}
+/** Puts a line above `el` when a new day or session begins there. */
+function divideAt(before,el){
+  const day=dayOf(el.said.wall),newDay=before?dayOf(before.said.wall)!==day:day!==new Date().toDateString();
+  const newSession=!!(before&&before.said.session&&el.said.session&&before.said.session!==el.said.session);
+  if(newDay||newSession)el.before(make('p','note divider',newDay?dayName(el.said.wall)+(newSession?', new session':''):'New session'));
+}
+function divide(){
+  feed.querySelectorAll('.divider').forEach(el=>el.remove());
+  let before=null;
+  for(const el of [...feed.children])if(el.said&&!el.hidden){divideAt(before,el);before=el;}
+}
+/** Loads the page further back when the reader is near the top. */
+function loadOlder(){
+  if(!past||!feed.clientHeight||feed.scrollTop>400||older.busy||older.failed||!older.more||searched>=5)return;
+  const shown=()=>entries().filter(el=>!el.hidden).length,before=shown();
+  past.older().then(added=>{
+    if(!added)return;
+    wentBack=true;searched=shown()>before?0:searched+1; // Do not read everything for a source that was hardly used.
+    showOlder();loadOlder();
+  });
+}
+function showOlder(){
+  const el=$('older'),ask=older.failed?'Try again':older.more&&searched>=5?'Load older messages':'';
+  const says=older.busy?'Loading older messages':older.failed?(entries().length?'Could not load older messages.':'Could not load the messages.'):ask?'':!older.more&&wentBack?'No older messages':'';
+  if(el.dataset.now===says+ask)return;
+  el.dataset.now=says+ask;
+  steady(()=>{
+    el.textContent=says;el.hidden=!says&&!ask;
+    if(ask){const b=make('button','',ask);b.type='button';b.addEventListener('click',()=>{searched=0;older.failed?past.retry().then(loadOlder):loadOlder();showOlder();});el.append(b);}
+  });
+}
+function markCutOff(el){
+  if(!el.querySelector('.cut'))el.querySelector('.fresh').before(make('span','badge cut','interrupted'));
+}
+const placeOf=new Map(); // Session -> the call or mic it used, for typed messages and what Nova said to them.
+function sourceOfTurn(t){
+  if(t.channel==='stream_chat')return 'chat';
+  if(t.channel&&t.channel!=='typed')return sourceOf(t.channel);
+  return placeOf.get(t.session)||(t.session===liveSession?route:'local');
+}
+/** A saved turn, drawn like the live message it was. */
+function drawSaved(t){
+  const src=sourceOfTurn(t),lines=t.lines.map(l=>l.text);let look;
+  if(t.role==='nova')look={who:'Nova',cls:'nova',detail:t.to==null?'spoke up on her own':t.channel==='typed'?'to you':t.to?'to '+t.to:'',badge:t.lines[0].emotion};
+  else if(t.channel==='typed')look={who:'You',tint:'var(--ink)',detail:'typed'};
+  else{const who=t.name||(src==='chat'?'viewer':'Host');look={who,tint:colour(who,src!=='chat'),detail:src==='local'?'Local mic':src==='chat'?PLATFORMS.chat:SOURCES[src]};}
+  const el=drawTurn({...look,lines,wall:t.wall});
+  Object.assign(el.said,{id:t.id,session:t.session});
+  el.dataset.src=src;el.wall=t.wall;el.hidden=!shows(src);
+  if(t.interrupted)markCutOff(el);
+  return el;
+}
+const pastView={
+  live:()=>entries().map(el=>el.said).filter(s=>s&&s.id==null),
+  own(m,t){m.id=t.id;m.session=t.session;if(t.interrupted)markCutOff(m.el);},
+  add(t,fresh){
+    const el=drawSaved(t);let at=feed.lastElementChild;
+    while(at&&at.id!=='older'&&!(at.said?.id!=null?at.said.id<t.id:at.dataset.src&&at.wall<=t.wall))at=at.previousElementSibling;
+    at.after(el);if(fresh)count(el);
+  },
+  update(t){if(t.interrupted)for(const el of entries())if(el.said?.id===t.id)markCutOff(el);},
+  drop(m){m.el.remove();},
+  clear(){for(const el of entries())if(el.said?.id!=null)el.remove();},
+  steady,
+  session(id){liveSession=id;for(const el of entries())if(el.said&&!el.said.session)el.said.session=id;},
+  show(state){older=state;showOlder();showEmpty();},
+};
+import('/history.js').then(async m=>{
+  await refreshCalls(); // Typed messages of this session belong to the call she is in.
+  past=m.createHistory(pastView,async(before,limit)=>{
+    const page=await m.fetchPage(before,limit);
+    for(const t of page.turns)if(t.channel&&!['typed','stream_chat'].includes(t.channel))placeOf.set(t.session,sourceOf(t.channel));
+    return page;
+  });
+  await past.sync();loadOlder();
+}).catch(e=>{console.error(e);older={busy:false,failed:'',more:false};showEmpty();});
+
+// One colour for each caller. They keep the same one in the feed and in the list of people.
+const COLOURS=['#7cc7ff','#ffb27a','#d7a6ff','#ffd866','#ff9ec4','#8fe3e3','#b9c4ff','#c9dc7a'];
+const colours=new Map();
+function hash(s){let h=0;for(const c of s)h=(h*31+c.codePointAt(0))>>>0;return h%COLOURS.length;}
+function colour(name,remember=true){
+  const key=name.toLowerCase();
+  if(!remember)return COLOURS[hash(key)];
+  if(!colours.has(key)){
+    let i=hash(key);const used=new Set(colours.values());
+    for(let n=0;n<COLOURS.length&&used.has(COLOURS[i]);n++)i=(i+1)%COLOURS.length;
+    colours.set(key,COLOURS[i]);
+  }
+  return colours.get(key);
 }
 
 function appendTaggedText(parent,text){
@@ -316,49 +722,133 @@ function appendTaggedText(parent,text){
   let last=0,m;
   while((m=re.exec(text))!==null){
     if(m.index>last)parent.append(text.slice(last,m.index));
-    const chip=document.createElement('span');
-    chip.className='tag';
-    const raw=m[0];
-    chip.textContent=raw.startsWith('<')?'['+raw.slice(1,-1)+']':raw;
-    parent.append(chip);
+    parent.append(make('span','tag',m[0].startsWith('<')?'['+m[0].slice(1,-1)+']':m[0]));
     last=re.lastIndex;
   }
   if(last<text.length)parent.append(text.slice(last));
 }
-
-function addTurn(who,badge,text,nums,cls){
-  const d=document.createElement('div');
-  d.className='turn '+(cls||'');
-  const h=document.createElement('div');
-  h.className='turn-head';
-  const w=document.createElement('span');
-  w.className='who '+(cls==='you'?'you':'nova');
-  w.textContent=who;
-  h.append(w);
-  if(badge){const b=document.createElement('span');b.className='badge';b.textContent=badge;h.append(b);}
-  d.append(h);
-  const t=document.createElement('div');
-  t.className='text';
-  appendTaggedText(t,text);
-  d.append(t);
-  if(nums&&nums.length){
-    const n=document.createElement('div');n.className='nums';
-    for(const [k,v,slow] of nums){
-      const s=document.createElement('span');if(slow)s.className='slow';
-      s.append(k+' ');const b=document.createElement('b');b.textContent=v;s.append(b);n.append(s);
-    }
-    d.append(n);
+const clock=wall=>new Date((wall||Date.now()/1000)*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+/** `lines` are shown one per row, `detail` is small text beside the name. */
+function drawTurn({who,cls='',tint,detail,badge,lines,wall,title,nums}){
+  const box=make('div','turn '+cls);if(tint)box.style.setProperty('--who',tint);if(title)box.title=title;
+  const h=make('div','turn-head');h.append(make('span','who',who));
+  if(detail)h.append(make('span','',detail));
+  if(badge)h.append(make('span','badge',badge));
+  h.append(make('span','fresh','Newest'),make('span','meta',clock(wall)));
+  const t=make('div','text');
+  for(const l of lines){const s=make('span','line');appendTaggedText(s,str(l));t.append(s);}
+  box.append(h,t);
+  if(nums){
+    const n=make('div','nums');
+    for(const [k,v,slow] of nums){const s=make('span',slow?'slow':'',k+' ');s.append(make('b','',v));n.append(s);}
+    box.append(n);
   }
-  turns.prepend(d);
+  if(cls!=='err')box.said={el:box,id:null,session:liveSession,role:cls==='nova'?'nova':'user',who,text:lines.map(str).join(' '),wall:wall||Date.now()/1000};
+  return box;
+}
+function addTurn(t){const box=drawTurn(t);addToFeed(box,t.src,t.again,t.wall);return box;}
+function addProblem(what,detail,wall){addTurn({who:'Problem',cls:'err',lines:[what,str(detail)].filter(Boolean),src:'system',wall,again:what+detail});}
+function addNote(name,text,src,again){
+  const p=make('p','note');
+  if(name){const b=make('b','',name);b.style.color=colour(name,src!=='chat');p.append(b,' ');}
+  p.append(text);addToFeed(p,src,again);
 }
 
-function formatGateAction(a){
-  if(typeof a==='string')return a;
-  if(a&&typeof a==='object'){
-    if(a.Ignore)return 'Ignored ('+String(a.Ignore).replaceAll('_',' ')+')';
-    if(a.WaitMore!=null)return 'Hold (+'+a.WaitMore+' ms)';
+let hearing='',thinking=false;
+function showLive(){
+  const here=tab==='all'||tab===route;
+  live.textContent=here?hearing:'';set($('think'),here&&thinking?'Nova is thinking...':'');
+}
+function setLive(text,speaking,who){hearing=text?(who?who+': ':'')+text:speaking?'Hearing someone...':'';showLive();}
+function setThinking(on){thinking=on;showLive();}
+
+let activity='Idle';
+function setActivity(a){activity=a||activity;showState();}
+function showState(){
+  const [label,dot]=link==='starting'?['Connecting','']:link==='down'?['Disconnected','muted']:ended?['Ended','']:waiting()?['Waiting to rejoin','think']:
+    cannotHear()&&(activity==='Idle'||activity==='Listening')?['Cannot hear','muted']:
+    [activity,{Listening:'listen',Thinking:'think'}[activity]||'live'];
+  set($('state-label'),label);$('dot').className='dot '+dot;
+}
+
+const VERDICTS={
+  ReplyNow:['Replying','reply'],ChimeIn:['Jumping in with a joke','chime'],DefaultGap:['Replying after a short pause','reply'],
+  UnduckAndContinue:['Kept talking over it','other'],InterjectAndResume:['Answered, then carried on','other'],
+  CancelAndYield:['Stopped talking to listen','other'],FallbackLexical:['Not sure, going by the words','other'],
+};
+const QUIET={not_addressed:'Staying quiet: not aimed at her',other_speaker:'Staying quiet: not the person she’s listening to'};
+function verdict(a){
+  if(typeof a==='string')return VERDICTS[a]||[a,'other'];
+  if(a&&a.Ignore)return [QUIET[a.Ignore]||'Staying quiet: '+String(a.Ignore).replaceAll('_',' '),''];
+  if(a&&a.WaitMore!=null)return ['Waiting for them to finish','other'];
+  return ['--',''];
+}
+
+// When each card last changed, so an old value does not pass for a new one.
+const ages={};
+function touched(k){ages[k]=Date.now();showAges();}
+function showAges(){
+  document.querySelectorAll('[data-age]').forEach(el=>{
+    const at=ages[el.dataset.age];if(!at)return;
+    const n=Math.round((Date.now()-at)/1000);
+    el.textContent=n<5?'just now':n<60?n+' s ago':n<3600?Math.floor(n/60)+' min ago':Math.floor(n/3600)+' h ago';
+  });
+}
+setInterval(showAges,1000);
+
+function rows(id,items,none){
+  const ul=$(id);ul.textContent='';
+  if(!items.length){const li=document.createElement('li');li.className='d';li.textContent=none;ul.append(li);return;}
+  for(const [badge,cls,text] of items){
+    const li=document.createElement('li'),b=document.createElement('span');
+    b.className='badge '+cls;b.textContent=badge;li.append(b,str(text));ul.append(li);
   }
-  return '--';
+}
+
+const learned=new Map();
+function learn(facts){
+  for(const f of facts||[]){
+    if(!f.text)continue;
+    const known=learned.get(f.id);learned.delete(f.id);
+    learned.set(f.id,[f.merged||known?'Updated':'New','new',f.text]);
+  }
+  if(!(facts||[]).length)return;
+  while(learned.size>6)learned.delete(learned.keys().next().value);
+  rows('fact-list',[...learned.values()].reverse(),'');touched('memory');
+}
+
+// The wait someone in the call has, put together from when each step was reached.
+let step={},waits=[];
+const WAIT=[['pause','Making sure they’re done','#64caff'],['hear','Writing down what they said','#a78bfa'],
+  ['gap','Checking for more','#94a3b8'],['think','Thinking of a reply','#F59E0B'],['voice','Starting her voice','#34D399']];
+function waitEvent(e){
+  const d=e.data||{},t=e.wall||Date.now()/1000;
+  if(e.type==='voice_start'){if(!step.turn)step={uid:d.utterance_id};}
+  else if(e.type==='typed_text'){step={typed:t};}
+  else if(e.type==='smart_turn'){if(step.smart==null||step.uid!==d.utterance_id){step.smart=t;step.uid=d.utterance_id;}}
+  else if(e.type==='voice_end'){if(step.turn)return;if(step.uid!==d.utterance_id)step.smart=null;step.end=t;step.pause=(d.silence_wait_s||0)+(step.smart?Math.max(0,t-step.smart):0);}
+  else if(e.type==='final_text'){if(!step.turn)step.text=t;}
+  else if(e.type==='user_turn'){step.turn=t;}
+  else if(e.type==='speech_start'&&!d.filler&&step.turn&&!step.start){step.start=t;}
+  else if(e.type==='speech_end'&&!d.filler&&step.start){
+    if(d.ttfa_ms!=null&&!d.muted)showWait({pause:step.pause,hear:step.end&&step.text?step.text-step.end:null,
+      gap:step.text?step.turn-step.text:null,think:step.start-step.turn,voice:d.ttfa_ms/1000});
+    step={};
+  }
+  else if(e.type==='turn_cancel'){step={};}
+}
+function showWait(w){
+  const parts=WAIT.filter(([k])=>w[k]!=null).map(([k,name,c])=>[name,c,Math.max(0,w[k])]);
+  const total=parts.reduce((a,p)=>a+p[2],0);
+  waits.push(total);if(waits.length>50)waits.shift();
+  const b=$('wait-total');b.textContent=total.toFixed(1)+' s';b.className=total>5?'slow':total>3?'mid':'';
+  $('a-n').textContent=waits.length+(waits.length===1?' reply':' replies');
+  $('wait-avg').textContent=fmt(waits.reduce((a,x)=>a+x,0)/waits.length);
+  const bar=$('wait-bar'),dl=$('wait-parts');bar.textContent='';dl.textContent='';
+  for(const [name,c,v] of parts){
+    const i=document.createElement('i');i.style.background=c;i.style.flex=String(Math.max(v,.001))+' 0 0';bar.append(i);
+    const dt=document.createElement('dt'),dd=document.createElement('dd');dt.style.setProperty('--c',c);dt.textContent=name;dd.textContent=v.toFixed(2)+' s';dl.append(dt,dd);
+  }
 }
 
 function updateMood(m){
@@ -366,221 +856,433 @@ function updateMood(m){
   $('mood-label').textContent=m.label||'--';
   $('mood-reason').textContent=m.reason||'';
   if(m.valence!=null){
-    $('mood-v').style.transform=`scaleX(${Math.max(0,Math.min(1,(m.valence+1)/2))})`;
-    $('mood-v-num').textContent=(m.valence>=0?'+':'')+m.valence.toFixed(2);
+    const v=Math.max(-1,Math.min(1,m.valence)),bar=$('mood-v');
+    bar.style.transform=`scaleX(${v})`;bar.style.background=v<0?'var(--red)':'';
+    bar.parentElement.title=(v>=0?'+':'')+v.toFixed(2);
   }
   if(m.energy!=null){
     $('mood-e').style.transform=`scaleX(${Math.max(0,Math.min(1,m.energy))})`;
-    $('mood-e-num').textContent=m.energy.toFixed(2);
+    $('mood-e').parentElement.title=m.energy.toFixed(2);
   }
 }
 
-function addReply(d){
-  const box=document.createElement('div');box.className='turn';
-  const h=document.createElement('div');h.className='turn-head';
-  const w=document.createElement('span');w.className='who nova';w.textContent='Nova';h.append(w);
-  const lines=d.lines||[];
-  const badge=d.proactive?'proactive':(lines[0]&&lines[0].emotion?lines[0].emotion:'');
-  if(badge){const b=document.createElement('span');b.className='badge';b.textContent=badge;h.append(b);}
-  const tm=d.timings||{};
-  if(tm.total_s!=null){const m=document.createElement('span');m.className='meta';m.textContent=fmt(tm.total_s);h.append(m);}
-  box.append(h);
-  const t=document.createElement('div');t.className='text';
-  for(const l of lines){const span=document.createElement('span');span.className='line';appendTaggedText(span,l.text||'');t.append(span);}
-  box.append(t);
-  const n=document.createElement('div');n.className='nums';
-  for(const [k,v,slow] of [['speaker',fmt(tm.speaker_s)],['memory',fmt(tm.retrieve_ms,'ms')],['total',fmt(tm.total_s),tm.total_s>3]]){
-    const s=document.createElement('span');if(slow)s.className='slow';
-    s.append(k+' ');const b=document.createElement('b');b.textContent=v;s.append(b);n.append(s);
-  }
-  box.append(n);turns.prepend(box);
+let answering=null; // Who and where the reply being worked on is for.
+function addReply(d,wall){
+  const lines=Array.isArray(d.lines)&&d.lines.length?d.lines:[{text:d.text}],tm=d.timings||{};
+  const to=d.proactive?null:answering;
+  if(d.turn_id==null||!past?.has(d.turn_id)){const box=addTurn({who:'Nova',cls:'nova',detail:d.proactive?'spoke up on her own':to?.name?'to '+to.name:'',badge:str(lines[0].emotion),
+    lines:lines.map(l=>l.text),src:to?to.src:route,wall,title:tm.total_s!=null?'Answered in '+fmt(tm.total_s):'',
+    nums:[['model',fmt(tm.speaker_s)],['memory',fmt(tm.retrieve_ms,'ms')],['total',fmt(tm.total_s),tm.total_s>3]]});
+    if(d.turn_id!=null&&past){box.said.id=d.turn_id;past.know(d.turn_id);}}
   updateMood(d.mood);
   if(d.goal)$('goal-text').textContent=d.goal;
   $('b-spk').textContent=fmt(tm.speaker_s);
-  $('b-total').textContent=fmt(tm.total_s);
-  const ul=$('mem-list');ul.textContent='';
-  const mems=[...(d.memories||[]).map(x=>[x.text,'fact']),...(d.past_turns||[]).map(x=>[x.text,'past'])];
-  if(!mems.length){const li=document.createElement('li');li.className='d';li.textContent='No memories retrieved';ul.append(li);}
-  else for(const [txt,kind] of mems){const li=document.createElement('li');li.textContent=txt+' ';const s=document.createElement('span');s.className='d';s.textContent='('+kind+')';li.append(s);ul.append(li);}
+  rows('mem-list',[...(d.memories||[]).map(x=>['Fact','new',x.text]),...(d.past_turns||[]).map(x=>['Said before','',x.text])],'Nothing needed');
+  touched('memory');
 }
+const REACTIONS={laugh:'laughed',laughter:'laughed',laughing:'laughed',cheer:'cheered',applause:'clapped',clap:'clapped',gasp:'gasped',sigh:'sighed'};
+const PLATFORMS={tiktok:'TikTok',twitch:'Twitch',youtube:'YouTube',chat:'Chat'};
 
-let turnCount=0;
 function onEvent(e){
   const d=e.data||{};
   if(e.type==='speech_viseme'){rig.onBusEvent(e.type,d);return;} // High-rate frames belong to the 3D stage and rig, not the log.
+  dispatchEvent(new CustomEvent('nova',{detail:e})); // For the performance view.
+  if(['reply','speech_end','turn_cancel','llm_error'].includes(e.type)&&!d.filler)past?.soon(); // Turns are saved around now.
+  waitEvent(e);
+  if(['voice_start','voice_end','voice_discard','user_turn','reply','speech_start','speech_end','turn_cancel'].includes(e.type))rig.onBusEvent(e.type,d);
   if(e.type==='avatar_state'){rig.accept(d);}
-  else if(e.type==='voice_start'){rig.onBusEvent(e.type,d);setLive('',true);$('state-label').textContent='Listening';$('dot').className='dot listen';}
-  else if(e.type==='partial_text'){setLive(d.text,true);}
-  else if(e.type==='voice_end'){rig.onBusEvent(e.type,d);}
-  else if(e.type==='voice_discard'){rig.onBusEvent(e.type,d);setLive('',false);$('state-label').textContent='Idle';$('dot').className='dot live';}
+  else if(e.type==='session_start'){ended=false;setActivity('Idle');}
+  else if(e.type==='voice_start'){setLive('',true);setActivity('Listening');}
+  else if(e.type==='partial_text'){setLive(str(d.text),true,d.speaker?.name);}
+  else if(e.type==='voice_discard'){setLive('');setActivity('Idle');}
   else if(e.type==='final_text'){
-    turnCount++;$('a-n').textContent=turnCount+(turnCount===1?' turn':' turns');
-    setLive('',false);$('m-rtf').textContent=fmt(d.rtf,'x');
-    const spk=d.speaker||{},who=spk.name||'Host',sim=spk.similarity!=null?' '+Math.round(spk.similarity*100)+'%':'';
-    addTurn(who,'mic'+sim,d.text,[['whisper',fmt(d.asr_s)],['rtf',fmt(d.rtf,'x'),d.rtf>0.5]],'you');
+    const spk=d.speaker||{},who=str(spk.name)||'Host',src=sourceOf(spk.channel);
+    $('heard-who').textContent=who;$('heard-who').style.setProperty('--who',colour(who));
+    $('heard').textContent='“'+str(d.text)+'”';touched('gate');
+    setLive('');$('m-rtf').textContent=fmt(d.rtf,'x');if(activity==='Listening')setActivity('Idle');
+    addTurn({who,tint:colour(who),detail:src==='local'?'Local mic':SOURCES[src]+(spk.place?' · '+spk.place:''),lines:[d.text],src,wall:e.wall,
+      title:'Written down in '+fmt(d.asr_s)+(spk.similarity!=null?', voice match '+pct(spk.similarity):''),nums:[['whisper',fmt(d.asr_s)],['rtf',fmt(d.rtf,'x'),d.rtf>.5]]});
   }
+  else if(e.type==='typed_text'){addTurn({who:'You',tint:'var(--ink)',detail:'typed',lines:[d.text],src:route,wall:e.wall});}
   else if(e.type==='chat_message'){
-    addTurn(d.author||'viewer',d.platform||'chat',d.text,null,'you');
+    const p=str(d.platform)||'chat',who=str(d.author)||'viewer',src=platformSource(p);
+    addTurn({who,tint:colour(who,src!=='chat'),detail:PLATFORMS[p.toLowerCase()]||p,lines:[d.text],src,wall:e.wall});
   }
-  else if(e.type==='situation_change'){
-    if(d.mode)$('situation-select').value=d.mode;
-    const autoOpt=$('situation-select').querySelector('option[value="auto"]');
-    if(autoOpt&&d.mode==='auto'&&d.label)autoOpt.textContent=d.label;
+  else if(e.type==='reaction'){
+    const name=str(d.speaker?.name)||'Someone',kind=str(d.kind).toLowerCase();if(!kind)return;
+    const did=REACTIONS[kind]||'reacted ('+kind.replaceAll('_',' ').slice(0,24)+')';
+    addNote(name,did,sourceOf(d.speaker?.channel),name+did);
   }
+  else if(e.type==='situation_change')showSituation(d);
   else if(e.type==='operator_decision'){
-    const act=formatGateAction(d.action),sc=d.scores||{};
-    const el=$('gate-action');el.textContent=act;
-    el.className='gate-action '+(act==='ReplyNow'?'reply':act==='ChimeIn'?'chime':act.startsWith('Ignored')?'':'other');
-    $('gate-meta').textContent=(d.source||'local')+' | '+fmt(d.latency_ms,'ms');
+    const [says,cls]=verdict(d.action),sc=d.scores||{};
+    const el=$('gate-action');el.textContent=says;el.className='gate-action '+cls;
+    $('gate-meta').textContent='Decided by '+(d.model||d.source||'local')+' in '+fmt(d.latency_ms,'ms');
     $('g-addr').style.transform=`scaleX(${Math.max(0,Math.min(1,sc.addressed_to_nova||0))})`;$('g-addr-v').textContent=pct(sc.addressed_to_nova);
     $('g-com').style.transform=`scaleX(${Math.max(0,Math.min(1,sc.comedic_opening||0))})`;$('g-com-v').textContent=pct(sc.comedic_opening);
     $('g-done').style.transform=`scaleX(${Math.max(0,Math.min(1,sc.turn_complete||0))})`;$('g-done-v').textContent=pct(sc.turn_complete);
   }
   else if(e.type==='perf'){$('p-vad').textContent=fmt(d.vad_us_avg,'us');}
   else if(e.type==='user_turn'){
-    rig.onBusEvent(e.type,d);
-    $('state-label').textContent='Thinking';$('dot').className='dot think';
-    if(!thinking){thinking=document.createElement('div');thinking.className='turn thinking';thinking.textContent='Thinking...';turns.prepend(thinking);}
+    const spk=d.speaker||{};answering={name:spk.channel==='typed'?'you':str(spk.name),src:sourceOf(spk.channel)};
+    setActivity('Thinking');setThinking(true);
   }
-  else if(e.type==='reply'){
-    rig.onBusEvent(e.type,d);
-    if(thinking){thinking.remove();thinking=null;}
-    $('state-label').textContent='Idle';$('dot').className='dot live';
-    addReply(d);
-  }
+  else if(e.type==='reply'){setThinking(false);if(activity==='Thinking')setActivity('Idle');addReply(d,e.wall);}
   else if(e.type==='thought'){
     updateMood(d.mood);
     if(d.goal)$('goal-text').textContent=d.goal;
-    const ql=$('queue-list');ql.textContent='';
-    for(const q of d.queue||[]){const li=document.createElement('li');li.textContent='['+(q.urgency||'lull')+'] '+q.what;ql.append(li);}
+    const when={now:['Now','hot'],soon:['Soon','hot'],weave:['When it fits',''],lull:['In a lull','']};
+    rows('queue-list',(d.queue||[]).map(q=>[...(when[q.urgency]||when.lull),q.what]),'Nothing planned');
+    learn(d.facts);touched('thought');
   }
-  else if(e.type==='speech_start'){rig.onBusEvent(e.type,d);$('state-label').textContent='Speaking';$('dot').className='dot live';}
-  else if(e.type==='speech_end'){rig.onBusEvent(e.type,d);$('state-label').textContent='Idle';if(d.ttfa_ms!=null)$('b-ttfa').textContent=fmt(d.ttfa_ms,'ms');}
-  else if(e.type==='turn_cancel'){rig.onBusEvent(e.type,d);if(thinking){thinking.remove();thinking=null;}$('state-label').textContent='Idle';}
-  else if(e.type==='llm_error'){if(thinking){thinking.remove();thinking=null;}addTurn('System','error',d.stage+': '+d.error,null,'err');}
-  else if(e.type==='error'){addTurn('System','error',d.where+': '+d.message,null,'err');}
-  else if(e.type==='session_end'){rig.reset('Session ended');$('state-label').textContent='Ended';$('dot').className='dot';$('conn').textContent='ended';}
+  else if(e.type==='speech_start'){if(!d.filler)setThinking(false);setActivity('Speaking');}
+  else if(e.type==='speech_end'){
+    const said=!d.filler&&d.turn_id!=null&&pastView.live().findLast(m=>m.role==='nova');
+    if(said){if(d.interrupted)markCutOff(said.el);if(past&&!past.has(d.turn_id)){said.id=d.turn_id;past.know(d.turn_id);}}
+    setActivity(thinking?'Thinking':'Idle');
+  }
+  else if(e.type==='turn_cancel'){setThinking(false);setActivity('Idle');}
+  else if(e.type==='llm_error'){setThinking(false);setActivity('Idle');addProblem(/tcp connect|Connection refused/.test(d.error||'')?'Nova cannot answer: her AI model is switched off.':d.stage==='speaker'?'Nova could not think of a reply.':'Nova had a problem in the background.',[d.stage,d.error].filter(Boolean).join(': '),e.wall);}
+  else if(e.type==='error'){addProblem('Something went wrong.',[d.where,d.message].filter(Boolean).join(': '),e.wall);}
+  else if(e.type==='session_end'){ended=true;setThinking(false);setLive('');rig.reset('Session ended');addNote('','Session ended','system','end');showState();}
 }
 
-async function loadVoices(){
-  try{
-    const r=await fetch('/voices');if(!r.ok)return;
-    const data=await r.json();const sel=$('voice-select');sel.textContent='';
-    for(const p of data.presets||[]){
-      const o=document.createElement('option');o.value=p.voice_id;o.textContent=p.label;
-      if(p.voice_id===data.voice_id)o.selected=true;
-      sel.append(o);
+// ---- Notices: loud, plain, and with a button when one click can fix it ----
+let status={},trouble='',shownNotices='';const dismissed=new Set();
+function notices(){
+  if(link==='down')return [{text:'This page lost contact with Nova. It keeps trying by itself.'}];
+  if(link!=='up')return [];
+  const list=[],place=PLACES[route],call=route!=='local';
+  if(mumbleState==='restarting'||discordState==='restarting')list.push({soft:true,text:'Nova is switching her sound over. This takes a few seconds.'});
+  else if(waiting())list.push({soft:true,text:'Nova is waiting to rejoin the Mumble call. '+mumble.message,fix:'Stop waiting',run:()=>mumble.leave()});
+  else if(known()){
+    const deaf=cannotHear(),dumb=cannotTalk(),why=mutes?.deafened?'She is deafened.':'Her hearing is muted.';
+    if(deaf&&dumb)list.push({text:call?`Nova is in the ${place}, but she cannot hear anyone and nobody can hear her.`:'Nova cannot hear you and you cannot hear her.',fix:'Turn both on',run:()=>setMutes([...hearingOn(),...talkingOn()])});
+    else if(deaf)list.push({text:(call?`Nova is in the ${place}, but she cannot hear anyone. `:'Nova cannot hear you. ')+why,fix:'Let her hear',run:()=>setHearing(true)});
+    else if(dumb)list.push({text:call?`Nova is in the ${place}, but nobody can hear her. Her voice is muted.`:'You cannot hear Nova. Her voice is muted.',fix:'Turn her voice on',run:()=>setTalking(true)});
+  }
+  if(status.ok===false)list.push({text:'Nova cannot reply. '+str(status.brain).replace(/^brain( off)?: /,'')});
+  else if(/^voice off/.test(str(status.voice)))list.push({text:'Nova cannot speak, only write. '+(status.voice==='voice off (disabled)'?'Her voice is turned off in config.toml.':status.voice.replace(/^voice off:? ?/,''))});
+  if(trouble)list.push({text:trouble,fix:'Dismiss',run:()=>{trouble='';showNotices();}});
+  for(const c of [mumble,discord])if(c.problem&&!dismissed.has(c.problem))
+    list.push({soft:true,text:c.name+': '+c.problem,fix:'Dismiss',run:()=>{dismissed.add(c.problem);showNotices();}});
+  return list;
+}
+function showNotices(){
+  const list=notices(),key=JSON.stringify(list);
+  if(key===shownNotices)return;shownNotices=key;
+  const box=$('notices'),had=box.contains(document.activeElement);box.textContent='';
+  for(const n of list){
+    const row=make('div','notice'+(n.soft?' soft':''));
+    row.innerHTML='<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 2 20h20zM12 10v4m0 3v.1"/></svg>';
+    row.append(make('p','',n.text));
+    if(n.fix){const b=make('button','',n.fix);b.type='button';b.addEventListener('click',n.run);row.append(b);}
+    box.append(row);
+  }
+  if(had)(box.querySelector('button')||$('mute')).focus();
+}
+
+// ---- Sound controls: always for the source in use ----
+function showRoute(){
+  pickRoute();
+  const ready=known()&&link==='up',deaf=!!mutes?.deafened,hear=!cannotHear(),talk=!cannotTalk();
+  set($('route-name'),!known()?'Checking':waiting()?'Mumble call (waiting to rejoin)':PLACES[route]);
+  const put=(id,off,label)=>{const b=$(id);b.setAttribute('aria-pressed',String(off));b.disabled=!ready||(!mutes&&id!=='mute');b.title=label;};
+  put('mute',!hear,(hear?'Stop Nova hearing the ':'Let Nova hear the ')+(route==='local'?'local mic':PLACES[route])+' (M)');
+  put('voice-mute',!talk,(talk?'Mute':'Turn on')+' Nova’s voice'+(route==='local'?'':' in the '+PLACES[route]));
+  put('deafen',deaf,$('deafen').title);
+  set($('hear-state'),link!=='up'?'...':hear?'on':'off');set($('talk-state'),link!=='up'?'...':talk?'on':'off');
+  set($('deafen-label'),deaf?'Deafened':'Deafen');
+  $('enroll-btn').disabled=route!=='local'||link!=='up';
+  set($('enroll-help'),route==='local'?'Say at least three full sentences, then save.':'Works only with the local mic, not in a call.');
+  const chip=$('local-chip');chip.className='chip'+(known()&&route==='local'?' on':'');set(chip,!known()?'Checking':route==='local'?'In use':'Off in calls');
+  showState();showNotices();showEmpty();showLive();
+}
+let muteEdit=0,muteQueue=Promise.resolve();
+/** One change at a time: every answer holds all the mutes, so a late one would show an old state. */
+function setMutes(list){
+  muteEdit++;
+  return muteQueue=muteQueue.then(async()=>{
+    let failed='';
+    for(const [r,m] of list){
+      const res=mutes?await post('/mutes',{route:r,muted:m}):await post('/mute',{muted:m});
+      if(!res.ok)failed='Could not change the mute. '+sentence(res.error);
+      else if(res.data&&mutes)mutes=res.data;else if(!mutes)meterMuted=m;
     }
+    trouble=failed;muteEdit++;showMutes();
+  });
+}
+const hearingOn=()=>mutes?[['deafened',false],[route+'_input',false]].filter(([r])=>mutes[r]):[[route+'_input',false]];
+const talkingOn=()=>[...new Set([route+'_output','local_output'])].filter(r=>mutes[r]).map(r=>[r,false]);
+function setHearing(on){return setMutes(on?hearingOn():[[route+'_input',true]]);}
+function setTalking(on){return setMutes(on?talkingOn():[[route+'_output',true]]);}
+$('mute').addEventListener('click',()=>setHearing(cannotHear()));
+$('voice-mute').addEventListener('click',()=>setTalking(cannotTalk()));
+$('deafen').addEventListener('click',()=>setMutes([['deafened',!mutes.deafened]]));
+$('stop').addEventListener('click',async()=>{const r=await post('/interrupt');if(!r.ok){trouble='Could not interrupt. '+sentence(r.error);showNotices();}});
+document.addEventListener('keydown',e=>{
+  if((e.key==='m'||e.key==='M')&&!e.repeat&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!$('mute').disabled&&!/INPUT|TEXTAREA|SELECT|MOTION-PREVIEW/.test(document.activeElement.tagName)){e.preventDefault();$('mute').click();}
+});
+function showMutes(){
+  document.querySelectorAll('[data-mute-route]').forEach(el=>{el.checked=!!mutes?.[el.dataset.muteRoute];el.disabled=!mutes;});
+  showRoute();
+}
+document.querySelectorAll('[data-mute-route]').forEach(el=>el.addEventListener('change',()=>setMutes([[el.dataset.muteRoute,el.checked]])));
+async function refreshMutes(){
+  const edit=muteEdit;
+  try{
+    const r=await fetch('/mutes'),d=r.ok?await r.json():null;
+    if(edit!==muteEdit)return; // A click changed them while this answer was on its way.
+    mutes=d;mutesKnown=true;showMutes();
   }catch(_){}
+}
+
+// ---- Calls ----
+function call(id,name,fill){
+  const el=k=>$(id+'-'+k);
+  const c={name,state:'starting',problem:'',message:'',filled:false,busy:false,asked:false,
+    say(text,bad){set(el('status'),text);el('status').classList.toggle('bad',!!bad);},
+    async refresh(){
+      try{
+        const r=await fetch('/integrations/'+id);
+        if(!r.ok){c.state='none';c.say('Calls are off in this run of Nova.',false);c.show();return null;}
+        const d=await r.json();
+        if(!c.filled){fill(d.settings||{});c.filled=true;}
+        c.state=d.state;c.message=str(d.message);
+        const failed=d.state==='disconnected'&&!!d.message;
+        c.problem=failed?d.message:'';
+        if(!c.busy&&!c.asked)c.say(failed||d.state==='restarting'||d.state==='waiting'?d.message:'',failed);
+        if(d.state!=='waiting')c.asksPassword=false;
+        else if(!c.asksPassword&&/needs a password/.test(c.message)){c.asksPassword=true;el('settings').open=true;}
+        c.show();return d;
+      }catch(_){return null;}
+    },
+    show(){
+      const chip=el('chip'),[text,cls]={connected:['Connected','on'],waiting:['Waiting to rejoin','busy'],disconnected:['Not connected',''],restarting:['Switching','busy'],none:['Not available','']}[c.state]||['Checking',''];
+      set(chip,text);chip.className='chip '+cls;
+      el('connect').hidden=c.state==='connected';el('disconnect').hidden=c.state!=='connected'&&c.state!=='waiting';
+      const other=c===mumble?discord:mumble,taken=other.state==='connected'||other.state==='waiting';
+      el('connect').disabled=c.busy||!['disconnected','waiting'].includes(c.state)||taken||other.state==='restarting';
+      if(taken&&c.state==='disconnected'&&!c.busy&&!c.asked)c.say('Leave '+other.name+' first. Nova can be in one call at a time.');
+      mumbleState=mumble.state;discordState=discord.state;showRoute();
+    },
+    need(box,input,text){el(box).open=true;$(input).focus();c.asked=true;c.say(text,true);}, // Stays until they type.
+    leave(){return once(el('disconnect'),async()=>{const r=await post('/integrations/'+id+'/disconnect');await c.refresh();if(!r.ok)c.say(sentence(r.error),true);});},
+    async connect(body){
+      dismissed.clear();c.asked=false;c.busy=true;c.say('Connecting...');c.show();
+      const r=await post('/integrations/'+id,body);
+      c.busy=false;await c.refresh();if(!r.ok)c.say(sentence(r.error),true);
+    },
+  };
+  el('form').addEventListener('input',()=>{c.asked=false;});
+  el('disconnect').addEventListener('click',()=>c.leave());
+  return c;
+}
+const mumble=call('mumble','Mumble',s=>{
+  $('mumble-host').value=str(s.host);$('mumble-port').value=s.port||64738;$('mumble-user').value=str(s.username);$('mumble-channel').value=str(s.channel);$('mumble-ca').value=str(s.ca_file);$('mumble-insecure').checked=!!s.insecure;
+});
+const discord=call('discord','Discord',s=>{$('discord-guild').value=str(s.guild_id);$('discord-channel').value=str(s.channel_id);});
+$('mumble-form').addEventListener('submit',ev=>{
+  ev.preventDefault();if($('mumble-connect').disabled)return;
+  const settings={host:$('mumble-host').value.trim(),port:Number($('mumble-port').value),username:$('mumble-user').value.trim(),channel:$('mumble-channel').value,ca_file:$('mumble-ca').value,insecure:$('mumble-insecure').checked};
+  if(!settings.host)return mumble.need('settings','mumble-host','Type the server name first.');
+  $('mumble-settings').open=$('mumble-settings').open||!settings.username||!(settings.port>0&&settings.port<65536);
+  if(!settings.username)return mumble.need('advanced','mumble-user','Nova needs a username.');
+  if(!Number.isInteger(settings.port)||settings.port<1||settings.port>65535)return mumble.need('advanced','mumble-port','The port must be from 1 to 65535.');
+  const password=$('mumble-password').value;$('mumble-password').value='';
+  mumble.connect({settings,password:password||null});
+});
+$('discord-form').addEventListener('submit',ev=>{
+  ev.preventDefault();if($('discord-connect').disabled)return;
+  const settings={guild_id:$('discord-guild').value.trim(),channel_id:$('discord-channel').value.trim()};
+  for(const [k,input,text] of [[settings.guild_id,'discord-guild','Type the server ID first.'],[settings.channel_id,'discord-channel','Type the voice channel ID first.'],[$('discord-token').value,'discord-token','Paste the bot token first.']])
+    if(!k)return discord.need('settings',input,text);
+  const token=$('discord-token').value;$('discord-token').value='';
+  discord.connect({settings,token});
+});
+let video=null;
+function sendEmbeddedStageVisibility(){
+  const frame=$('stage-view');
+  const active=!frame.hidden && $('inspector').classList.contains('current');
+  frame.contentWindow?.postMessage({type:'nova-stage-visibility',active},location.origin);
+}
+if(studioEmbed){
+  const frame=$('stage-view');
+  frame.addEventListener('load',sendEmbeddedStageVisibility);
+  addEventListener('message',event=>{
+    if(event.origin===location.origin && event.source===frame.contentWindow && event.data?.type==='nova-stage-request-visibility') sendEmbeddedStageVisibility();
+  });
+}
+function showStage(on){
+  const f=$('stage-view');f.hidden=!on;if(on&&!f.src)f.src='/stage';if(!on)f.removeAttribute('src');
+  set($('stage-btn'),on?'Hide':'Show');$('stage-btn').setAttribute('aria-expanded',on);localStorage.setItem('nova-stage',on?'1':'0');
+}
+$('open-stage').addEventListener('click',()=>open('/avatar','_blank','noopener'));
+$('stage-btn').addEventListener('click',()=>showStage($('stage-view').hidden));
+if(studioEmbed){
+  const on=localStorage.getItem('nova-stage')!=='0';
+  $('stage-view').hidden=!on;
+  set($('stage-btn'),on?'Hide':'Show');
+  $('stage-btn').setAttribute('aria-expanded',on);
+}else showStage(localStorage.getItem('nova-stage')!=='0');
+/** Loads her stage again when it could not be loaded before. The browser's own error page cannot be read. */
+function retryStage(){if(studioEmbed&&!$('inspector').classList.contains('current'))return;const f=$('stage-view');if(!f.hidden&&!f.contentDocument?.querySelector('script')&&f.contentDocument?.readyState!=='loading')f.src='/stage';}
+function showVideo(v){
+  video=v;$('video-row').hidden=!v;$('video-note').hidden=!v||v.on||!v.message;if(!v)return;
+  set($('video-state'),v.state==='live'?'On':v.on?'Starting...':'Off');$('video-state').className=v.on?'':'off';
+  set($('video-btn'),v.on?'Stop video':'Show her on video');set($('video-note'),str(v.message));
+}
+$('video-btn').addEventListener('click',async()=>{
+  const b=$('video-btn');b.disabled=true;
+  const r=await post('/integrations/mumble/video',{on:!(video&&video.on)});b.disabled=false;
+  if(r.ok)showVideo(r.data);else{trouble='Could not change the video. '+sentence(r.error);showNotices();}
+});
+let shownPeople='';
+function showPeople(people){
+  const key=JSON.stringify([route,people]);if(key===shownPeople)return;shownPeople=key;
+  $('people').hidden=$('meters-title').hidden=!people;set($('people-title'),people?'In the call':'Sound coming in');
+  const ul=$('people-list');ul.textContent='';
+  for(const p of people||[]){
+    const li=make('li',p.talking?'on':'',str(p.name));li.style.setProperty('--who',colour(str(p.name)));
+    li.append(make('span','',p.talking?'Talking':str(p.room)));ul.append(li);
+  }
+  if(people&&!people.length)ul.append(make('li','','Nobody else is here'));
+}
+async function refreshCalls(){
+  const [d]=await Promise.all([mumble.refresh(),discord.refresh()]);
+  if(d){const on=d.state==='connected';showPeople(on?d.people||[]:null);showVideo(on&&d.video||null);}
+}
+
+// ---- Voices ----
+const player=new Audio(),samples=new Map();let playing=null,wanted=0;
+function label(button,text){button.textContent=text;button.setAttribute('aria-label',text+' '+button.dataset.voice);}
+function stopSample(){wanted++;player.pause();if(playing){label(playing,'Listen');playing=null;}}
+player.addEventListener('ended',stopSample);
+async function listen(preset,button){
+  const same=playing===button;stopSample();if(same)return;
+  const mine=wanted,note=$('voice-note');note.classList.remove('bad');
+  playing=button;label(button,'Loading');
+  try{
+    if(!samples.has(preset.voice_id)){ // Kept in the page too, so a second click asks for nothing.
+      const r=await fetch('/voice/sample',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({voice:preset.voice_id})});
+      if(!r.ok){let e='';try{e=str((await r.json()).error);}catch(_){}throw new Error(e||'The sample could not be made');}
+      samples.set(preset.voice_id,URL.createObjectURL(await r.blob()));
+    }
+    if(mine!==wanted)return;
+    player.src=samples.get(preset.voice_id);await player.play();
+    if(mine!==wanted)return;
+    label(button,'Stop');set(note,'Playing '+preset.label+' in this browser only.');
+  }catch(err){
+    if(mine!==wanted)return;
+    stopSample();note.classList.add('bad');set(note,'No sample. '+sentence(err instanceof TypeError?'Could not reach Nova':err.message));
+  }
+}
+let voiceNow=null,voicesFailed=false;
+async function loadVoices(){
+  voicesFailed=false;
+  try{
+    const r=await fetch('/voices');if(!r.ok)throw 0;
+    const data=await r.json(),list=$('voice-list'),presets=(data.presets||[]).slice();voiceNow=data.voice_id;
+    if(voiceNow&&!presets.some(p=>p.voice_id===voiceNow))presets.unshift({voice_id:voiceNow,label:'Custom voice',custom:true});
+    list.textContent='';
+    for(const p of presets){
+      const row=make('div','voice'),choice=make('label'),radio=make('input'),name=make('span','',p.label);
+      radio.type='radio';radio.name='voice';radio.value=p.voice_id;radio.checked=p.voice_id===voiceNow;
+      if(str(p.description))name.append(make('small','',p.description));
+      radio.addEventListener('change',()=>useVoice(p));choice.append(radio,name);row.append(choice);
+      if(!p.custom){const b=make('button','','Listen');b.type='button';b.dataset.voice=p.label;label(b,'Listen');b.addEventListener('click',()=>listen(p,b));row.append(b);}
+      list.append(row);
+    }
+  }catch(_){$('voice-list').textContent='';$('voice-list').append(make('p','sub bad','Could not load the voices. This tries again when Nova is back.'));voiceNow=null;voicesFailed=true;}
+}
+async function useVoice(p){
+  const r=await post('/voice',{voice:p.voice_id}),note=$('voice-note');note.classList.toggle('bad',!r.ok);
+  if(r.ok)voiceNow=p.voice_id;
+  else for(const el of document.getElementsByName('voice'))el.checked=el.value===voiceNow;
+  set(note,r.ok?'Nova now uses '+p.label+'.':'The voice did not change. '+sentence(r.error));
 }
 loadVoices();
-let mumbleLoaded=false,discordLoaded=false,mumbleState='starting',discordState='starting';
-function refreshCallButtons(){
-  $('mumble-connect').disabled=mumbleState!=='disconnected'||discordState!=='disconnected';
-  $('mumble-disconnect').disabled=mumbleState!=='connected';
-  $('discord-connect').disabled=discordState!=='disconnected'||mumbleState!=='disconnected';
-  $('discord-disconnect').disabled=discordState!=='connected';
-}
-async function refreshMumble(){
+
+// ---- Brain ----
+let brainNow=null;
+async function loadBrains(){
   try{
-    const r=await fetch('/integrations/mumble');if(!r.ok)return;
-    const d=await r.json();
-    if(!mumbleLoaded){const s=d.settings;$('mumble-host').value=s.host;$('mumble-port').value=s.port;$('mumble-user').value=s.username;$('mumble-channel').value=s.channel;$('mumble-ca').value=s.ca_file;$('mumble-insecure').checked=s.insecure;mumbleLoaded=true;}
-    $('mumble-status').textContent=d.message||d.state;
-    mumbleState=d.state;refreshCallButtons();
-  }catch(_){}
+    const r=await fetch('/brains');if(!r.ok)return;
+    const data=await r.json(),choices=data.choices||[],list=$('brain-list');brainNow=data.brain;
+    $('brain-card').hidden=choices.length<2;list.textContent='';
+    for(const c of choices){
+      const row=make('div','voice'),choice=make('label'),radio=make('input'),name=make('span','',c.label);
+      radio.type='radio';radio.name='brain';radio.value=c.key;radio.checked=c.key===brainNow;
+      if(str(c.note))name.append(make('small','',c.note));
+      radio.addEventListener('change',()=>useBrain(c));choice.append(radio,name);row.append(choice);list.append(row);
+    }
+  }catch(_){} // Asked again when Nova is back.
 }
-refreshMumble();setInterval(refreshMumble,1000);
-async function refreshDiscord(){
-  try{
-    const r=await fetch('/integrations/discord');if(!r.ok)return;
-    const d=await r.json();
-    if(!discordLoaded){$('discord-guild').value=d.settings.guild_id;$('discord-channel').value=d.settings.channel_id;discordLoaded=true;}
-    $('discord-status').textContent=d.message||d.state;
-    discordState=d.state;refreshCallButtons();
-  }catch(_){}
+async function useBrain(c){
+  const all=[...document.getElementsByName('brain')],note=$('brain-note');note.classList.remove('bad');
+  for(const el of all)el.disabled=true;
+  set(note,'Checking '+c.label);
+  const r=await post('/brain',{brain:c.key});note.classList.toggle('bad',!r.ok);
+  if(r.ok){brainNow=c.key;refreshStatus();}
+  for(const el of all){el.disabled=false;el.checked=el.value===brainNow;}
+  set(note,r.ok?'Nova now uses '+c.label+'.':'Her brain did not change. '+sentence(r.error));
 }
-refreshDiscord();setInterval(refreshDiscord,1000);
-$('discord-connect').addEventListener('click',async()=>{
-  const settings={guild_id:$('discord-guild').value.trim(),channel_id:$('discord-channel').value.trim()};
-  const token=$('discord-token').value;$('discord-token').value='';
-  $('discord-status').textContent='Connecting…';$('discord-connect').disabled=true;
-  try{const r=await fetch('/integrations/discord',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({settings,token})});
-    if(!r.ok){const d=await r.json();$('discord-status').textContent=d.error||'Connection failed';}else await refreshDiscord();
-  }catch(_){$('discord-status').textContent='Could not reach Nova';}
-});
-$('discord-disconnect').addEventListener('click',async()=>{
-  try{await fetch('/integrations/discord/disconnect',{method:'POST',headers:{'x-vtuber':'1'}});await refreshDiscord();}catch(_){$('discord-status').textContent='Could not reach Nova';}
-});
-$('mumble-connect').addEventListener('click',async()=>{
-  const settings={host:$('mumble-host').value,port:Number($('mumble-port').value),username:$('mumble-user').value,channel:$('mumble-channel').value,ca_file:$('mumble-ca').value,insecure:$('mumble-insecure').checked};
-  const password=$('mumble-password').value;$('mumble-password').value='';
-  $('mumble-status').textContent='Connecting…';$('mumble-connect').disabled=true;
-  try{const r=await fetch('/integrations/mumble',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({settings,password:password||null})});
-    if(!r.ok){const d=await r.json();$('mumble-status').textContent=d.error||'Connection failed';}else await refreshMumble();
-  }catch(_){$('mumble-status').textContent='Could not reach Nova';}
-});
-$('mumble-disconnect').addEventListener('click',async()=>{
-  try{await fetch('/integrations/mumble/disconnect',{method:'POST',headers:{'x-vtuber':'1'}});await refreshMumble();}catch(_){$('mumble-status').textContent='Could not reach Nova';}
-});
-fetch('/situation').then(r=>r.ok?r.json():null).then(s=>{if(s&&s.mode)$('situation-select').value=s.mode;}).catch(()=>{});
+loadBrains();
+
+// ---- The rest of setup ----
+let situation='auto';
+function showSituation(s){
+  if(!s?.mode)return;
+  $('situation-select').value=situation=s.mode;
+  const found=s.mode==='auto'?str(s.label).replace(/^Auto: /,''):''; // What she worked out by herself.
+  set($('situation-select').options[0],'Work it out'+(found?': '+found:''));
+}
+const loadSituation=()=>fetch('/situation').then(r=>r.ok?r.json():null).then(showSituation).catch(()=>{});
+loadSituation();
 $('situation-select').addEventListener('change',async ev=>{
-  try{await fetch('/situation',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({mode:ev.target.value})});}catch(err){console.error(err);}
+  const r=await post('/situation',{mode:ev.target.value});
+  if(r.ok)showSituation(r.data);else{ev.target.value=situation;trouble='Could not change the conversation type. '+sentence(r.error);showNotices();}
 });
-$('enroll-btn').addEventListener('click',async()=>{
-  const result=$('enrollment');
-  try{const response=await fetch('/speakers/enroll',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({name:'Host',role:'owner'})});
-    result.textContent=response.ok?'Host voice enrolled.':'Enrollment failed. Try speaking first.';
-  }catch{result.textContent='Could not reach the console.';}
-});
-$('voice-select').addEventListener('change',async ev=>{
-  try{await fetch('/voice',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({voice:ev.target.value})});}catch(err){console.error(err);}
-});
-$('stop').addEventListener('click',async()=>{
-  try{await fetch('/interrupt',{method:'POST',headers:{'x-vtuber':'1'}});}catch(err){console.error(err);}
-});
-$('say').addEventListener('submit',async ev=>{
-  ev.preventDefault();const inp=$('say-text'),text=inp.value.trim();if(!text)return;
-  try{const r=await fetch('/say',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({text})});
-   if(r.ok){inp.value='';addTurn('You','typed',text,null,'you');}}catch(err){console.error(err);}
-});
-fetch('/status').then(r=>r.json()).then(s=>{const b=$('brain');b.textContent=s.brain||'brain: off';b.className=s.ok?'':'off';}).catch(()=>{});
-const es=new EventSource('/events');
-es.onopen=()=>{rig.reset();$('conn').textContent='connected';$('state-label').textContent='Idle';$('dot').className='dot live';};
-es.onerror=()=>{rig.reset('Disconnected');$('state-label').textContent='Disconnected';$('conn').textContent='disconnected';$('dot').className='dot';};
-es.onmessage=m=>{try{onEvent(JSON.parse(m.data));}catch(err){console.error(err);}};
-function showMute(m){
-  muted=m;const b=$('mute');b.setAttribute('aria-pressed',String(m));
-  b.querySelector('span').textContent=m?'Unmute local mic':'Mute local mic';
-}
-async function refreshMutes(){
-  try{const r=await fetch('/mutes');if(!r.ok)return;const d=await r.json();showMute(d.local_input);
-    document.querySelectorAll('[data-mute-route]').forEach(el=>{el.checked=!!d[el.dataset.muteRoute];});
-  }catch(_){}
-}
-document.querySelectorAll('[data-mute-route]').forEach(el=>el.addEventListener('change',async()=>{
-  try{const r=await fetch('/mutes',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({route:el.dataset.muteRoute,muted:el.checked})});if(!r.ok)await refreshMutes();}catch(_){await refreshMutes();}
+$('enroll-btn').addEventListener('click',()=>once($('enroll-btn'),async()=>{
+  const r=await post('/speakers/enroll',{name:'Host',role:'owner'});
+  $('enrollment').textContent=r.ok?'Saved. Nova knows your voice now.':'Not saved. '+sentence(r.error);
 }));
-refreshMutes();setInterval(refreshMutes,1000);
-async function toggleMute(){
-  const want=!muted;
-  try{const r=await fetch('/mute',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({muted:want})});
-   if(r.ok)showMute(want);}catch(err){console.error(err);}
-}
-$('mute').addEventListener('click',toggleMute);
-document.addEventListener('keydown',e=>{
-  if((e.key==='m'||e.key==='M')&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)){e.preventDefault();toggleMute();}
+let sending=false;
+$('say').addEventListener('submit',async ev=>{
+  ev.preventDefault();const inp=$('say-text'),text=inp.value.trim();if(!text||sending)return;
+  sending=true;const r=await post('/say',{text});sending=false;
+  $('say-note').textContent=r.ok?'':'Not sent. '+sentence(r.error);if(!r.ok)return;
+  if(inp.value.trim()===text)inp.value='';if(!shows(route))openTab('all');follow();
 });
-es.addEventListener('meter',m=>{
-  const d=JSON.parse(m.data);
-  if(d.muted){$('state-label').textContent='Input muted';$('dot').className='dot muted';}
-  else if($('dot').classList.contains('muted')){$('state-label').textContent='Idle';$('dot').className='dot live';}
+async function refreshStatus(){
+  try{const r=await fetch('/status');if(!r.ok)return;status=await r.json()||{};set($('brain'),str(status.brain)||'brain: off');$('brain').classList.toggle('bad',status.ok===false);showNotices();}catch(_){}
+}
+
+// ---- Live updates ----
+function onMeter(m){
+  const d=JSON.parse(m.data),was=meterMuted;meterMuted=!!d.muted;
+  if(!mutes&&was!==meterMuted)showRoute();
   const db=20*Math.log10(Math.max(d.level||0.000001,0.000001));
   $('lvl').style.transform=`scaleX(${Math.max(0,Math.min(1,1+db/60))})`;
-  $('lvl-v').textContent=Math.round(db)+' dB';
+  set($('lvl-v'),db<=-119?'silent':Math.round(db)+' dB');
   $('prob').style.transform=`scaleX(${Math.max(0,Math.min(1,d.prob||0))})`;
-  $('prob-v').textContent=Math.round((d.prob||0)*100)+'%';
-});
+  set($('prob-v'),Math.round((d.prob||0)*100)+'%');
+}
+let lostOnce=false;
+function connect(){
+  const es=new EventSource('/events');
+  es.onopen=()=>{rig.reset();link='up';ended=false;setThinking(false);setLive('');setActivity('Idle');refreshCalls();refreshMutes();refreshStatus();loadSituation();if(lostOnce)retryStage();lostOnce=false;if(voicesFailed)loadVoices();loadBrains();showRoute();liveSession='';past?.sync().then(loadOlder);};
+  es.onerror=()=>{
+    rig.reset('Disconnected');link='down';lostOnce=true;setThinking(false);setLive('');showRoute();
+    if(es.readyState===2)setTimeout(connect,3000); // The browser gave up, so start again.
+  };
+  es.onmessage=m=>{try{onEvent(JSON.parse(m.data));}catch(err){console.error(err);}};
+  es.addEventListener('meter',onMeter);
+}
+openTab(tab);connect();
+refreshCalls();setInterval(refreshCalls,1000);
+refreshMutes();setInterval(refreshMutes,1000);
+refreshStatus();setInterval(refreshStatus,10000);
 }
 </script>
 </body>

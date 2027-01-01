@@ -108,10 +108,11 @@ impl SituationSnapshot {
             "local mic voice"
         };
 
+        let room = speaker.place.as_ref().map(|p| format!(", room: {p}")).unwrap_or_default();
         format!(
             "## Current situation and speaker\n\
              Scene: {scene_desc}\n\
-             Current speaker: {} (role: {}, channel: {}, {trust_note})\n\
+             Current speaker: {} (role: {}, channel: {}{room}, {trust_note})\n\
              Rules: {rules}\n",
             speaker.name, speaker.role, speaker.channel
         )

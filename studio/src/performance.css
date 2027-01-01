@@ -1,0 +1,259 @@
+.perf-panel {
+  --perf-padding: clamp(14px, 2.1vw, 24px);
+  --perf-line: var(--studio-line, rgba(255, 255, 255, .12));
+  --perf-muted: #b7b2b1;
+  min-width: 0;
+}
+
+.perf-panel .performance-toolbar,
+.perf-panel .usage-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.perf-panel .performance-toolbar {
+  padding: 14px var(--perf-padding) 10px;
+}
+
+.perf-panel .performance-switch,
+.perf-panel .perf-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.perf-panel .performance-switch {
+  border: 1px solid var(--perf-line);
+  border-radius: 18px;
+  padding: 3px;
+  background: rgba(255, 255, 255, .025);
+}
+
+.perf-panel .performance-switch button,
+.perf-panel .perf-filters button {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  border-radius: 14px;
+}
+
+.perf-panel .performance-switch button[aria-pressed="true"],
+.perf-panel .perf-filters button[aria-pressed="true"] {
+  border-color: #765138;
+  background: #37261b;
+  color: #ffd2ac;
+}
+
+.perf-panel .perf-count {
+  color: var(--perf-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.perf-panel .perf-filters {
+  padding: 0 var(--perf-padding) 10px;
+}
+
+.perf-panel .perf-events-scroll {
+  border-top-color: var(--perf-line);
+  scrollbar-gutter: stable;
+}
+
+.perf-panel .perf-events {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.perf-panel .perf-event {
+  min-width: 0;
+  border-bottom: 1px solid var(--perf-line);
+  padding: 12px var(--perf-padding);
+  overflow-wrap: anywhere;
+}
+
+.perf-panel .perf-event-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.perf-panel .perf-event-heading time {
+  flex: none;
+  color: var(--perf-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.perf-panel .perf-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 8px 0 0;
+  font-size: 11px;
+}
+
+.perf-panel .perf-metrics div {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, .06);
+  padding: 3px 6px;
+}
+
+.perf-panel dt, .perf-panel .usage-note, .perf-panel .perf-event-note {
+  color: var(--perf-muted);
+}
+
+.perf-panel dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.perf-panel .perf-warning, .perf-panel .perf-event-note, .perf-panel .usage-note {
+  margin: 8px 0 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.perf-panel .perf-warning {
+  color: #ffc1ae;
+}
+
+.perf-panel .perf-event-details {
+  margin-top: 7px;
+}
+
+.perf-panel .perf-event-details summary {
+  width: fit-content;
+  padding: 4px 0;
+  color: #ffca9a;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.perf-panel .perf-empty {
+  margin: 0;
+  padding: 30px var(--perf-padding);
+  text-align: center;
+  color: var(--perf-muted);
+  font-size: 13px;
+}
+
+.perf-panel .perf-usage {
+  padding: 14px var(--perf-padding) var(--perf-padding);
+}
+
+.perf-panel .usage-refresh {
+  display: inline-grid;
+  place-items: center;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  font-size: 20px;
+  line-height: 1;
+}
+
+.perf-panel .usage-overview, .perf-panel .usage-figures {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr));
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.perf-panel .usage-overview {
+  margin: 12px 0 8px;
+}
+
+.perf-panel .usage-overview > div {
+  border: 1px solid var(--perf-line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .035);
+  padding: 10px;
+}
+
+.perf-panel :is(.usage-overview, .usage-figures) dt {
+  margin-bottom: 4px;
+  font-size: 11px;
+}
+
+.perf-panel .usage-overview dd {
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.perf-panel .usage-detail {
+  margin-top: 6px;
+  border: 1px solid var(--perf-line);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+
+.perf-panel .usage-detail summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.perf-panel .usage-detail summary::before {
+  content: '▸';
+  color: #ffca9a;
+}
+
+.perf-panel .usage-detail[open] summary::before {
+  content: '▾';
+}
+
+.perf-panel .usage-detail summary > small:last-child {
+  margin-left: auto;
+  text-align: right;
+}
+
+.perf-panel .usage-detail small, .perf-panel .usage-overview small {
+  display: block;
+  color: var(--perf-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.perf-panel .usage-detail small:empty {
+  display: none;
+}
+
+.perf-panel .usage-figures {
+  margin: 0;
+  border-top: 1px solid var(--perf-line);
+  padding: 10px;
+  font-size: 13px;
+}
+
+.perf-panel .usage-totals > .usage-note {
+  margin: 0;
+  padding: 0 10px 10px;
+}
+
+.perf-panel .usage-breakdown h3 {
+  margin: 16px 0 6px;
+  font-size: 13px;
+}
+
+@media (max-width: 620px) {
+  .perf-panel .performance-switch button,
+  .perf-panel .perf-filters button,
+  .perf-panel .usage-refresh {
+    min-height: 44px;
+  }
+}

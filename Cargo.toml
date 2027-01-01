@@ -25,6 +25,7 @@ whisper-rs = "0.16.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["test-util"] }
 
 [features]
 # Whisper on the GPU through Vulkan (RX 9070 XT). On by default; build with

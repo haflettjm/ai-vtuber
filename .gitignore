@@ -31,3 +31,9 @@ target/
 .pytest_cache/
 .DS_Store
 *.swp
+/stage/
+__pycache__/
+/desktop-app/
+
+# pnpm keeps a copy of every package here
+/theater/.pnpm-store/

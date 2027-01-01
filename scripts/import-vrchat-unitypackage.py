@@ -646,7 +646,7 @@ def build_sky_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, guid_t
             {"when_key": "shoes", "equals": "none", "blendshapes": {"Flat Foot": 1.0}},
             {"when_key": "shoes", "equals": "boots", "blendshapes": {"boots": 1.0, "BOOTS": 1.0}},
             {"when_key": "socks", "equals": "thigh_highs", "blendshapes": {"STOCKINGS": 1.0}},
-            {"when_key": "socks", "equals": "socks", "blendshapes": {"SOCKS": 1.0}},
+            # Sky's SOCKS morph flattens the exposed lower legs above the sock cuffs.
         ],
         "presets": [
             {"id": "default", "label": "Default", "values": {"top": "crop_sweater", "over_top": False, "bottom": "shorts", "shoes": "boots", "socks": "thigh_highs", "choker": True, "garters": True, "glove": True}},

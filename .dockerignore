@@ -19,11 +19,14 @@ assets/*
 !assets/animations
 assets/animations/*
 !assets/animations/*.vrma
+!stage
+!stage/**
 !scripts
 scripts/*
 !scripts/mumble
 scripts/mumble/*
 !scripts/mumble/nova_mumble.py
+!scripts/mumble/nova_video.py
 !scripts/mumble/requirements.txt
 !scripts/discord
 scripts/discord/*

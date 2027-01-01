@@ -5,7 +5,7 @@ use crate::computer::{ComputerAction, ComputerBackend, KillSwitch, Policy, Polic
 use crate::embed::Embed;
 use crate::events::{Bus, Event, COMPUTER_ACTION, EPISODE_SUMMARY};
 use crate::llm::{extract_json, Llm, Msg};
-use crate::memory::Memory;
+use crate::memory::{one_line, Memory, DIARY_CHARS};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -180,61 +180,27 @@ impl Summarizer {
         Self { mem, llm, embedder, bus, session: session.into(), every_turns }
     }
 
+    /// Writes the next diary entry when enough turns wait for one, or in any case with `force`.
+    /// Turns left over from an earlier session go first and are always written down.
     pub async fn maybe_summarize(&self, force: bool) -> Result<Option<i64>> {
-        let after_id: i64 = self
-            .mem
-            .get_state("last_summarized_turn")
-            .await?
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let limit = self.every_turns.max(1).max(64);
-        let turns = self.mem.unsummarized_turns(&self.session, after_id, limit).await?;
-        let count = turns.len() as i64;
-        if count == 0 || (!force && count < self.every_turns.max(1)) {
+        let every = self.every_turns.max(1);
+        let (mark, turns) = self.mem.pending_turns(every.max(64)).await?;
+        let Some(first) = turns.first() else { return Ok(None) };
+        if first.session == self.session && !force && (turns.len() as i64) < every {
             return Ok(None);
         }
-
-        let mut transcript = String::new();
-        for t in &turns {
-            transcript.push_str(&format!("{}: {}\n", t.speaker, t.text));
-        }
-        let msgs = vec![
-            Msg::system(
-                "Summarize this conversation segment concisely. Return only JSON: \
-                 {\"summary\":\"...\",\"open_threads\":[\"...\"]}",
-            ),
-            Msg::user(transcript),
-        ];
-        let reply = self.llm.chat(msgs, true).await?;
-        let raw = extract_json(&reply.text).unwrap_or(reply.text);
-        let parsed: EpisodeOutput =
-            serde_json::from_str(&raw).map_err(|e| anyhow!("summarizer returned unreadable JSON: {e}"))?;
-        let summary = parsed.summary.trim().to_string();
-        if summary.is_empty() {
-            return Ok(None);
-        }
-        let open_threads: Vec<String> = parsed
-            .open_threads
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        let embedder = self.embedder.clone();
-        let sum_copy = summary.clone();
-        let emb = tokio::task::spawn_blocking(move || embedder.embed(&sum_copy)).await??;
-        let start_turn = turns.first().unwrap().id;
-        let end_turn = turns.last().unwrap().id;
-        let ep_id = self
-            .mem
-            .add_episode(&self.session, start_turn, end_turn, &summary, &open_threads, &emb)
-            .await?;
-        self.mem.set_state("last_summarized_turn", &end_turn.to_string()).await?;
+        let transcript = crate::story::transcript(&turns);
+        let entry = if transcript.is_empty() { None } else { Some(self.entry(transcript).await?) };
+        let (start_turn, end_turn, session) = (first.id, turns[turns.len() - 1].id, first.session.clone());
+        let (mem, saved) = (self.mem.clone(), entry.clone());
+        // In its own task, so that it is finished even when this one is stopped.
+        let Some(ep_id) = tokio::spawn(async move { mem.close_turns(mark, &turns, saved).await }).await?? else { return Ok(None) };
+        let (summary, open_threads, _) = entry.unwrap_or_default();
         self.bus.publish(Event::new(
             EPISODE_SUMMARY,
             json!({
                 "id": ep_id,
-                "session": self.session,
+                "session": session,
                 "start_turn": start_turn,
                 "end_turn": end_turn,
                 "summary": summary,
@@ -242,6 +208,24 @@ impl Summarizer {
             }),
         ));
         Ok(Some(ep_id))
+    }
+
+    /// Summary, open threads and embedding for a transcript.
+    async fn entry(&self, transcript: String) -> Result<(String, Vec<String>, Vec<f32>)> {
+        let msgs = vec![Msg::system(crate::story::ENTRY_PROMPT), Msg::user(transcript)];
+        let reply = self.llm.chat(msgs, true).await?;
+        let raw = extract_json(&reply.text).unwrap_or(reply.text);
+        let parsed: EpisodeOutput =
+            serde_json::from_str(&raw).map_err(|e| anyhow!("summarizer returned unreadable JSON: {e}"))?;
+        let summary = one_line(&parsed.summary, DIARY_CHARS);
+        if summary.is_empty() {
+            return Err(anyhow!("summarizer returned an empty summary"));
+        }
+        let open_threads: Vec<String> =
+            parsed.open_threads.iter().map(|s| one_line(s, 160)).filter(|s| !s.is_empty()).take(4).collect();
+        let (embedder, text) = (self.embedder.clone(), summary.clone());
+        let emb = tokio::task::spawn_blocking(move || embedder.embed(&text)).await??;
+        Ok((summary, open_threads, emb))
     }
 }
 

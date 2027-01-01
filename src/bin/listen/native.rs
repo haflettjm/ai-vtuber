@@ -700,7 +700,7 @@ impl eframe::App for Monitor {
                                         self.send(Command::SetMute(vtuber::mute::MuteRoute::MumbleOutput, speak_muted));
                                     }
                                 }
-                                let editing = state == "disconnected" && discord_status.as_ref().is_some_and(|s| s.state == "disconnected");
+                                let editing = matches!(state, "disconnected" | "waiting") && discord_status.as_ref().is_some_and(|s| s.state == "disconnected");
                                 ui.add_enabled_ui(editing, |ui| {
                                     ui.label("Server");
                                     ui.text_edit_singleline(&mut self.mumble_settings.host);
@@ -719,9 +719,10 @@ impl eframe::App for Monitor {
                                     ui.checkbox(&mut self.mumble_settings.insecure, "Skip server certificate check");
                                 });
                                 ui.label(RichText::new("Nova’s certificate: data/mumble/nova-cert.pem").size(11.).color(MUTED));
-                                if state == "connected" {
-                                    if ui.button("Disconnect").clicked() { self.send(Command::MumbleDisconnect); }
-                                } else if ui.add_enabled(editing, egui::Button::new("Connect")).clicked() {
+                                if matches!(state, "connected" | "waiting") && ui.button("Disconnect").clicked() {
+                                    self.send(Command::MumbleDisconnect);
+                                }
+                                if state != "connected" && ui.add_enabled(editing, egui::Button::new("Connect")).clicked() {
                                     let password = std::mem::take(&mut self.mumble_password);
                                     self.send(Command::MumbleConnect(self.mumble_settings.clone(), password));
                                 }
@@ -799,7 +800,7 @@ impl eframe::App for Monitor {
                                     ui.label(RichText::new(spk_text).size(12.5).color(MUTED));
                                     if ui
                                         .add_enabled(ready, egui::Button::new("Enroll host voice"))
-                                        .on_hover_text("Enroll last mic utterance as Host")
+                                        .on_hover_text("Say three or more full sentences first")
                                         .clicked()
                                     {
                                         self.send(Command::EnrollOwnerVoice);

@@ -1,6 +1,6 @@
 # Nova's local VRM stage
 
-Run `cargo run --release --locked --bin listen -- --no-window` from the repository root with your usual audio and brain settings. Open [Avatar studio](http://127.0.0.1:8765/avatar) or use **3D Avatar** in the web console. No CDN, Node server, or VR app is needed. For a silent smoke test without models for ASR or an API key, run `cargo run --release --locked --example avatar_preview` and open the URL it prints. It cycles synthetic vowels, not audio.
+Run `cargo run --release --locked --bin listen -- --no-window` from the repository root with your usual audio and brain settings. Open [Avatar studio](http://127.0.0.1:8765/avatar) or use **Open her stage** in the console. No CDN, Node server, or VR app is needed. For a silent smoke test without models for ASR or an API key, run `cargo run --release --locked --example avatar_preview` and open the URL it prints. It cycles synthetic vowels, not audio.
 
 ## OBS
 

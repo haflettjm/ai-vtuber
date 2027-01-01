@@ -18,5 +18,6 @@ vendored loader component without requiring the Next.js server.
 
 The build emits stable assets into `../src/ui/studio/` for embedding in the
 Rust server. In development Vite proxies requests to Nova at `127.0.0.1:8766`;
-the normal server serves the assets itself. The live event history shown in
-the browser starts when the page opens and is not persistent.
+the normal server serves the assets itself. The live conversation begins with
+the newest saved messages (`../src/ui/history.js`, shared with the console). The
+performance events start when the page opens and are not kept.

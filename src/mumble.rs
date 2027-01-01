@@ -4,10 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
 
 const DIR: &str = "data/mumble";
+/// Longest line accepted from the bridge; a full call of long names is far below this.
+const LINE_MAX: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -40,20 +43,25 @@ impl MumbleSettings {
     }
     fn save_to(&self, dir: &Path) -> Result<()> {
         private_dir(dir)?;
-        let path = dir.join("settings.json");
-        let temp = dir.join(format!(".settings-{}-{}.tmp", std::process::id(), nonce()));
-        let result = (|| -> Result<()> {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
-            file.write_all(&serde_json::to_vec_pretty(self)?)?;
-            file.sync_all()?;
-            std::fs::rename(&temp, &path)?;
-            Ok(())
-        })();
-        if result.is_err() { let _ = std::fs::remove_file(&temp); }
-        result.context("saving Mumble settings")
+        write_private(&dir.join("settings.json"), &serde_json::to_vec_pretty(self)?).context("saving Mumble settings")
     }
+}
+
+/// Replaces a file in one step, readable only by this user. A failure leaves the old one.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let temp = dir.join(format!(".saving-{}-{}.tmp", std::process::id(), nonce()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result.with_context(|| format!("writing {}", path.display()))
 }
 
 fn nonce() -> u128 {
@@ -120,12 +128,49 @@ struct Ready {
     source: Option<String>,
     sink: Option<String>,
     error: Option<String>,
+    kind: Option<String>,
+}
+
+/// The server refused the password, or wants one that was not given.
+#[derive(Debug)]
+pub struct WrongPassword;
+
+impl std::fmt::Display for WrongPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("the server did not accept the password") }
+}
+
+impl std::error::Error for WrongPassword {}
+
+/// The next line from the bridge, or None when it is gone. Lines over LINE_MAX are
+/// skipped without being kept, and bad bytes never stop the reading: a bridge whose
+/// output nobody reads would block.
+async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() { return Ok(None); }
+        let end = chunk.iter().position(|b| *b == b'\n');
+        let part = &chunk[..end.unwrap_or(chunk.len())];
+        if line.len() + part.len() > LINE_MAX { too_long = true; line.clear(); }
+        if !too_long { line.extend_from_slice(part); }
+        let used = end.map_or(chunk.len(), |i| i + 1);
+        reader.consume(used);
+        if end.is_some() {
+            if !too_long { return Ok(Some(String::from_utf8_lossy(&line).into_owned())); }
+            too_long = false;
+        }
+    }
 }
 
 pub struct MumbleConnection {
     pub source: String,
     pub sink: String,
+    pub video: std::sync::Arc<crate::video::VideoLink>,
     child: Option<Child>,
+    lines: Option<BufReader<ChildStdout>>,
+    /// Set when someone removed Nova from the server, with what they said.
+    removed: Arc<Mutex<Option<String>>>,
 }
 
 impl MumbleConnection {
@@ -147,21 +192,58 @@ impl MumbleConnection {
         if !settings.channel.trim().is_empty() { command.arg("--channel").arg(&settings.channel); }
         if !settings.ca_file.trim().is_empty() { command.arg("--ca-file").arg(&settings.ca_file); }
         if settings.insecure { command.arg("--insecure"); }
-        command.arg("--").arg(&settings.host).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        command.arg("--").arg(&settings.host).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         if let Some(password) = password { command.env("MUMBLE_PASSWORD", password); }
         else { command.env_remove("MUMBLE_PASSWORD"); }
         // The helper performs orderly cleanup on SIGTERM. Do not use kill_on_drop (SIGKILL).
         let mut child = command.spawn().context("starting Mumble bridge; install its Python dependencies or set NOVA_MUMBLE_PYTHON")?;
         let stdout = child.stdout.take().context("opening Mumble bridge status")?;
-        let mut connection = Self { source: String::new(), sink: String::new(), child: Some(child) };
-        let mut lines = BufReader::new(stdout).lines();
-        let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await
+        let video = crate::video::VideoLink::new(child.stdin.take().context("opening Mumble bridge input")?);
+        let mut connection = Self { video, source: String::new(), sink: String::new(), child: Some(child), lines: None, removed: Default::default() };
+        let mut lines = BufReader::new(stdout);
+        let line = tokio::time::timeout(Duration::from_secs(30), next_line(&mut lines)).await
             .context("Mumble connection timed out")??.context("Mumble bridge stopped before connecting")?;
         let response: Ready = serde_json::from_str(&line).context("invalid Mumble bridge status")?;
+        if response.kind.as_deref() == Some("password") { return Err(WrongPassword.into()); }
         if let Some(error) = response.error { bail!("Mumble connection failed: {error}"); }
         connection.source = response.source.filter(|s| !s.is_empty()).context("Mumble bridge did not provide an input device")?;
         connection.sink = response.sink.filter(|s| !s.is_empty()).context("Mumble bridge did not provide an output device")?;
+        connection.lines = Some(lines);
         Ok(connection)
+    }
+
+    /// Keeps `voices` up to date with who is in the call and who is talking.
+    pub fn report_to(&mut self, voices: std::sync::Arc<crate::call_voices::CallVoices>) {
+        let Some(mut lines) = self.lines.take() else { return };
+        let removed = self.removed.clone();
+        let video = std::sync::Arc::downgrade(&self.video);
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = next_line(&mut lines).await {
+                if let Ok(Ready { error: Some(error), kind: Some(kind), .. }) = serde_json::from_str(&line) {
+                    if kind == "removed" { *removed.lock().unwrap() = Some(error); }
+                    continue;
+                }
+                if let Ok(report) = serde_json::from_str(&line) { voices.report(report); }
+                if let (Ok(report), Some(video)) = (serde_json::from_str(&line), video.upgrade()) { video.heard(report).await; }
+            }
+        });
+    }
+
+    /// Why the call ended, if someone ended it for her. Waits briefly for the bridge to say so.
+    pub async fn removed(&mut self) -> Option<String> {
+        for _ in 0..30 {
+            if !self.is_running() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.removed.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake(command: &str) -> Self {
+        let mut child = Command::new("sh").args(["-c", command]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
+        let lines = child.stdout.take().map(BufReader::new);
+        Self { video: crate::video::VideoLink::new(tokio::io::sink()), source: "fake_source".into(), sink: "fake_sink".into(), child: Some(child), lines, removed: Default::default() }
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -169,6 +251,7 @@ impl MumbleConnection {
     }
 
     pub async fn stop(mut self) {
+        self.video.stop().await;
         if let Some(mut child) = self.child.take() {
             signal_child(&mut child);
             if tokio::time::timeout(Duration::from_secs(8), child.wait()).await.is_err() {
@@ -205,6 +288,27 @@ mod tests {
         cfg.save_to(dir.path()).unwrap();
         assert_eq!(MumbleSettings::load_from(dir.path()).unwrap(), cfg);
         assert!(!std::fs::read_to_string(dir.path().join("settings.json")).unwrap().contains("password"));
+    }
+
+    #[tokio::test]
+    async fn bridge_lines_are_bounded_and_bad_ones_do_not_stop_the_reading() {
+        let mut input = b"\xff\xfe not text\n".to_vec();
+        input.extend(vec![b'x'; LINE_MAX * 3]);
+        input.extend(b"\n{\"heard\":[]}\nhalf a line");
+        let mut reader = BufReader::with_capacity(1000, input.as_slice());
+        assert!(next_line(&mut reader).await.unwrap().unwrap().ends_with("not text"));
+        assert_eq!(next_line(&mut reader).await.unwrap().unwrap(), "{\"heard\":[]}");
+        assert!(next_line(&mut reader).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_go_on_after_garbage_and_a_removal_is_noticed() {
+        let voices: Arc<crate::call_voices::CallVoices> = Default::default();
+        let mut c = MumbleConnection::fake(
+            r#"echo '{"people":7}'; echo nonsense; echo '{"people":[{"name":"Al"}]}'; echo '{"error":"spam","kind":"removed"}'"#);
+        c.report_to(voices.clone());
+        assert_eq!(c.removed().await.as_deref(), Some("spam"));
+        assert_eq!(voices.people().len(), 1);
     }
 
     #[tokio::test]

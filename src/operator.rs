@@ -1,6 +1,7 @@
 //! Semantic turn-taking and overlap operator (TypeSafe Jev `jev-1.14.0` with local fallback).
 //! Supplements acoustic VAD/transcripts; never replaces them and never logs API keys.
 
+use crate::usage;
 use crate::events::{Bus, Event, OPERATOR_DECISION};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -56,7 +57,7 @@ impl Default for OperatorConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct OperatorState {
     pub nova_currently_speaking: bool,
     pub nova_current_line: String,
@@ -72,6 +73,26 @@ pub struct OperatorState {
     pub speaker_role: String,
     #[serde(default)]
     pub channel: String,
+    /// The newest line alone; `user_utterance` can also hold earlier parts of the same turn.
+    #[serde(default)]
+    pub newest_line: String,
+    /// The others in the call, when the call server tells.
+    #[serde(default)]
+    pub people: Vec<String>,
+    /// Whom her last line was for; empty when it was for nobody in particular.
+    #[serde(default)]
+    pub nova_spoke_to: String,
+    #[serde(default)]
+    pub nova_last_line: String,
+    /// Someone other than this speaker has talked since she last spoke.
+    #[serde(default)]
+    pub others_since: bool,
+    /// This person just said something to her that she has not answered yet.
+    #[serde(default)]
+    pub speaking_to_nova: bool,
+    /// An earlier line of this same turn was meant for her.
+    #[serde(default)]
+    pub turn_for_nova: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -208,7 +229,7 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
     let non_backchannels = words.iter().filter(|w| !BACKCHANNELS.contains(&w.as_str())).count();
     let user_wants_floor = if has_stop {
         0.85
-    } else if is_backchannel(trimmed) {
+    } else if is_backchannel(trimmed) || crate::addressing::is_laughter(trimmed) {
         0.15
     } else if non_backchannels >= 2 {
         0.85
@@ -227,23 +248,7 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         0.0
     };
 
-    let names_nova = words.iter().any(|w| w == "nova");
-    let direct_pronoun_or_greeting = words.iter().any(|w| {
-        matches!(w.as_str(), "you" | "your" | "you're" | "hi" | "hey" | "hello")
-    });
-    let active_exchange = state.seconds_since_nova_spoke.is_some_and(|s| s <= 25.0);
-    let is_direct_chat = state.situation.starts_with("direct_chat") && state.speaker_role != "guest";
-    let addressed_to_nova = if state.channel == "stream_chat" {
-        if names_nova { 0.85 } else { 0.20 }
-    } else if names_nova {
-        0.95
-    } else if is_direct_chat {
-        0.88
-    } else if active_exchange || direct_pronoun_or_greeting {
-        0.75
-    } else {
-        0.20
-    };
+    let addressed_to_nova = crate::addressing::score(state);
 
     let comedic_cue = words.iter().any(|w| {
         matches!(
@@ -254,7 +259,8 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         || joined.contains("skill issue")
         || joined.contains("i'm dead")
         || (trimmed.ends_with('!') && words.len() >= 4);
-    let comedic_opening = if addressed_to_nova < 0.30 && turn_complete >= 0.70 && comedic_cue {
+    // Lines aimed at someone else score lowest: no quips into those.
+    let comedic_opening = if (0.16..0.30).contains(&addressed_to_nova) && turn_complete >= 0.70 && comedic_cue {
         0.78
     } else {
         0.15
@@ -311,17 +317,7 @@ impl Operator {
         if recent.len() > 3 {
             recent = recent[recent.len() - 3..].to_vec();
         }
-        let minimal = OperatorState {
-            nova_currently_speaking: state.nova_currently_speaking,
-            nova_current_line: state.nova_current_line.clone(),
-            recent_exchange: recent,
-            user_utterance: state.user_utterance.clone(),
-            seconds_since_nova_spoke: state.seconds_since_nova_spoke,
-            situation: state.situation.clone(),
-            speaker_name: state.speaker_name.clone(),
-            speaker_role: state.speaker_role.clone(),
-            channel: state.channel.clone(),
-        };
+        let minimal = OperatorState { recent_exchange: recent, ..state.clone() };
         json!({
             "model": self.cfg.model,
             "state": minimal,
@@ -336,9 +332,9 @@ impl Operator {
                 },
                 "addressed_to_nova": {
                     "type": "noul",
-                    "instructions": "Is `user_utterance` directed at Nova rather than at friends on voice/video call, teammates, or read aloud? Check `situation`, `speaker_role`, and `channel`.",
+                    "instructions": "Is `user_utterance` directed at Nova rather than at friends on voice/video call, teammates, or read aloud? Check `situation`, `speaker_role`, `channel`, and `people` (the others in the call).",
                     "criteria": {
-                        "true": "The speaker names Nova, is in `direct_chat` with Nova as owner, or directly continues an active back-and-forth with Nova (check `seconds_since_nova_spoke` and `recent_exchange`).",
+                        "true": "The speaker names Nova, is in `direct_chat` with Nova as owner, or directly continues an active back-and-forth with Nova (check `seconds_since_nova_spoke`, `nova_spoke_to`, `others_since` and `recent_exchange`).",
                         "false": "The speaker is talking to friends in voice/video chat (Mumble/Discord), making game callouts, muttering to themselves, or a `stream_chat` viewer talking to chat generally."
                     }
                 },
@@ -373,12 +369,8 @@ impl Operator {
     async fn call_jev(&self, state: &OperatorState, key: &str) -> Result<(OperatorScores, String, Option<Value>)> {
         let url = format!("{}/v1/systemone", self.cfg.base_url.trim_end_matches('/'));
         let body = self.build_request_body(state);
-        let resp = self
-            .http
-            .post(url)
-            .bearer_auth(key)
-            .json(&body)
-            .send()
+        let call = usage::Call::tokens(&self.cfg.base_url, &self.cfg.model).job(usage::TURNS);
+        let resp = usage::send(call, self.http.post(url).bearer_auth(key).json(&body))
             .await
             .context("sending systemone request")?;
         let status = resp.status();
@@ -477,6 +469,7 @@ mod tests {
             speaker_name: "Host".into(),
             speaker_role: "owner".into(),
             channel: "mic".into(),
+            ..Default::default()
         }
     }
 

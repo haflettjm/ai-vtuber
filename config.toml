@@ -21,13 +21,24 @@ tail_keep_ms = 250    # silence kept at the end; the rest is trimmed before Whis
 min_speech_frames = 4 # fewer confident speech frames = noise (cough, scratch); not transcribed
 min_peak = 0.014      # reject near-silent room clicks (-37 dBFS) before Whisper
 
+# Hears laughter and cheering in the input (CPU). Off when the model file is missing.
+[reactions]
+enabled = true
+model_path = "models/ced-tiny-audio-tagging.onnx"
+min_score = 0.4               # lower catches more laughs and more false ones
+
+# How people take her emotes: she notices, remembers it without any quotes, and leans towards what lands.
+# See it and reset it on the page /learning.
+[emotes]
+enabled = true
+
 [asr]
 model_path = "models/ggml-large-v3-turbo-q5_0.bin"   # get it with scripts/fetch-models.sh large-v3-turbo-q5_0
 partial_interval_s = 0.3   # GPU transcribes in ~0.2 s, so live text can refresh fast
 threads = 8
 final_beam_size = 5   # final pass compares 5 candidates; partials use the fastest guess
 normalize_audio = true
-initial_prompt = "Nova, an AI VTuber built in Rust. Hey Nova, are you here? Tell me how you are feeling. Voice, model, gamer, stream, chat."
+initial_prompt = "Nova, VTuber, Mumble, Discord, stream, chat."  # names only: whole sentences came back as things people said
 
 [ui]
 port = 8765           # the window is served on 127.0.0.1 only
@@ -45,6 +56,8 @@ reasoning_effort = "off"  # speaker: zero <think> delay; thinker uses [brain] th
 temperature = 0.88
 max_tokens = 180
 timeout_s = 30
+warm_idle_s = 480   # wake a local model after this long without use, while she is in a call or a page is open (0 = never)
+vision = "auto"     # pictures in chat: "auto" asks the local model server if its model can see, or "on" / "off"
 # Codex CLI fallback:
 # backend = "codex-cli"
 # base_url = "https://api.x.ai/v1"
@@ -57,6 +70,7 @@ enabled = true
 memory_db = "data/memory.db"     # Turso file, git-ignored
 persona_path = "persona/actor.md" # re-read every turn
 skills_dir = "skills"
+own_skills_dir = "data/skills"  # skills she learned; a file here takes the place of the one with its name above
 turn_gap_ms = 600          # wait after your last sentence in case you keep talking
 recent_turns = 12          # chat history sent each turn
 k_facts = 6                # remembered facts retrieved per turn
@@ -66,17 +80,40 @@ max_skills = 2
 min_skill_similarity = 0.72  # measured: real matches 0.75-1.0, small talk up to 0.69
 fact_merge_distance = 0.08 # a new fact this close to an old one replaces it
 thinker_effort = "off"     # disable reasoning on single-GPU local llama-server so Thinker never starves Speaker
-proactive = true           # may speak on its own after a silence (once, then waits for you)
-idle_s = 25                # silence before the thinker considers saying something
+proactive = true           # may bring something up by herself after a silence; how often is in [brain.talk]
+idle_s = 25                # silence before she brings something up, with one person or in a quiet call
 proactive_cooldown_s = 90  # minimum gap between things it says on its own
 summarize_every_turns = 16 # turns between automatic episode summaries
+story_max_chars = 3600     # story of earlier talks in every prompt (about 900 tokens at most); older parts are compacted
+memory_half_life_days = 30 # an unused memory counts half as fresh after this long; it is never deleted by itself
+
+# How she talks: no repeated bits, topics of her own (persona/topics.md and what she thinks of
+# herself), and when she carries the talk. All values here are the defaults.
+[brain.talk]
+avoid_repeats = true       # leave out a sentence that says one of her recent lines again
+remember_lines = 60        # her own lines that count as recent, also from earlier sessions
+min_topics = 4             # with fewer topics left, she thinks of new ones in the background
+topic_rest_days = 14       # a topic she brought up stays away this long
+unanswered = 2             # times in a row she brings something up without an answer, each after twice the wait
+stream_unanswered = 6      # the same on a livestream
+stream_idle_s = 12         # silence and pause between her topics on a livestream
+stream_gap_s = 30
+busy_voices = 2            # from this many people talking within busy_window_s she leaves the room to them
+busy_window_s = 90
+busy_idle_s = 75           # silence and pause that then apply
+busy_gap_s = 300
+hush_min = 10              # told to be quiet, she brings nothing up for this long; she still answers
+curious = true             # get to know new people, ask people she knows how they are
+max_questions = 4          # things she asks one new person of her own accord in one session
+stale_after_s = 4          # a finished reply that waited this long while people talked on is not said
 
 [mood]
 baseline_valence = 0.05    # -1 unhappy .. 1 happy (chill baseline so negative hits cross < 0 right away)
 baseline_energy = 0.55     # 0 calm .. 1 excited
-baseline_label = "chill"
-half_life_s = 600          # mood drifts halfway back to baseline every 10 min
-max_step = 0.24            # responsive mood swings on roasts, complaints, or hype
+baseline_label = "flirty"
+half_life_s = 300          # happiness drifts halfway back to baseline every 5 min: it lingers, then settles
+energy_half_life_s = 60    # energy settles much sooner: a big moment is over in two to three minutes
+max_step = 0.18            # largest change one reply can make: a mood takes a few turns to build
 
 [computer]
 enabled = true
@@ -157,3 +194,38 @@ enabled = false
 db_path = "data/audit.db"
 freshness_ttl_s = 45.0
 label_retention_days = 30
+
+# Learning from past sessions: small edits of her skills, staged for the owner on the page /learning.
+# Off until a model is set. The page also picks the model and the idle runs, and keeps that in `dir`;
+# from then on model, base_url and idle here no longer count. The model must run on this computer or
+# at the provider in [llm], because it reads recorded talk. Trying out replies uses the model in [llm].
+[evolve]
+base_url = "http://127.0.0.1:8080/v1"
+model = ""                 # for example the one from [llm]
+api_key_env = ""           # empty: the key from [llm] when it is the same provider
+reasoning_effort = "off"
+auto_apply = false         # only for the command `evolve run`: true writes an edit that passed everything without asking
+dir = "data/evolve"
+parallel = 1               # calls at the same time; a model on this computer handles one
+max_calls = 600            # most model calls in one run
+idle = false               # learn by herself while nobody talks with her
+idle_after_min = 20        # minutes without talk before that
+idle_every_h = 6           # least hours from one such run to the next
+idle_daily_tokens = 1000000 # most tokens these runs may use in 24 hours
+
+# More models to choose from under "Nova's brain" on the console. [llm] above is the first one.
+[[brains]]
+key = "qwythos"
+label = "Qwythos 9B"
+note = "On this computer, through TabbyAPI. Free. The first reply after a break is slow."
+thinks = true              # reasons before it answers, for her own thinking only
+[brains.llm]
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwythos-9b-1m-uncensored"
+api_key_env = "NOVA_LOCAL_LLM_KEY"
+one_system = true          # its chat template refuses instructions later in the chat
+reasoning_effort = "off"   # her replies come without reasoning, so they stay quick
+temperature = 0.88
+max_tokens = 512
+timeout_s = 90
+warm_idle_s = 480

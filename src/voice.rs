@@ -4,11 +4,13 @@
 use crate::face_policy::{FaceExtras, FaceFrame, FacePolicy, HeuristicFacePolicy};
 use crate::harness::CancelToken;
 use crate::safety::{SafetyGate, SafetyVerdict};
+use crate::usage;
+use crate::voice_sample::VoiceSample;
 use crate::script::{plain_text_str, to_elevenlabs_text, Line};
 use anyhow::{anyhow, bail, Context, Result};
 use futures::future::BoxFuture;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,6 +27,8 @@ pub struct VoiceConfig {
     pub api_key_env: String,
     pub voice_id: String,
     pub model_id: String,
+    /// 0 to 1: lower varies more, higher stays even. None leaves it to the provider.
+    pub stability: Option<f32>,
     pub sample_rate: u32,
     pub sink: String,
     pub filler_after_ms: u64,
@@ -40,6 +44,7 @@ impl Default for VoiceConfig {
             api_key_env: "ELEVENLABS_API_KEY".into(),
             voice_id: "FGY2WhTYpPnrIDTdsKH5".into(),
             model_id: "eleven_v4_turbo".into(),
+            stability: None,
             sample_rate: 24_000,
             sink: String::new(),
             filler_after_ms: 1800,
@@ -52,6 +57,8 @@ impl Default for VoiceConfig {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpeechOutcome {
     pub spoken_text: String,
+    /// True when output mute suppressed or stopped this speech.
+    pub muted: bool,
     pub interrupted: bool,
     pub ttfa_ms: Option<f64>,
     pub playback_s: f64,
@@ -76,6 +83,15 @@ pub trait TtsEngine: Send + Sync {
     }
 
     fn set_duck_flag(&self, _flag: Arc<AtomicBool>) {}
+
+    /// Asks for the sound of the line that comes next while another one still plays, so that there
+    /// is no silence between them. `None` lets go of a line that will not be spoken after all.
+    fn prepare(&self, _next: Option<&Line>) {}
+
+    /// Makes one line in the given voice and returns the audio without playing it.
+    fn sample<'a>(&'a self, _voice_id: &'a str, _text: &'a str) -> BoxFuture<'a, Result<VoiceSample>> {
+        Box::pin(async { bail!("this voice service cannot make samples") })
+    }
 }
 
 pub(crate) const FRAME: Duration = Duration::from_millis(20);
@@ -387,11 +403,14 @@ pub struct VoicePreset {
     pub voice_id: &'static str,
 }
 
-pub const VOICE_PRESETS: [VoicePreset; 4] = [
+pub const VOICE_PRESETS: [VoicePreset; 5] = [
     VoicePreset { key: "sakura", label: "Sakura", voice_id: "Mre81FT5WrNgC4rax2Lu" },
     VoicePreset { key: "nya", label: "Nya", voice_id: "himC1tMkC8kwMzzibjH2" },
     VoicePreset { key: "chloe", label: "Chloe", voice_id: "1RgOAZT1cscKjTFOVVW6" },
     VoicePreset { key: "emma", label: "Emma", voice_id: "khRJR4biCazcMtaSblGC" },
+    // Cloned 2026-12-31 from ~/Downloads/youtube-audio/session-04/input.wav
+    // (Fish S2-Pro source, track-3 vocal stem 0:30-0:55) via POST /v1/voices/add.
+    VoicePreset { key: "swavkey", label: "Swavkey", voice_id: "S29Yy3PosGjTwEfhnQXd" },
 ];
 
 pub fn resolve_voice_id(input: &str) -> Option<String> {
@@ -478,6 +497,21 @@ pub struct ElevenLabsTts {
     ducked: Mutex<Arc<AtomicBool>>,
     face_policy: Arc<dyn FacePolicy>,
     sink_override: Option<Arc<Mutex<Option<String>>>>,
+    api: String,
+    ahead: Mutex<Option<Ahead>>,
+}
+
+/// A line that was asked for before its turn.
+struct Ahead { url: String, body: Value, reply: tokio::task::JoinHandle<Result<usage::Reply>> }
+
+impl Drop for Ahead {
+    fn drop(&mut self) { self.reply.abort(); }
+}
+
+/// Stage directions leave different spaces behind. They make no difference to the voice.
+fn same_words(a: &Value, b: &Value) -> bool {
+    let words = |v: &Value| v["text"].as_str().unwrap_or_default().split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    words(a) == words(b) && a["model_id"] == b["model_id"] && a["voice_settings"] == b["voice_settings"]
 }
 
 const DUCK_SCALE: f32 = 0.33;
@@ -498,6 +532,8 @@ impl ElevenLabsTts {
             ducked: Mutex::new(Arc::new(AtomicBool::new(false))),
             face_policy: Arc::new(HeuristicFacePolicy),
             sink_override: None,
+            api: "https://api.elevenlabs.io".into(),
+            ahead: Mutex::new(None),
         })
     }
 
@@ -518,6 +554,41 @@ impl ElevenLabsTts {
     fn active_voice_id(&self) -> String {
         live_voice_id_from_file(std::path::Path::new("config.toml"))
             .unwrap_or_else(|| self.cfg.voice_id.clone())
+    }
+
+    /// On her way back to a call nobody hears her, and the local speakers are not
+    /// what its mutes cover.
+    fn nowhere_to_play(&self) -> bool {
+        self.sink_override.as_ref().is_some_and(|s| s.lock().unwrap().as_deref() == Some(""))
+    }
+
+    fn wording(&self, tagged_text: &str, emotion_hint: &str) -> (String, Value) {
+        let url = format!(
+            "{}/v1/text-to-speech/{}/stream/with-timestamps?output_format=pcm_{}",
+            self.api, self.active_voice_id(), self.cfg.sample_rate
+        );
+        let mut body = json!({ "text": set_tone(tagged_text, emotion_hint), "model_id": self.cfg.model_id });
+        if let Some(stability) = self.cfg.stability.filter(|s| s.is_finite()) {
+            body["voice_settings"] = json!({ "stability": stability.clamp(0.0, 1.0) });
+        }
+        (url, body)
+    }
+
+    fn ask(&self, url: String, body: &Value) -> impl Future<Output = Result<usage::Reply>> + Send + 'static {
+        let call = usage::Call::characters(&url, &self.cfg.model_id, body["text"].as_str().unwrap_or_default()).job(usage::VOICE);
+        let req = self.http.post(url).header("xi-api-key", &self.api_key).json(body);
+        async move { Ok(usage::send(call, req).await?) }
+    }
+
+    /// The answer for a line: the one that was asked for ahead when it has the same words, or a new one.
+    async fn answer(&self, tagged_text: &str, emotion_hint: &str) -> Result<usage::Reply> {
+        let (url, body) = self.wording(tagged_text, emotion_hint);
+        let ahead = self.ahead.lock().unwrap().take();
+        if let Some(mut a) = ahead.filter(|a| a.url == url && same_words(&a.body, &body)) {
+            // A failed one is asked again, as if nothing had been asked ahead.
+            if let Ok(Ok(reply)) = (&mut a.reply).await && reply.status().is_success() { return Ok(reply); }
+        }
+        self.ask(url, &body).await
     }
 
     fn spawn_pw_play(&self) -> Result<tokio::process::Child> {
@@ -554,19 +625,8 @@ impl ElevenLabsTts {
         cancel: &CancelToken,
         frames: &SpeechFrames,
     ) -> Result<(String, bool)> {
-        let url = format!(
-            "https://api.elevenlabs.io/v1/text-to-speech/{}/stream/with-timestamps?output_format=pcm_{}",
-            self.active_voice_id(), self.cfg.sample_rate
-        );
-        let body = json!({ "text": tagged_text, "model_id": self.cfg.model_id });
-        let req = self
-            .http
-            .post(url)
-            .header("xi-api-key", &self.api_key)
-            .json(&body)
-            .send();
-        let mut resp = tokio::select! {
-            r = req => r?,
+        let resp = tokio::select! {
+            r = self.answer(tagged_text, emotion_hint) => r?,
             _ = cancel.cancelled() => return Ok((String::new(), true)),
         };
         if !resp.status().is_success() {
@@ -578,7 +638,10 @@ impl ElevenLabsTts {
             bail!("ElevenLabs TTS error ({status}): {err_body}");
         }
 
-        let mut buf = Vec::new();
+        // Download on a task of its own. The player only takes sound as fast as it plays it, and the
+        // stage needs the voice ahead of that to move her body with it.
+        let mut stage_line = crate::stage::Line::new();
+        let mut pieces = download(resp, stage_line.id, self.cfg.sample_rate.max(1));
         let mut child: Option<tokio::process::Child> = None;
         let mut chars = Vec::new();
         let mut pcm = Vec::new();
@@ -593,24 +656,17 @@ impl ElevenLabsTts {
         // Never credit queued, not-yet-written, or stalled audio as heard.
         let played = |n: usize| n as f64 / rate as f64 - frames.pending().as_secs_f64();
         loop {
-            let chunk = tokio::select! {
+            let piece = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok((prefix_at(&chars, played(samples)), true)),
-                c = resp.chunk() => c?,
+                p = pieces.recv() => p.transpose()?,
             };
-            let eof = chunk.is_none();
-            if let Some(bytes) = chunk { buf.extend_from_slice(&bytes); } else { buf.push(b'\n'); }
-            let mut consumed = 0;
-            while let Some(n) = buf[consumed..].iter().position(|&b| b == b'\n') {
-                let line = &buf[consumed..consumed + n];
-                consumed += n + 1;
-                if line.iter().all(u8::is_ascii_whitespace) { continue; }
-                let parsed: StreamChunk = serde_json::from_slice(line).context("parsing ElevenLabs chunk")?;
+            let eof = piece.is_none();
+            if let Some(piece) = piece {
                 let offset = (samples + pcm.len() / 2) as f64 / rate as f64;
-                Self::push_alignment(&mut chars, parsed.normalized_alignment.or(parsed.alignment), offset);
-                if let Some(b64) = parsed.audio_base64 { pcm.extend(decode_base64(&b64)?); }
+                Self::push_alignment(&mut chars, piece.alignment, offset);
+                pcm.extend(piece.sound);
             }
-            buf.drain(..consumed);
             let ready = if eof { pcm.len() } else { pcm.len() / frame_bytes * frame_bytes };
             if ready > 0 && child.is_none() {
                 ttfa_ms.get_or_insert_with(|| overall_start.elapsed().as_secs_f64() * 1000.0);
@@ -629,6 +685,7 @@ impl ElevenLabsTts {
                     // The child is kill_on_drop, including when the pipe is full.
                     return Ok((prefix_at(&chars, played(samples)), true));
                 }
+                stage_line.playing();
                 if !vocals.cues.is_empty() {
                     vocals.advance(&chars, midpoint);
                     let pos = if chars.is_empty() { (midpoint * 15.0) as usize } else { vocals.spoken };
@@ -656,6 +713,8 @@ impl ElevenLabsTts {
             }
             if eof { break; }
         }
+        // A cue after the last word, or one the timings never reached, still plays.
+        vocals.schedule(frames, usize::MAX, Duration::ZERO);
         if let Some(task) = lookahead_task {
             drop(task);
         }
@@ -668,6 +727,7 @@ impl ElevenLabsTts {
                 }
             }
         }
+        stage_line.finish();
         Ok((plain_text_str(tagged_text), false))
     }
 
@@ -678,14 +738,61 @@ impl ElevenLabsTts {
         let base = if first.is_some_and(|&t| t + 0.001 < offset && t < offset / 2.0) { offset } else { 0.0 };
         for (i, (ch, end)) in a.characters.into_iter().zip(a.character_end_times_seconds).enumerate() {
             let last = dst.last().map_or(0.0, |&(_, t)| t);
-            if base + end < last { continue; }
+            // Pieces can overlap in time. The letter was still said, so it stays in the text.
+            let end = (base + end).max(last);
             let start = a.character_start_times_seconds.get(i).map_or(offset, |t| base + t);
-            if last < start && start < base + end {
+            if last < start && start < end {
                 dst.push((String::new(), start)); // No aligned character: fall back to RMS.
             }
-            dst.push((ch, base + end));
+            dst.push((ch, end));
         }
     }
+}
+
+struct Piece {
+    alignment: Option<Alignment>,
+    sound: Vec<u8>,
+}
+
+/// Reads a spoken line as fast as it comes and passes on each piece. Dropping the receiver ends it.
+fn download(mut resp: usage::Reply, id: u64, rate: u32) -> tokio::sync::mpsc::UnboundedReceiver<Result<Piece>> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut buf = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                _ = tx.closed() => return,
+                c = resp.chunk() => c,
+            };
+            let eof = match chunk {
+                Ok(Some(bytes)) => { buf.extend_from_slice(&bytes); false }
+                Ok(None) => { buf.push(b'\n'); true }
+                Err(e) => { let _ = tx.send(Err(e.into())); return; }
+            };
+            let mut consumed = 0;
+            while let Some(n) = buf[consumed..].iter().position(|&b| b == b'\n') {
+                let line = &buf[consumed..consumed + n];
+                consumed += n + 1;
+                if line.iter().all(u8::is_ascii_whitespace) { continue; }
+                let piece = parse_piece(line);
+                if let Ok(p) = &piece { crate::stage::pcm(id, rate, &p.sound); }
+                let failed = piece.is_err();
+                if tx.send(piece).is_err() || failed { return; }
+            }
+            buf.drain(..consumed);
+            if eof { break; }
+        }
+        crate::stage::end(id);
+    });
+    rx
+}
+
+fn parse_piece(line: &[u8]) -> Result<Piece> {
+    let parsed: StreamChunk = serde_json::from_slice(line).context("parsing ElevenLabs chunk")?;
+    Ok(Piece {
+        sound: parsed.audio_base64.as_deref().map(decode_base64).transpose()?.unwrap_or_default(),
+        alignment: parsed.normalized_alignment.or(parsed.alignment),
+    })
 }
 
 fn prefix_at(chars: &[(String, f64)], elapsed: f64) -> String {
@@ -717,6 +824,31 @@ fn prepare_voice_line(text: &str) -> (String, VocalTrack) {
     (outbound, track)
 }
 
+#[cfg(test)]
+pub(crate) fn sent_words(text: &str) -> Vec<String> {
+    prepare_voice_line(text).0.split_whitespace().map(str::to_string).collect()
+}
+
+/// Opens a line in the tone of its emotion. The voice model reads tone from tags in the text,
+/// and each line is a request of its own, so without one it falls back to an even reading.
+fn set_tone(tagged: &str, emotion: &str) -> String {
+    let tone = match emotion {
+        "happy" => "warmly",
+        "excited" => "excited",
+        "teasing" => "mischievously",
+        "sad" => "sad",
+        "annoyed" => "annoyed",
+        "surprised" => "surprised",
+        "shy" => "nervous",
+        "angry" => "angry",
+        "calm" => "softly",
+        _ => return tagged.to_string(),
+    };
+    // A tag she chose herself at the start already sets the tone; a pause does not.
+    if tagged.starts_with('[') && !tagged.starts_with("[pause]") { return tagged.to_string(); }
+    format!("[{tone}] {tagged}")
+}
+
 impl TtsEngine for ElevenLabsTts {
     fn speak<'a>(&'a self, lines: &'a [Line], hint: &'a str, cancel: CancelToken) -> BoxFuture<'a, Result<SpeechOutcome>> {
         self.speak_with_frames(lines, hint, cancel, SpeechFrames::default())
@@ -730,6 +862,10 @@ impl TtsEngine for ElevenLabsTts {
         frames: SpeechFrames,
     ) -> BoxFuture<'a, Result<SpeechOutcome>> {
         Box::pin(async move {
+            // The reply is still shown as text.
+            if self.nowhere_to_play() {
+                return Ok(SpeechOutcome { muted: true, ..Default::default() });
+            }
             let overall = Instant::now();
             let mut ttfa_ms = None;
             let mut spoken_parts = Vec::new();
@@ -754,6 +890,7 @@ impl TtsEngine for ElevenLabsTts {
             }
             Ok(SpeechOutcome {
                 spoken_text: spoken_parts.join(" "),
+                muted: false,
                 interrupted,
                 ttfa_ms,
                 playback_s: overall.elapsed().as_secs_f64(),
@@ -764,6 +901,31 @@ impl TtsEngine for ElevenLabsTts {
     fn set_duck_flag(&self, flag: Arc<AtomicBool>) {
         *self.ducked.lock().unwrap() = flag;
     }
+
+    fn prepare(&self, next: Option<&Line>) {
+        let ahead = next.filter(|_| !self.nowhere_to_play()).and_then(|line| {
+            let (tagged, _) = prepare_voice_line(&line.text);
+            if plain_text_str(&tagged).is_empty() { return None; }
+            let (url, body) = self.wording(&tagged, &line.emotion);
+            let reply = tokio::spawn(self.ask(url.clone(), &body));
+            Some(Ahead { url, body, reply })
+        });
+        *self.ahead.lock().unwrap() = ahead;
+    }
+
+    fn sample<'a>(&'a self, voice_id: &'a str, text: &'a str) -> BoxFuture<'a, Result<VoiceSample>> {
+        Box::pin(async move {
+            let url = format!("https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128");
+            let call = usage::Call::characters(&url, &self.cfg.model_id, text).job(usage::SAMPLES);
+            let resp = usage::send(call, self.http.post(url).header("xi-api-key", &self.api_key)
+                .json(&json!({ "text": text, "model_id": self.cfg.model_id }))).await?;
+            let status = resp.status();
+            if !status.is_success() {
+                bail!("ElevenLabs TTS error ({status}): {}", resp.text().await.unwrap_or_default());
+            }
+            Ok(VoiceSample { mime: "audio/mpeg", audio: resp.bytes().await? })
+        })
+    }
 }
 
 /// Deterministic test double: simulates word-by-word playback with exact cancel prefix.
@@ -773,6 +935,8 @@ pub struct FakeTts {
     pub spoken_log: Mutex<Vec<String>>,
     pub ducked: Mutex<Arc<AtomicBool>>,
     pub duck_seen: AtomicBool,
+    /// (voice id, text) of each sample made.
+    pub samples: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeTts {
@@ -783,6 +947,7 @@ impl FakeTts {
             spoken_log: Mutex::new(Vec::new()),
             ducked: Mutex::new(Arc::new(AtomicBool::new(false))),
             duck_seen: AtomicBool::new(false),
+            samples: Mutex::new(Vec::new()),
         }
     }
 
@@ -846,6 +1011,7 @@ impl TtsEngine for FakeTts {
             }
             Ok(SpeechOutcome {
                 spoken_text: spoken.join(" "),
+                muted: false,
                 interrupted,
                 ttfa_ms: Some(self.ttfa_ms),
                 playback_s: start.elapsed().as_secs_f64(),
@@ -856,11 +1022,89 @@ impl TtsEngine for FakeTts {
     fn set_duck_flag(&self, flag: Arc<AtomicBool>) {
         *self.ducked.lock().unwrap() = flag;
     }
+
+    fn sample<'a>(&'a self, voice_id: &'a str, text: &'a str) -> BoxFuture<'a, Result<VoiceSample>> {
+        Box::pin(async move {
+            self.samples.lock().unwrap().push((voice_id.into(), text.into()));
+            Ok(VoiceSample { mime: "audio/wav", audio: format!("sample of {voice_id}").into_bytes() })
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn waiting_for_a_call_never_uses_the_local_speakers() {
+        // Without the check this would ask the voice service, through a proxy that is not there.
+        let cfg = VoiceConfig { api_key_env: "PATH".into(), ..Default::default() };
+        let sink = Arc::new(Mutex::new(Some(String::new())));
+        let tts = ElevenLabsTts {
+            http: reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap()).build().unwrap(),
+            ..ElevenLabsTts::from_config(&cfg).unwrap()
+        }.with_sink_override(sink.clone());
+        let lines = [Line { emotion: "neutral".into(), text: "Hello there.".into() }];
+        let quiet = tts.speak_with_frames(&lines, "", CancelToken::new(), SpeechFrames::default()).await.unwrap();
+        assert!(quiet.muted && quiet.spoken_text.is_empty());
+        *sink.lock().unwrap() = Some("call".into());
+        assert!(tts.speak_with_frames(&lines, "", CancelToken::new(), SpeechFrames::default()).await.is_err(), "the call is there");
+    }
+
+    #[tokio::test]
+    async fn a_line_asked_for_ahead_is_not_asked_for_again() {
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        let service = axum::Router::new().fallback(axum::routing::post(move |axum::Json(b): axum::Json<Value>| {
+            let text = b["text"].as_str().unwrap().to_string();
+            log.lock().unwrap().push(text.clone());
+            async move { text }
+        }));
+        let at = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", at.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(at, service).await.unwrap() });
+        let cfg = VoiceConfig { api_key_env: "PATH".into(), ..Default::default() };
+        let tts = ElevenLabsTts { api, ..ElevenLabsTts::from_config(&cfg).unwrap() };
+        let next = Line { emotion: "happy".into(), text: "Hello  there. [laughs] Again.".into() };
+        let words = |text: &str| prepare_voice_line(text).0;
+
+        tts.prepare(Some(&next));
+        let choreographed = words("{face:happy} Hello there. [laughs] {gesture:wave} Again.");
+        assert!(tts.answer(&choreographed, "happy").await.unwrap().text().await.unwrap().starts_with("[warmly] Hello"));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+
+        // Other words, another tone, or nothing asked ahead: a request of its own.
+        tts.prepare(Some(&next));
+        assert_eq!(tts.answer("Goodbye.", "neutral").await.unwrap().text().await.unwrap(), "Goodbye.");
+        assert!(tts.ahead.lock().unwrap().is_none());
+        assert!(tts.answer(&words(&next.text), "sad").await.unwrap().text().await.unwrap().starts_with("[sad]"));
+        tts.prepare(Some(&next));
+        tts.prepare(None);
+        assert!(tts.ahead.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn swavkey_preset_resolves() {
+        assert_eq!(
+            resolve_voice_id("swavkey").as_deref(),
+            Some("S29Yy3PosGjTwEfhnQXd")
+        );
+        assert!(VOICE_PRESETS.iter().any(|p| p.key == "swavkey"));
+    }
+
+    #[test]
+    fn a_line_opens_in_the_tone_of_its_emotion() {
+        assert_eq!(set_tone("Who did this?", "annoyed"), "[annoyed] Who did this?");
+        assert_eq!(set_tone("[sighs] Who did this?", "annoyed"), "[sighs] Who did this?");
+        assert_eq!(set_tone("[pause] Right.", "calm"), "[softly] [pause] Right.");
+        assert_eq!(set_tone("Fine.", "neutral"), "Fine.");
+        // Every tone is a tag she may use, and none of them is ever counted as spoken words.
+        for e in crate::script::EMOTIONS {
+            let line = set_tone("Fine.", e);
+            assert_eq!(plain_text_str(&line), "Fine.");
+            assert_eq!(to_elevenlabs_text(&line), line);
+        }
+    }
 
     #[test]
     fn vocal_gestures_wait_for_the_queued_pcm() {
@@ -925,6 +1169,23 @@ mod tests {
         assert_eq!(viseme(&pcm, &chars, 0.11).viseme, "ou");
         assert_eq!(viseme(&pcm, &chars, 0.22).viseme, "ou");
         assert_eq!(prefix_at(&chars, 0.15), "uu");
+    }
+
+    #[test]
+    fn letters_survive_pieces_that_overlap_in_time() {
+        let mut chars = Vec::new();
+        let piece = |text: &str, from: f64| Alignment {
+            characters: text.chars().map(String::from).collect(),
+            character_start_times_seconds: (0..text.len()).map(|i| from + i as f64 * 0.1).collect(),
+            character_end_times_seconds: (1..=text.len()).map(|i| from + i as f64 * 0.1).collect(),
+        };
+        // The first piece is timed to 0.8 s but its sound ends at 0.5 s, where the next one starts.
+        ElevenLabsTts::push_alignment(&mut chars, Some(piece("well the", 0.0)), 0.0);
+        ElevenLabsTts::push_alignment(&mut chars, Some(piece("re you are", 0.0)), 0.5);
+        assert_eq!(prefix_at(&chars, 0.45), "well");
+        assert_eq!(prefix_at(&chars, 1.05), "well there yo");
+        assert_eq!(prefix_at(&chars, 9.0), "well there you are");
+        assert!(chars.windows(2).all(|w| w[0].1 <= w[1].1));
     }
 
     #[tokio::test]

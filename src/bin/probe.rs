@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
             let emb = ecapa.embed_voice(&pcm)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let (tag, _) = reg.identify_mic(&pcm);
-            let prof = reg.enroll_embedding(&cfg.identity.owner_name, "owner", &emb);
+            let prof = reg.enroll_embedding(&cfg.identity.owner_name, "owner", &emb, 1);
             mem.upsert_speaker(&prof).await?;
             println!(
                 "enrolled {} from {w} ({:.2}s, ecapa {:.1} ms, pre_match={} sim={:?}, samples={})",

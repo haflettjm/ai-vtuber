@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 /// Sound tags Orpheus can perform.
 pub const TAGS: [&str; 8] = ["laugh", "chuckle", "sigh", "cough", "sniffle", "groan", "yawn", "gasp"];
 /// Inline audio tags supported by ElevenLabs Eleven v4 Turbo.
-pub const AUDIO_TAGS: [&str; 16] = [
+pub const AUDIO_TAGS: [&str; 25] = [
     "laughs", "chuckles", "giggles", "snorts", "scoffs", "sighs", "whispers", "gasps",
     "sarcastic", "excited", "curious", "coughs", "groans", "yawns", "deadpan", "pause",
+    "warmly", "softly", "mischievously", "annoyed", "angry", "sad", "surprised", "nervous", "shouts",
 ];
 pub const EMOTIONS: [&str; 10] =
     ["neutral", "happy", "excited", "teasing", "sad", "annoyed", "surprised", "shy", "angry", "calm"];
@@ -186,6 +187,17 @@ fn map_gesture_synonym(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// One of her own gestures, or a move she learned.
+fn find_gesture(raw: &str) -> Option<&'static str> {
+    map_gesture_synonym(raw).or_else(|| crate::moves::known(raw))
+}
+
+/// Words that already are a cue, so no learned move may take them.
+pub(crate) fn built_in_cue(word: &str) -> bool {
+    map_gesture_synonym(word).is_some() || map_emotion_synonym(word).is_some()
+        || matches!(word, "sarcasm" | "eyeroll")
+}
+
 fn map_emotion_synonym(raw: &str) -> Option<&'static str> {
     let e = raw.trim().to_ascii_lowercase();
     if let Some(&exact) = EMOTIONS.iter().find(|&&x| x == e) {
@@ -272,7 +284,7 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
         if open == b'{' {
             match tag.split_once(':').map(|(k, v)| (k.trim(), v.trim())) {
                 Some(("gesture" | "emote", name)) => {
-                    if let Some(name) = map_gesture_synonym(name) {
+                    if let Some(name) = find_gesture(name) {
                         cues.push(Cue::Gesture(name, spoken_chars));
                     }
                 }
@@ -290,7 +302,7 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
                     } else if matches!(tag.as_str(), "sarcasm" | "sarcastic" | "eyeroll" | "eye roll" | "deadpan") {
                         cues.push(Cue::Gesture("scoff", spoken_chars));
                         cues.push(Cue::Expression("teasing", spoken_chars));
-                    } else if let Some(name) = map_gesture_synonym(&tag) {
+                    } else if let Some(name) = find_gesture(&tag) {
                         cues.push(Cue::Gesture(name, spoken_chars));
                     } else if let Some(mapped) = map_emotion_synonym(&tag) {
                         cues.push(Cue::Expression(mapped, spoken_chars));
@@ -413,6 +425,43 @@ pub fn parse_mood_header(header_line: &str) -> Option<(String, crate::persona::M
     ))
 }
 
+/// Where the next mood note starts: `MOOD:` with a `|` after it on the same line.
+fn find_mood_note(s: &str) -> Option<usize> {
+    s.char_indices().map(|(i, _)| i).find(|&i| {
+        s.get(i..i + 5).is_some_and(|w| w.eq_ignore_ascii_case("MOOD:"))
+            && !s[..i].ends_with(char::is_alphanumeric)
+            && s[i..].lines().next().is_some_and(|l| l.contains('|'))
+    })
+}
+
+/// Splits a reply into its mood note and the words to say. The model is asked for the note
+/// on a line of its own, first. It sometimes puts the words on that same line, or says them
+/// before the note, and the note must never be spoken.
+pub fn split_mood_note(cleaned: &str) -> Option<(String, &str)> {
+    let at = find_mood_note(cleaned)?;
+    let before = cleaned[..at].trim();
+    let note = &cleaned[at..];
+    let (line, after) = note.split_once('\n').unwrap_or((note, ""));
+    // A second note means the model started over: what follows repeats what came before.
+    let after = find_mood_note(after).map_or(after, |end| &after[..end]);
+
+    let last = line.rfind('|')? + 1;
+    let field = line[last..].trim_start();
+    let word_end = field.find(char::is_whitespace).unwrap_or(field.len());
+    let rest = field[word_end..].trim();
+    let is_speech = !rest.is_empty()
+        && line.matches('|').count() <= 3
+        && (after.trim().is_empty() || rest.contains(['.', '!', '?', '[', '{']) || rest.split_whitespace().count() > 3);
+    if is_speech {
+        let label_end = last + (line[last..].len() - field.len()) + word_end;
+        let header = line[..label_end].trim().to_string();
+        let words = note[label_end..].trim_start();
+        return Some((header, find_mood_note(words).map_or(words, |end| &words[..end])));
+    }
+    let body = if after.trim().is_empty() { before } else { after };
+    Some((line.trim().to_string(), body))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EarlyClause {
     pub emotion: String,
@@ -448,8 +497,10 @@ pub fn split_early_clause(streamed_raw: &str) -> Option<EarlyClause> {
         return None;
     }
     let cleaned = strip_fences(streamed_raw);
-    let (header, after_nl) = cleaned.split_once('\n')?;
-    let (emotion, mood, mut validation) = parse_mood_header(header.trim())?;
+    // The note is complete only once its line has ended.
+    cleaned[find_mood_note(cleaned)?..].find('\n')?;
+    let (header, after_nl) = split_mood_note(cleaned)?;
+    let (emotion, mood, mut validation) = parse_mood_header(&header)?;
     let clauses = crate::safety::split_clauses(after_nl);
     // A short opener ("A robot?") can share a segment with the next clause.
     // Keep offsets in the original body, before any whitespace or tag cleanup.
@@ -478,10 +529,9 @@ pub fn split_early_clause(streamed_raw: &str) -> Option<EarlyClause> {
 }
 
 fn parse_compact(raw: &str) -> Option<(Script, Validation)> {
-    let mut non_empty = raw.lines().map(str::trim).filter(|l| !l.is_empty());
-    let header = non_empty.next()?;
-    let (emotion, mood, mut v) = parse_mood_header(header)?;
-    let body = non_empty.collect::<Vec<_>>().join(" ");
+    let (header, body) = split_mood_note(raw)?;
+    let (emotion, mood, mut v) = parse_mood_header(&header)?;
+    let body = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
     let (text, removed) = clean_tags(&body);
     v.removed_tags.extend(removed);
     if text.is_empty() {
@@ -502,7 +552,8 @@ pub fn parse(raw: &str) -> Option<(Script, Validation)> {
     if let Ok(mut script) = serde_json::from_str::<Script>(cleaned) {
         let mut v = Validation::default();
         for line in &mut script.lines {
-            let (text, removed) = clean_tags(&line.text);
+            let words = split_mood_note(&line.text).map_or(line.text.as_str(), |(_, words)| words);
+            let (text, removed) = clean_tags(words);
             line.text = text;
             v.removed_tags.extend(removed);
             line.emotion = normalize_emotion(&line.emotion, &mut v);
@@ -515,7 +566,7 @@ pub fn parse(raw: &str) -> Option<(Script, Validation)> {
 
 /// Plain reply spoken as-is when the actor pass fails twice.
 pub fn fallback(reply: &str) -> (Script, Validation) {
-    let (text, removed) = clean_tags(reply);
+    let (text, removed) = clean_tags(split_mood_note(reply).map_or(reply, |(_, words)| words));
     (
         Script { lines: vec![Line { emotion: "neutral".into(), text }], mood: None },
         Validation { removed_tags: removed, fixed_emotions: 0, fallback: true },
@@ -591,6 +642,50 @@ mod tests {
         assert!((m.valence_delta - (-0.20)).abs() < 1e-5);
         assert!((m.energy_delta - 0.10).abs() < 1e-5);
         assert_eq!(m.label, "salty");
+    }
+
+    #[test]
+    fn the_mood_note_is_never_spoken() {
+        let said = |raw: &str| {
+            let (s, v) = parse(raw).unwrap_or_else(|| panic!("not parsed: {raw}"));
+            assert!(!v.fallback);
+            (s.mood.unwrap().label, s.lines[0].text.clone())
+        };
+        let got = |label: &str, text: &str| (label.to_string(), text.to_string());
+        // Both of these were spoken in a call on 2026-12-31.
+        assert_eq!(said("MOOD: teasing | 0.1 | 0.1 | teasing Language."), got("teasing", "Language."));
+        assert_eq!(
+            said("Depends... who's your crush exactly.\nMOOD: teasing | 0.12 | 0.15 | teasing\nDepends... who's your crush exactly."),
+            got("teasing", "Depends... who's your crush exactly.")
+        );
+        assert_eq!(said("Fine by me. MOOD: calm | 0.0 | 0.0 | calm"), got("calm", "Fine by me."));
+        assert_eq!(said("MOOD: calm | 0.0 | 0.0 | calm One. Two?\nThree."), got("calm", "One. Two? Three."));
+        assert_eq!(said("MOOD: calm | 0.0 | 0.0 | calm\nOne.\nMOOD: calm | 0.0 | 0.0 | calm\nOne."), got("calm", "One."));
+        assert_eq!(said("MOOD: calm | 0.0 | 0.0 | very calm\nOne."), got("very calm", "One."));
+        // Only a note: nothing to say, and the fallback must not read it out.
+        let only = "MOOD: calm | 0.0 | 0.0 | calm";
+        assert!(parse(only).is_none());
+        assert_eq!(fallback(only).0.lines[0].text, "");
+        // The note can also sit inside a JSON line.
+        let (s, _) = parse(r#"{"lines":[{"emotion":"calm","text":"MOOD: calm | 0.0 | 0.0 | calm\nOne."}]}"#).unwrap();
+        assert_eq!(s.lines[0].text, "One.");
+        // The word itself is still hers to use.
+        assert_eq!(fallback("Mood: ruined.").0.lines[0].text, "Mood: ruined.");
+    }
+
+    #[test]
+    fn early_speech_matches_the_full_reply_wherever_the_note_is() {
+        for raw in [
+            "MOOD: calm | 0.0 | 0.0 | calm\nOne two three four. Five six seven eight. Nine ten.",
+            "MOOD: calm | 0.0 | 0.0 | calm One two three four.\nFive six seven eight. Nine ten.",
+            "One two three four. MOOD: calm | 0.0 | 0.0 | calm\nOne two three four. Five six seven eight. Nine ten.",
+        ] {
+            let ends = raw.char_indices().map(|(i, c)| i + c.len_utf8());
+            let early = ends.filter_map(|n| split_early_clause(&raw[..n])).next().expect("early clause");
+            let (_, words) = split_mood_note(raw).unwrap();
+            let whole = format!("{} {}", early.clause_text, words[early.body_rest_offset..].trim());
+            assert_eq!(collapse_ws(&whole), "One two three four. Five six seven eight. Nine ten.", "{raw}");
+        }
     }
 
     #[test]

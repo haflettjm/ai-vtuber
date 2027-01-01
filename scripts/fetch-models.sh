@@ -32,6 +32,15 @@ if [[ ! -f models/smart-turn-v3.2-cpu.onnx ]]; then
   echo "${SMART_TURN_SHA}  models/smart-turn-v3.2-cpu.onnx.part" | sha256sum -c -
   mv models/smart-turn-v3.2-cpu.onnx.part models/smart-turn-v3.2-cpu.onnx
 fi
+if [[ ! -f models/ced-tiny-audio-tagging.onnx ]]; then
+  # CED-tiny sound tagger (Apache-2.0): hears laughter and cheering.
+  CED_REV=ace276d29dd0bb3f3517b0fa8cf300738c409019
+  CED_SHA=3890f227660be71886ff48633d11a731993e0206db8a486781412c28a0873435
+  curl -L --fail --progress-bar -o models/ced-tiny-audio-tagging.onnx.part \
+    "https://huggingface.co/mispeech/ced-tiny/resolve/${CED_REV}/model.onnx"
+  echo "${CED_SHA}  models/ced-tiny-audio-tagging.onnx.part" | sha256sum -c -
+  mv models/ced-tiny-audio-tagging.onnx.part models/ced-tiny-audio-tagging.onnx
+fi
 if [[ ! -f models/ecapa-any-length.onnx ]]; then
   curl -L --fail --progress-bar -o models/ecapa-any-length.onnx.part \
     "https://huggingface.co/kenrunio/transcriber-speaker-onnx/resolve/main/ecapa-any-length.onnx"

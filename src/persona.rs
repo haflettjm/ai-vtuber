@@ -3,6 +3,7 @@
 use crate::embed::{cosine, Embed};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -24,6 +25,10 @@ pub struct Skill {
     pub always: bool,
     /// Example things a person might say when this skill applies (`examples: a | b | c`).
     pub examples: Vec<String>,
+    /// `kind: motion`: how to do a family of body moves. It goes to the model that writes poses, never into a reply.
+    pub motion: bool,
+    /// Only for a talking skill: body moves that suit it (`moves: a | b`), see `moves::suits`.
+    pub moves: Vec<String>,
     pub body: String,
     /// One vector per example (plus the description); a turn matches on the closest one.
     #[serde(skip)]
@@ -39,9 +44,12 @@ pub fn parse_skill(text: &str) -> Option<Skill> {
         description: String::new(),
         always: false,
         examples: vec![],
+        motion: false,
+        moves: vec![],
         body: body.trim().to_string(),
         embs: vec![],
     };
+    let list = |v: &str| v.split('|').map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect();
     for line in front.lines() {
         if let Some((k, v)) = line.split_once(':') {
             let v = v.trim().trim_matches('"').to_string();
@@ -49,7 +57,9 @@ pub fn parse_skill(text: &str) -> Option<Skill> {
                 "name" => s.name = v,
                 "description" => s.description = v,
                 "always" => s.always = v == "true",
-                "examples" => s.examples = v.split('|').map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect(),
+                "examples" => s.examples = list(&v),
+                "kind" => s.motion = v == "motion",
+                "moves" => s.moves = list(&v),
                 _ => {}
             }
         }
@@ -57,46 +67,92 @@ pub fn parse_skill(text: &str) -> Option<Skill> {
     (!s.name.is_empty() && !s.description.is_empty()).then_some(s)
 }
 
+/// Where skills come from: the folder that ships with Nova, and her own in her data, which
+/// outlives a new version. In her own, a file with the same name takes the place of the built-in one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SkillFolders {
+    pub built_in: PathBuf,
+    /// Empty: she has none.
+    pub own: PathBuf,
+}
+
+impl<P: Into<PathBuf>> From<P> for SkillFolders {
+    fn from(built_in: P) -> Self { Self { built_in: built_in.into(), own: PathBuf::new() } }
+}
+
+/// Name, time of the last change and size of every skill file.
+type Stamp = Vec<(PathBuf, Option<SystemTime>, u64)>;
+
+impl SkillFolders {
+    pub fn new(built_in: impl Into<PathBuf>, own: impl Into<PathBuf>) -> Self { Self { built_in: built_in.into(), own: own.into() } }
+
+    /// The skill files in one folder. In her own folder a link is not followed, as nothing there
+    /// may lead to another file.
+    fn paths(&self, own: bool) -> Vec<PathBuf> {
+        let dir = if own { &self.own } else { &self.built_in };
+        if dir.as_os_str().is_empty() || (own && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink())) { return vec![]; }
+        let mut out: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+            .filter(|f| !own || f.file_type().is_ok_and(|t| t.is_file()))
+            .map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+        out.sort();
+        out
+    }
+
+    fn stamp(&self) -> Stamp {
+        [false, true].iter().flat_map(|own| self.paths(*own)).map(|p| {
+            let m = std::fs::metadata(&p).ok();
+            (p, m.as_ref().and_then(|m| m.modified().ok()), m.map_or(0, |m| m.len()))
+        }).collect()
+    }
+
+    /// File name to text, as she uses them, talking and motion skills. A file of her own that is
+    /// not a skill, or a motion skill that breaks a rule for moves, hides nothing.
+    pub fn files(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for own in [false, true] {
+            for p in self.paths(own) {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                match std::fs::read_to_string(&p) {
+                    Ok(t) if !own || crate::moves::know::usable(&name, &t) => { out.insert(name, t); }
+                    Ok(_) => eprintln!("{} is not a skill file, so it is left out", p.display()),
+                    Err(e) => eprintln!("Could not read {}: {e}", p.display()),
+                }
+            }
+        }
+        out
+    }
+}
+
 pub struct Skills {
-    dir: PathBuf,
-    stamp: Option<SystemTime>,
+    from: SkillFolders,
+    /// Which kind it holds: how she moves, or how she talks.
+    motion: bool,
+    stamp: Stamp,
     pub list: Vec<Skill>,
 }
 
 impl Skills {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), stamp: None, list: vec![] }
+    pub fn new(from: impl Into<SkillFolders>) -> Self {
+        Self { from: from.into(), motion: false, stamp: vec![], list: vec![] }
     }
 
-    fn newest_change(&self) -> Option<SystemTime> {
-        let entries = std::fs::read_dir(&self.dir).ok()?;
-        let dir_time = std::fs::metadata(&self.dir).and_then(|m| m.modified()).ok();
-        entries
-            .flatten()
-            .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
-            .chain(dir_time)
-            .max()
-    }
+    /// The motion skills instead of the talking ones, from the same folders.
+    pub fn motion(from: impl Into<SkillFolders>) -> Self { Self { motion: true, ..Self::new(from) } }
 
-    /// Reloads (and re-embeds descriptions) only if a skill file changed.
+    /// Reloads only if a skill file changed in either folder. Texts that stayed keep their vector.
     pub fn refresh(&mut self, embedder: &dyn Embed) -> Result<bool> {
-        let stamp = self.newest_change();
+        let stamp = self.from.stamp();
         if stamp == self.stamp && !self.list.is_empty() {
             return Ok(false);
         }
+        let known: HashMap<&str, &Vec<f32>> = self.list.iter()
+            .flat_map(|s| std::iter::once(s.description.as_str()).chain(s.examples.iter().map(String::as_str)).zip(&s.embs)).collect();
         let mut list = vec![];
-        if let Ok(entries) = std::fs::read_dir(&self.dir) {
-            let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
-            paths.sort();
-            for p in paths {
-                if let Some(mut s) = std::fs::read_to_string(&p).ok().as_deref().and_then(parse_skill) {
-                    s.embs.push(embedder.embed(&s.description)?);
-                    for ex in &s.examples {
-                        s.embs.push(embedder.embed(ex)?);
-                    }
-                    list.push(s);
-                }
+        for mut s in self.from.files().values().filter_map(|t| parse_skill(t)).filter(|s| s.motion == self.motion) {
+            for text in std::iter::once(&s.description).chain(&s.examples) {
+                s.embs.push(match known.get(text.as_str()) { Some(v) => v.to_vec(), None => embedder.embed(text)? });
             }
+            list.push(s);
         }
         self.list = list;
         self.stamp = stamp;
@@ -151,15 +207,25 @@ pub struct MoodConfig {
     pub baseline_valence: f32,
     pub baseline_energy: f32,
     pub baseline_label: String,
-    /// Time for mood to drift halfway back to baseline.
+    /// Time for happiness to drift halfway back to baseline.
     pub half_life_s: f64,
+    /// The same for energy, which is a passing reaction and settles much sooner.
+    pub energy_half_life_s: f64,
     /// Largest change one reply can make.
     pub max_step: f32,
 }
 
 impl Default for MoodConfig {
     fn default() -> Self {
-        Self { baseline_valence: 0.3, baseline_energy: 0.55, baseline_label: "cheerful".into(), half_life_s: 900.0, max_step: 0.1 }
+        Self { baseline_valence: 0.05, baseline_energy: 0.55, baseline_label: "flirty".into(), half_life_s: 900.0, energy_half_life_s: 35.0, max_step: 0.1 }
+    }
+}
+
+impl MoodChange {
+    /// The thinker looks back at an exchange the speaker already reacted to, so it may calm
+    /// her down but not count the same excitement a second time.
+    pub fn after_reply(&self) -> Self {
+        Self { energy_delta: self.energy_delta.min(0.0), ..self.clone() }
     }
 }
 
@@ -175,28 +241,46 @@ impl Mood {
         }
     }
 
-    /// Drifts back toward baseline: halfway every `half_life_s`.
+    /// Drifts back toward baseline: halfway every half life. The label and its reason last as
+    /// long as the feeling does: they go once its energy has and her happiness is back as well.
     pub fn decayed(&self, cfg: &MoodConfig, now: f64) -> Self {
-        let k = 0.5f64.powf(((now - self.updated).max(0.0)) / cfg.half_life_s) as f32;
+        let left = |half_life: f64| 0.5f64.powf((now - self.updated).max(0.0) / half_life.max(0.001)) as f32;
+        let (k, ke) = (left(cfg.half_life_s), left(cfg.energy_half_life_s));
         let mut m = self.clone();
         m.valence = cfg.baseline_valence + (self.valence - cfg.baseline_valence) * k;
-        m.energy = cfg.baseline_energy + (self.energy - cfg.baseline_energy) * k;
-        if k < 0.25 {
+        m.energy = cfg.baseline_energy + (self.energy - cfg.baseline_energy) * ke;
+        if ke < 0.25 && (m.valence - cfg.baseline_valence).abs() < 0.08 {
             m.label = cfg.baseline_label.clone();
+            m.reason.clear();
         }
         m.updated = now;
         m
     }
 
+    /// Adds one change to the mood as it is at `now`.
     pub fn apply(&self, c: &MoodChange, cfg: &MoodConfig, now: f64) -> Self {
-        let step = |d: f32| d.clamp(-cfg.max_step, cfg.max_step);
+        // The further she already is from baseline, the less the next push the same way adds, so
+        // a run of small moments builds up but cannot pin her to an end. Nudges under 0.1 count
+        // for less still, so small talk hardly shows. The way back to baseline is free.
+        let push = |from: f32, d: f32, baseline: f32, low: f32, high: f32| {
+            let d = d.clamp(-cfg.max_step, cfg.max_step);
+            let edge = if d > 0.0 { high } else { low };
+            let room = ((edge - from).abs() / (edge - baseline).abs().max(0.01)).min(1.0);
+            let away = (from - baseline) * d >= 0.0;
+            let weight = if away { room * room * (d.abs() / 0.1).min(1.0) } else { 1.0 };
+            (from + d * weight).clamp(low, high)
+        };
+        let from = self.decayed(cfg, now);
+        let label = c.label.trim().to_lowercase();
+        let reason = c.reason.trim();
         Self {
-            valence: (self.valence + step(c.valence_delta)).clamp(-1.0, 1.0),
-            energy: (self.energy + step(c.energy_delta)).clamp(0.0, 1.0),
-            label: if c.label.trim().is_empty() { self.label.clone() } else { c.label.trim().to_lowercase() },
-            reason: if c.reason.trim().is_empty() { self.reason.clone() } else { c.reason.trim().to_string() },
+            valence: push(from.valence, c.valence_delta, cfg.baseline_valence, -1.0, 1.0),
+            energy: push(from.energy, c.energy_delta, cfg.baseline_energy, 0.0, 1.0),
+            // An old reason does not explain a new mood.
+            reason: if !reason.is_empty() { reason.into() } else if label.is_empty() || label == from.label { from.reason } else { String::new() },
+            label: if label.is_empty() { from.label } else { label },
             updated: now,
-            session: self.session.clone(),
+            session: from.session,
         }
     }
 
@@ -215,13 +299,20 @@ impl Mood {
         }
     }
 
+    /// How the mood sounds: which side of her is out. Around the baseline she is her usual self.
     pub fn delivery_hint(&self) -> &'static str {
-        match (self.valence >= 0.0, self.energy >= 0.5) {
-            (true, true) => "upbeat and quick",
-            (true, false) => "warm and relaxed",
-            (false, true) => "sharp and brisk",
-            (false, false) => "low-key and dry",
-        }
+        let (low, high) = (self.energy < 0.47, self.energy >= 0.68);
+        if self.valence < -0.03 {
+            if low { "quiet, plain and gentle, few jokes" }
+            else if high && self.valence < -0.12 { "sharp, bossy, quick to snap back" }
+            else { "subdued and guarded, less playful, softens when they are kind" }
+        } else if self.valence >= 0.18 {
+            if low { "soft, slow and affectionate" }
+            else if high { "loud, unhinged and showing off" }
+            else { "warm, cocky, a little clingy" }
+        } else if low { "lazy and dry, bored, fishing for attention" }
+        else if high { "quick, bratty and restless" }
+        else { "relaxed, playful, a little flirty" }
     }
 }
 
@@ -239,6 +330,16 @@ mod tests {
     }
 
     #[test]
+    fn talking_and_motion_skills_never_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "---\nname: games\ndescription: jumps in games\nmoves: small nod | a shrug\n---\nx").unwrap();
+        std::fs::write(dir.path().join("motion-b.md"), "---\nname: motion-b\nkind: motion\ndescription: jumps\n---\n- y").unwrap();
+        let names = |mut s: Skills| { s.refresh(&FakeEmbed).unwrap(); s.list.into_iter().map(|s| (s.name, s.moves.len())).collect::<Vec<_>>() };
+        assert_eq!(names(Skills::new(dir.path())), [("games".to_string(), 2)]);
+        assert_eq!(names(Skills::motion(dir.path())), [("motion-b".to_string(), 0)]);
+    }
+
+    #[test]
     fn skills_select_always_plus_best_match() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "---\nname: core\ndescription: house rules\nalways: true\n---\nx").unwrap();
@@ -250,6 +351,31 @@ mod tests {
         let q = FakeEmbed.embed("what video games are you gaming lately").unwrap();
         let names: Vec<_> = s.select(&q, 1, 0.1).into_iter().map(|(k, _)| k.name.clone()).collect();
         assert_eq!(names, vec!["core", "games"]);
+    }
+
+    #[test]
+    fn her_own_folder_replaces_and_adds_and_the_reload_sees_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (image, own) = (tmp.path().join("skills"), tmp.path().join("data/skills"));
+        std::fs::create_dir_all(&image).unwrap();
+        let skill = |name: &str, body: &str| format!("---\nname: {name}\ndescription: about {name}\n---\n{body}");
+        std::fs::write(image.join("games.md"), skill("games", "built in")).unwrap();
+        std::fs::write(image.join("comfort.md"), skill("comfort", "care")).unwrap();
+        let mut s = Skills::new(SkillFolders::new(&image, &own));
+        let mut bodies = || { s.refresh(&FakeEmbed).unwrap(); s.list.iter().map(|s| s.body.clone()).collect::<Vec<_>>() };
+        assert_eq!(bodies(), ["care", "built in"], "without a folder of her own");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("games.md"), skill("games", "learned")).unwrap();
+        std::fs::write(own.join("music.md"), skill("music", "songs")).unwrap();
+        assert_eq!(bodies(), ["care", "learned", "songs"]);
+        // Damage and links hide nothing.
+        std::fs::write(own.join("comfort.md"), "").unwrap();
+        std::os::unix::fs::symlink(image.join("games.md"), own.join("zzz.md")).unwrap();
+        assert_eq!(bodies(), ["care", "learned", "songs"]);
+        std::fs::remove_file(own.join("games.md")).unwrap();
+        assert_eq!(bodies(), ["care", "built in", "songs"]);
+        std::fs::write(image.join("games.md"), skill("games", "new version")).unwrap();
+        assert_eq!(bodies(), ["care", "new version", "songs"]);
     }
 
     #[test]
@@ -290,11 +416,39 @@ mod tests {
     }
 
     #[test]
-    fn mood_delivery_hint_maps_quadrants() {
+    fn energy_jumps_for_a_big_moment_and_settles_within_two_minutes() {
+        // The settings a live config from before `energy_half_life_s` has.
+        let cfg: MoodConfig = toml::from_str("baseline_energy = 0.55\nhalf_life_s = 600\nmax_step = 0.24").unwrap();
+        let win = MoodChange { energy_delta: 0.24, label: "thrilled".into(), reason: "a win".into(), ..Default::default() };
+        let peak = Mood::baseline(&cfg, 0.0).apply(&win, &cfg, 0.0);
+        assert!(peak.energy > 0.75, "peak {}", peak.energy);
+        let after = peak.decayed(&cfg, 100.0);
+        assert!(after.energy < 0.6, "after {}", after.energy);
+        assert_eq!((after.label.as_str(), after.reason.as_str()), (cfg.baseline_label.as_str(), ""));
+    }
+
+    #[test]
+    fn steady_banter_cannot_pin_energy_to_the_top() {
+        let cfg = MoodConfig { baseline_energy: 0.55, max_step: 0.24, ..Default::default() };
+        let nudge = MoodChange { energy_delta: 0.15, ..Default::default() };
+        let mut m = Mood::baseline(&cfg, 0.0);
+        for turn in 1..60 {
+            m = m.apply(&nudge, &cfg, turn as f64 * 15.0);
+            // The thinker saw the same exchange and calls it exciting as well.
+            m = m.apply(&nudge.after_reply(), &cfg, turn as f64 * 15.0 + 4.0);
+        }
+        assert!(m.energy < 0.8, "energy {}", m.energy);
+    }
+
+    #[test]
+    fn each_side_of_her_has_its_own_delivery() {
         let m = |valence, energy| Mood { valence, energy, label: "x".into(), reason: "y".into(), updated: 0.0, session: String::new() };
-        assert_eq!(m(0.3, 0.7).delivery_hint(), "upbeat and quick");
-        assert_eq!(m(0.3, 0.2).delivery_hint(), "warm and relaxed");
-        assert_eq!(m(-0.3, 0.7).delivery_hint(), "sharp and brisk");
-        assert_eq!(m(-0.3, 0.2).delivery_hint(), "low-key and dry");
+        assert_eq!(m(0.05, 0.55).delivery_hint(), "relaxed, playful, a little flirty");
+        assert_eq!(m(0.3, 0.8).delivery_hint(), "loud, unhinged and showing off");
+        assert_eq!(m(0.3, 0.55).delivery_hint(), "warm, cocky, a little clingy");
+        assert_eq!(m(0.0, 0.4).delivery_hint(), "lazy and dry, bored, fishing for attention");
+        assert_eq!(m(-0.3, 0.8).delivery_hint(), "sharp, bossy, quick to snap back");
+        assert_eq!(m(-0.3, 0.55).delivery_hint(), "subdued and guarded, less playful, softens when they are kind");
+        assert_eq!(m(-0.3, 0.2).delivery_hint(), "quiet, plain and gentle, few jokes");
     }
 }

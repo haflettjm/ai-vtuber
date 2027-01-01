@@ -19,7 +19,9 @@ test('normalizes real input channels and replies without duplicating assembled t
   assert.equal(all[2].platform, 'twitch');
   assert.equal(all[3].text, 'Hey!\nHow are you?');
   assert.deepEqual(store.messages('mumble').map(m => m.text), ['hello', 'Hey!\nHow are you?']);
-  assert.deepEqual(store.messages('typed').map(m => m.text), ['typed', 'Hey!\nHow are you?']);
+  assert.deepEqual(store.messages('typed').map(m => m.text), ['typed'], 'a reply goes with the turn it answers');
+  store.ingest(event('reply', { text: 'So quiet here.', proactive: true }));
+  assert.equal(store.messages('typed').at(-1).text, 'So quiet here.', 'what she says on her own is in every view');
   assert.deepEqual(store.messages('made-up'), []);
 });
 
@@ -84,4 +86,49 @@ test('captures nested avatar telemetry and diagnostics without inventing values'
   assert.equal(store.logs().length, 2, 'avatar events obey the shared bound');
   assert.deepEqual(store.logs()[1].metrics, {});
   assert.equal('warnings' in store.logs()[1], false);
+});
+
+const saved = (id, role, text, more = {}) => ({ id, session: 's', wall: 1700000000 + id, role, name: role === 'user' ? 'Sam' : '', channel: 'typed', to: role === 'nova' ? 'Sam' : null, text, lines: [{ emotion: '', text }], interrupted: false, ...more });
+
+test('joins the saved conversation to the live one without showing a message twice', async () => {
+  const { createHistory } = await import('../src/ui/history.js');
+  const store = createStudioEvents(), states = [];
+  let turns = [saved(1, 'user', 'Good evening'), saved(2, 'nova', 'Hey Sam!')], changes = 0;
+  const past = createHistory(store.past(() => changes++, s => states.push(s)), async () => ({ turns, next: null, newest: turns.at(-1)?.id ?? null, session: 's' }));
+  store.ingest(event('typed_text', { text: 'Tea or coffee?' }, 1700000003));
+  await past.sync();
+  assert.deepEqual(store.messages().map(m => m.text), ['Good evening', 'Hey Sam!', 'Tea or coffee?']);
+  assert.ok(changes > 0);
+  assert.deepEqual(states.at(-1), { busy: false, failed: '', more: false });
+  const key = store.messages().at(-1).key;
+
+  store.ingest(event('user_turn', { text: 'Tea or coffee?', speaker: { channel: 'typed' } }));
+  store.ingest(event('reply', { text: 'Tea.', turn_id: 4 }, 1700000004));
+  turns = [...turns, saved(3, 'user', 'Tea or coffee?'), saved(4, 'nova', 'Tea.')];
+  await past.sync();
+  await past.sync();
+  assert.deepEqual(store.messages().map(m => m.text), ['Good evening', 'Hey Sam!', 'Tea or coffee?', 'Tea.']);
+  assert.equal(store.messages()[2].key, key, 'a message keeps its key');
+  assert.equal(store.messages('mumble').length, 0);
+  assert.equal(store.messages('typed').length, 4);
+  assert.equal(store.ingest(event('reply', { text: 'Tea.', turn_id: 4 })).message, null, 'a reply that was already read is not added');
+
+  turns = [...turns, saved(5, 'nova', 'So quiet here.', { to: null })];
+  await past.sync();
+  assert.deepEqual(store.messages('mumble').map(m => m.text), ['So quiet here.'], 'what she said on her own is in every view');
+
+  turns = [saved(1, 'user', 'Fresh start')];
+  await past.sync();
+  assert.deepEqual(store.messages().map(m => m.text), ['Fresh start'], 'a forgotten conversation leaves the page');
+});
+
+test('keeps problems and unsaved messages when the saved conversation cannot be read', async () => {
+  const { createHistory } = await import('../src/ui/history.js');
+  const store = createStudioEvents(), states = [];
+  const past = createHistory(store.past(() => {}, s => states.push(s)), async () => { throw Object.assign(new Error('off'), { status: 503 }); });
+  store.ingest(event('typed_text', { text: 'hello' }));
+  store.ingest(event('llm_error', { stage: 'speaker', error: 'refused' }));
+  await past.sync();
+  assert.deepEqual(store.messages().map(m => m.source), ['typed', 'system']);
+  assert.deepEqual(states.at(-1), { busy: false, failed: '', more: false });
 });
