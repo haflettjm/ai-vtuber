@@ -96,6 +96,7 @@ struct Old { id: i64, text: String, distance: f64, about: Option<i64>, pinned: b
 /// Newest from the person themselves wins, then her owner, then whoever said it last.
 fn may_replace(old: &Old, heard_from: &str, first_hand: bool) -> bool {
     if old.pinned { return false; }
+    if old.heard_from.is_empty() && !heard_from.is_empty() { return false; }
     if heard_from.is_empty() || first_hand { return true; }
     !old.heard_from.is_empty() && !old.first_hand
 }

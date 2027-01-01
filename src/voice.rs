@@ -58,9 +58,9 @@ impl Default for VoiceConfig {
             stability: None,
             sample_rate: 24_000,
             sink: String::new(),
-            filler_after_ms: 1800,
-            filler_cooldown_s: 25.0,
-            speaker_timeout_s: 10,
+            filler_after_ms: 5000,
+            filler_cooldown_s: 45.0,
+            speaker_timeout_s: 18,
         }
     }
 }
@@ -460,13 +460,15 @@ pub struct VoicePreset {
 }
 
 /// The voices offered on the console. Any other id still works in the config.
-pub const VOICE_PRESETS: [VoicePreset; 5] = [
+pub const VOICE_PRESETS: [VoicePreset; 6] = [
     VoicePreset { key: "sakura", label: "Sakura", voice_id: "Mre81FT5WrNgC4rax2Lu" },
     VoicePreset { key: "nya", label: "Nya", voice_id: "himC1tMkC8kwMzzibjH2" },
     VoicePreset { key: "chloe", label: "Chloe", voice_id: "1RgOAZT1cscKjTFOVVW6" },
     VoicePreset { key: "emma", label: "Emma", voice_id: "khRJR4biCazcMtaSblGC" },
     // A cloned voice.
     VoicePreset { key: "swavkey", label: "Swavkey", voice_id: "S29Yy3PosGjTwEfhnQXd" },
+    // Bare clone of the same three source clips, no description or labels.
+    VoicePreset { key: "nova", label: "Nova", voice_id: "ramSMydsPZbTWLt5NKXy" },
 ];
 
 /// The id for a preset name or id. Any other text must look like an id, 10 to 40 letters and
@@ -497,6 +499,8 @@ pub fn current_voice_id_in(path: &std::path::Path) -> Option<String> {
 /// when there is a `voice_id` line; otherwise the file is written anew and loses its comments.
 /// Fails for an unknown voice or a file without `[voice]`.
 pub fn set_voice_id_in_file(path: &std::path::Path, voice_or_key: &str) -> Result<String> {
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let resolved = resolve_voice_id(voice_or_key)
         .ok_or_else(|| anyhow!("unknown voice preset or invalid voice id: {voice_or_key}"))?;
     let text = std::fs::read_to_string(path)?;
@@ -810,7 +814,8 @@ impl ElevenLabsTts {
         let Some(a) = aln else { return };
         // Some streams restart timestamps at each chunk, others use line-relative time.
         let first = a.character_start_times_seconds.first().or(a.character_end_times_seconds.first());
-        let base = if first.is_some_and(|&t| t + 0.001 < offset && t < offset / 2.0) { offset } else { 0.0 };
+        let last_seen = dst.last().map_or(0.0, |&(_, t)| t);
+        let base = if !dst.is_empty() && first.is_some_and(|&t| t < last_seen) { offset } else { 0.0 };
         for (i, (ch, end)) in a.characters.into_iter().zip(a.character_end_times_seconds).enumerate() {
             let last = dst.last().map_or(0.0, |&(_, t)| t);
             // Pieces can overlap in time. The letter was still said, so it stays in the text.
@@ -1178,6 +1183,12 @@ mod tests {
         tts.prepare(Some(&next));
         tts.prepare(None);
         assert!(tts.ahead.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn nova_preset_resolves() {
+        assert_eq!(resolve_voice_id("nova").as_deref(), Some("ramSMydsPZbTWLt5NKXy"));
+        assert!(VOICE_PRESETS.iter().any(|p| p.key == "nova"));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 // Beginnings of API keys. Compared with capitals, anywhere in the text.
 const SECRET_PREFIXES: &[&str] = &[
     "sk_",
+    "sk-",
     "ghp_",
     "gho_",
     "ghs_",

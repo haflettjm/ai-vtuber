@@ -37,7 +37,7 @@
     body_move: d => ['actions', 'Move', plain(d.emote), { 'Thought of': d.thought_of_s != null && `${secs(d.thought_of_s)} before` }],
     llm_error: d => ['problems', 'Model failed', str(d.error || d.message), {}],
     error: d => ['problems', 'Error', str(d.error || d.message), { 'Where': d.where }],
-    model_call: d => [d.end === 'failed' ? 'problems' : 'models', `Model call: ${str(d.job).toLowerCase()}`, d.end === 'failed' ? str(d.error) : `${d.end === 'stopped' ? 'Stopped. ' : ''}${str(d.answer).replace(/^\s*<think>[\s\S]*?(<\/think>|$)/, '').trim() || 'No words came back.'}`,
+    model_call: d => [d.end === 'failed' ? 'problems' : 'models', `Model call: ${str(d.job).toLowerCase()}`, d.end === 'failed' ? str(d.error) : `${d.end === 'stopped' ? 'Stopped. ' : ''}${splitAnswer(d).answer || 'No words came back.'}`,
       { 'Model': d.model, 'Time': [secs(d.secs), d.first_s != null && `first words after ${secs(d.first_s)}`].filter(Boolean).join(', '), 'Tokens': d.prompt_tokens || d.completion_tokens ? `${d.prompt_tokens} sent, ${d.completion_tokens} back` : '' }],
   };
 
@@ -50,8 +50,11 @@
 
   /** Thoughts can come inside the answer or beside it. */
   function splitAnswer(d) {
-    const inside = /^\s*<think>([\s\S]*?)(?:<\/think>|$)/.exec(str(d.answer));
-    return { reasoning: [str(d.reasoning), inside ? inside[1] : ''].map(s => s.trim()).filter(Boolean).join('\n\n'), answer: (inside ? str(d.answer).slice(inside[0].length) : str(d.answer)).trim() };
+    const raw = str(d.answer);
+    const closed = /^\s*(?:<think>)?([\s\S]*?)<\/think>/.exec(raw);
+    const unclosed = closed ? null : /^\s*<think>([\s\S]*)$/.exec(raw);
+    const inside = closed || unclosed;
+    return { reasoning: [str(d.reasoning), inside ? inside[1] : ''].map(s => s.trim()).filter(Boolean).join('\n\n'), answer: (inside ? raw.slice(inside[0].length) : raw).trim() };
   }
 
   const api = { describe, splitAnswer };
@@ -60,7 +63,7 @@
   const KEEP = 600;
   const box = document.getElementById('thoughts'), rows = document.getElementById('thought-rows'), note = document.getElementById('thought-note');
   const tabs = [...box.querySelectorAll('[data-group]')];
-  let last = 0, group = 'all', busy = false;
+  let last = 0, boot = null, group = 'all', busy = false;
   const make = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
   const block = (title, text, open) => { const d = make('details', 'block'); d.open = !!open; d.append(make('summary', '', title), make('pre', '', text)); return d; };
 
@@ -75,6 +78,7 @@
     if (row.dataset.filled) return;
     row.dataset.filled = '1';
     const body = row.querySelector('.inside');
+    body.replaceChildren();
     const dl = make('dl');
     for (const [k, v] of seen.fields) { const dd = make('dd'); if (Array.isArray(v)) for (const line of v) dd.append(make('p', '', line)); else dd.textContent = v; dl.append(make('dt', '', k), dd); }
     body.append(dl);
@@ -94,7 +98,7 @@
       const copy = make('button', '', 'Copy all'); copy.type = 'button';
       copy.addEventListener('click', async () => { try { await navigator.clipboard.writeText(JSON.stringify(d, null, 2)); copy.textContent = 'Copied'; } catch { copy.textContent = 'Could not copy'; } setTimeout(() => { copy.textContent = 'Copy all'; }, 2000); });
       body.append(all, copy); wait.remove();
-    } catch { wait.textContent = 'Could not load the full text. Close this row and open it again.'; delete row.dataset.filled; row.addEventListener('toggle', () => body.replaceChildren(), { once: true }); }
+    } catch { wait.textContent = 'Could not load the full text. Close this row and open it again.'; delete row.dataset.filled; }
   }
 
   function add(entry) {
@@ -115,7 +119,15 @@
       const r = await fetch(`/thoughts?after=${last}`);
       if (!r.ok) throw new Error();
       const got = await r.json();
-      if (got.last < last) rows.replaceChildren(); // Nova was restarted.
+      if ((boot != null && got.boot != null && got.boot !== boot) || got.last < last) {
+        rows.replaceChildren();
+        last = 0;
+        boot = got.boot ?? null;
+        busy = false;
+        void sync();
+        return;
+      }
+      if (got.boot != null) boot = got.boot;
       last = got.last;
       for (const e of got.entries) add(e);
       while (rows.children.length > KEEP) rows.lastElementChild.remove();

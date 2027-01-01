@@ -11,25 +11,32 @@ pub async fn run(path: &Path, mut rx: Receiver<Event>) -> Result<()> {
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
-    let mut f = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await?;
+    let file = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await?;
+    let mut f = tokio::io::BufWriter::new(file);
     loop {
         match rx.recv().await {
             Ok(e) => {
                 let mut line = serde_json::to_string(&e)?;
                 line.push('\n');
                 f.write_all(line.as_bytes()).await?;
-                f.flush().await?;
+                if e.kind != crate::events::SPEECH_VISEME {
+                    f.flush().await?;
+                }
                 if e.kind == SESSION_END {
                     break;
                 }
             }
             Err(RecvError::Lagged(n)) => {
-                let warn = format!("{{\"type\":\"log_lagged\",\"data\":{{\"missed\":{n}}}}}\n");
-                f.write_all(warn.as_bytes()).await?;
+                let warn = Event::new("log_lagged", serde_json::json!({ "missed": n }));
+                let mut line = serde_json::to_string(&warn)?;
+                line.push('\n');
+                f.write_all(line.as_bytes()).await?;
+                f.flush().await?;
             }
             Err(RecvError::Closed) => break,
         }
     }
+    let _ = f.flush().await;
     Ok(())
 }
 

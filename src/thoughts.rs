@@ -38,6 +38,9 @@ struct Log {
 }
 
 static LOG: Mutex<Log> = Mutex::new(Log { last: 0, entries: VecDeque::new() });
+static BOOT: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
+});
 
 impl Log {
     fn push(&mut self, kind: &str, wall: f64, data: Value) {
@@ -61,12 +64,18 @@ impl Log {
             if e.kind == CALL && let Some(d) = data.as_object_mut() {
                 d.remove("sent");
                 d.remove("reasoning");
-                let answer: String = e.data["answer"].as_str().unwrap_or_default().chars().take(300).collect();
+                let raw = e.data["answer"].as_str().unwrap_or_default();
+                let stripped = crate::llm::strip_think_and_fences(raw);
+                let answer: String = stripped.chars().take(300).collect();
                 d.insert("answer".into(), json!(answer));
+                if let Some(err) = e.data["error"].as_str() {
+                    let short: String = err.chars().take(300).collect();
+                    d.insert("error".into(), json!(short));
+                }
             }
             json!({"id": e.id, "wall": e.wall, "kind": e.kind, "data": data})
         }).collect();
-        json!({"last": self.last, "entries": list})
+        json!({"boot": *BOOT, "last": self.last, "entries": list})
     }
 
     fn one(&self, id: u64) -> Option<Value> {

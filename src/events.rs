@@ -103,8 +103,10 @@ pub struct Event {
     /// What belongs to it; the fields depend on `kind`.
     pub data: Value,
     /// Seconds on the clock of [`now`] (for latency).
+    #[serde(default)]
     pub t: f64,
     /// Unix time (for humans and logs).
+    #[serde(default)]
     pub wall: f64,
 }
 

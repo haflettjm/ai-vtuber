@@ -43,8 +43,9 @@ pub(super) fn routes() -> Router<AppState> {
 /// that points its own name at 127.0.0.1 is refused.
 pub(super) fn from_here(headers: &HeaderMap) -> Result<(), Response> {
     let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or_default();
-    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
-    if matches!(name, "127.0.0.1" | "localhost" | "[::1]") { Ok(()) } else { Err(err_resp(StatusCode::FORBIDDEN, "open this page through 127.0.0.1")) }
+    let ok = host.strip_prefix("[::1]").is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        || matches!(host.rsplit_once(':').map_or(host, |(name, _)| name), "127.0.0.1" | "localhost");
+    if ok { Ok(()) } else { Err(err_resp(StatusCode::FORBIDDEN, "open this page through 127.0.0.1")) }
 }
 
 /// Her brain and memory for a request. With `change`, the `x-vtuber` header is required too.

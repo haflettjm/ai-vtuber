@@ -108,11 +108,21 @@ impl SpeakerTag {
     /// Someone in the chat of a stream. The platform is part of the id, so equal names on two
     /// platforms stay two people.
     pub fn chat_viewer(author: &str, platform: &str) -> Self {
-        let clean_author = if author.trim().is_empty() { "viewer" } else { author.trim() };
-        let clean_plat = if platform.trim().is_empty() { "chat" } else { platform.trim() };
+        let sanitize = |raw: &str, fallback: &str, max: usize| -> String {
+            let cleaned: String = raw
+                .chars()
+                .filter(|c| !c.is_control() && !matches!(c, '#' | '<' | '>' | '[' | ']'))
+                .collect();
+            let one_line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            let cut: String = one_line.chars().take(max).collect();
+            let cut = cut.trim();
+            if cut.is_empty() { fallback.to_string() } else { cut.to_string() }
+        };
+        let clean_author = sanitize(author, "viewer", 48);
+        let clean_plat = sanitize(platform, "chat", 24);
         Self {
-            id: format!("{clean_plat}:{}", slug(clean_author)),
-            name: clean_author.to_string(),
+            id: format!("{clean_plat}:{}", slug(&clean_author)),
+            name: clean_author,
             role: "chat_viewer".into(),
             channel: "stream_chat".into(),
             trusted: false,
