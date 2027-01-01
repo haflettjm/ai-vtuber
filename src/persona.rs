@@ -99,14 +99,31 @@ impl SkillFolders {
     /// Both folders. An empty `own` means that she has none.
     pub fn new(built_in: impl Into<PathBuf>, own: impl Into<PathBuf>) -> Self { Self { built_in: built_in.into(), own: own.into() } }
 
-    /// The skill files in one folder. In her own folder a link is not followed, as nothing there
-    /// may lead to another file.
+    /// The skill files in one folder: both flat `<name>.md` files and portable `<name>/SKILL.md`
+    /// directories. In her own folder symlinks are never followed.
     fn paths(&self, own: bool) -> Vec<PathBuf> {
         let dir = if own { &self.own } else { &self.built_in };
-        if dir.as_os_str().is_empty() || (own && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink())) { return vec![]; }
-        let mut out: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten()
-            .filter(|f| !own || f.file_type().is_ok_and(|t| t.is_file()))
-            .map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+        if dir.as_os_str().is_empty() || (own && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink())) {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = f.path();
+            let ft = f.file_type();
+            let is_dir = ft.as_ref().is_ok_and(|t| t.is_dir());
+            let is_file = ft.as_ref().is_ok_and(|t| t.is_file());
+            if (!own || is_file) && p.extension().is_some_and(|x| x == "md") {
+                out.push(p);
+            } else if is_dir {
+                let skill_md = p.join("SKILL.md");
+                let safe = !own
+                    || (std::fs::symlink_metadata(&p).is_ok_and(|m| !m.is_symlink())
+                        && std::fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file() && !m.is_symlink()));
+                if safe && skill_md.is_file() {
+                    out.push(skill_md);
+                }
+            }
+        }
         out.sort();
         out
     }
@@ -125,7 +142,12 @@ impl SkillFolders {
         let mut out = BTreeMap::new();
         for own in [false, true] {
             for p in self.paths(own) {
-                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let name = if p.file_name().is_some_and(|n| n == "SKILL.md") {
+                    let parent = p.parent().and_then(|d| d.file_name()).unwrap_or_default().to_string_lossy();
+                    format!("{parent}.md")
+                } else {
+                    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+                };
                 match std::fs::read_to_string(&p) {
                     Ok(t) if !own || crate::moves::know::usable(&name, &t) => { out.insert(name, t); }
                     Ok(_) => eprintln!("{} is not a skill file, so it is left out", p.display()),
@@ -187,8 +209,35 @@ impl Skills {
 
     /// Always-on skills, plus the best `max` matches with similarity >= `min_similarity`.
     pub fn select(&self, turn_emb: &[f32], max: usize, min_similarity: f32) -> Vec<(&Skill, f32)> {
+        self.select_with_momentum(turn_emb, max, min_similarity, &[])
+    }
+
+    /// Always-on skills, plus the best `max` matches giving a small continuation bonus (+0.08)
+    /// to skills active in the previous 2 turns so short follow-ups keep their topic skill.
+    pub fn select_with_momentum(
+        &self,
+        turn_emb: &[f32],
+        max: usize,
+        min_similarity: f32,
+        recent_active: &[String],
+    ) -> Vec<(&Skill, f32)> {
         let mut out: Vec<_> = self.list.iter().filter(|s| s.always).map(|s| (s, 1.0)).collect();
-        out.extend(self.score_all(turn_emb).into_iter().filter(|(_, sim)| *sim >= min_similarity).take(max));
+        let floor = (min_similarity - 0.08).max(0.58);
+        let mut scored: Vec<(&Skill, f32, f32)> = self
+            .score_all(turn_emb)
+            .into_iter()
+            .map(|(s, sim)| {
+                let active = recent_active.iter().any(|n| n == &s.name);
+                let rank = if active { sim + 0.08 } else { sim };
+                (s, sim, rank)
+            })
+            .filter(|(s, sim, _)| {
+                let active = recent_active.iter().any(|n| n == &s.name);
+                if active { *sim >= floor } else { *sim >= min_similarity }
+            })
+            .collect();
+        scored.sort_by(|a, b| b.2.total_cmp(&a.2));
+        out.extend(scored.into_iter().take(max).map(|(s, sim, _)| (s, sim)));
         out
     }
 }

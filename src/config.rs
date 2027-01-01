@@ -184,6 +184,7 @@ pub struct Config {
     /// Read leniently: a mistake here switches learning off, it does not keep Nova from starting.
     #[serde(deserialize_with = "crate::evolve::lenient")]
     pub evolve: crate::evolve::EvolveConfig,
+    pub pi: crate::pi_harness::PiConfig,
 }
 
 /// Reads the config. A missing file gives the defaults; a broken one is an error that names it.

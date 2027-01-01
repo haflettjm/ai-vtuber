@@ -13,9 +13,9 @@ use anyhow::Result;
 /// Skills that are always on are paid for in every turn, so they get less room.
 const ALWAYS_CHARS: usize = 800;
 /// The limits of a skill that is used only when it fits.
-const SKILL_CHARS: usize = 1600;
+const SKILL_CHARS: usize = 2400;
 /// One edit adds at most this much.
-const GROWTH_CHARS: usize = 400;
+const GROWTH_CHARS: usize = 800;
 /// No new skill is added beyond this many files.
 const MAX_FILES: usize = 16;
 

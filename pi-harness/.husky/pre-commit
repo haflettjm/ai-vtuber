@@ -1,0 +1,23 @@
+#!/bin/sh
+
+node scripts/check-lockfile-commit.mjs || exit 1
+
+# The check formats files in place. Which staged files it may stage again is noted before it runs, and they are staged
+# again before its result counts: a check failing elsewhere must not leave a formatted file staged whole looking partly
+# staged at the next try (scripts/pre-commit-stage.mjs says the rules). The staged text of a partly staged file is
+# checked with Biome directly, since the check sees only its working copy.
+node scripts/pre-commit-stage.mjs record || exit 1
+
+# Run the check script (formatting, linting and type checking of packages/* and apps/roam, the browser smoke check)
+echo "Running formatting, linting, and type checking..."
+npm run check
+CHECK=$?
+
+node scripts/pre-commit-stage.mjs restage || exit 1
+
+if [ $CHECK -ne 0 ]; then
+  echo "❌ Checks failed. Please fix the errors before committing."
+  exit 1
+fi
+
+echo "✅ All pre-commit checks passed!"

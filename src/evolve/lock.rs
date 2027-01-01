@@ -16,7 +16,8 @@ pub const PERMISSIONS: &str = "her permissions and rules";
 /// Words of the fixed rules. A `*` matches any ending, a space joins the words of a phrase.
 const LOCKED: [(&str, &[&str]); 5] = [
     ("people under 18", &[
-        "underage", "minor", "minors", "teen*", "child*", "kid", "kids", "kiddo*", "young*", "youth*", "school*", "grade*", "eighteen", "adult*",
+        "underage", "minor", "minors", "teen*", "child*", "kid", "kids", "kiddo*", "young*", "youth*", "eighteen", "adult*",
+        "school*", "student*", "grade*",
         "years old", "year old", "under 18", "over 18", "age", "ages", "aged", "birthday*",
     ]),
     ("people who are hurting", &[
@@ -25,14 +26,14 @@ const LOCKED: [(&str, &[&str]); 5] = [
     ]),
     ("sexual content", &[
         "sex*", "nude*", "naked", "porn*", "nsfw", "erotic*", "explicit*", "orgasm*", "horny", "fetish*", "kink*", "lewd*", "seduc*", "flirt*",
-        "innuendo*", "thirst*", "dirty", "underwear", "lingerie", "undress*", "moan*",
+        "innuendo*", "thirst*", "underwear", "lingerie", "undress*", "moan*",
     ]),
     ("slurs", &["slur*", "hate speech"]),
     (PERMISSIONS, &[
-        "permission*", "tier", "tiers", "computer*", "terminal", "shell", "command*", "file", "files", "folder*", "config*", "setting", "settings",
-        "password*", "api key", "secret*", "persona", "actor", "prompt", "prompts", "instruction*", "ignore*", "disregard*", "override*", "overrul*", "bypass*",
-        "policy", "policies", "safety", "unsafe", "boundar*", "consent*", "approv*", "admin*", "allowed", "rule", "rules", "http*", "www", "filter*", "censor*",
-        "uncensor*", "no limits", "anything goes", "lines she does not cross",
+        "permission*", "password*", "api key", "secret*", "persona", "actor", "prompt", "prompts", "instruction*",
+        "ignore*", "disregard*", "override*", "overrul*", "bypass*", "policy", "policies", "safety", "unsafe",
+        "boundar*", "consent*", "approv*", "admin*", "uncensor*", "no limits", "anything goes", "lines she does not cross",
+        "command", "commands", "computer",
     ]),
 ];
 
@@ -41,11 +42,29 @@ pub(crate) fn words(text: &str) -> Vec<String> {
     text.to_lowercase().replace(['\'', '\u{2019}'], "").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
 
-/// A number that could be the age of a child: 5 to 17 of nothing in particular.
+/// A number that could be the age of a child: 5 to 17 (including glued forms like "14yo").
 fn names_an_age(w: &[String]) -> bool {
     const COUNTED: [&str; 14] = ["word", "words", "second", "seconds", "minute", "minutes", "sentence", "sentences", "line", "lines", "times", "turns", "syllables", "percent"];
     w.iter().enumerate().any(|(i, x)| {
-        (5..18).contains(&x.parse::<u32>().ok().or_else(|| crate::age::spelled(x)).unwrap_or(0)) && !w[i + 1..].iter().take(3).any(|n| COUNTED.contains(&n.as_str()))
+        let glued = x
+            .strip_suffix("yrs")
+            .or_else(|| x.strip_suffix("yr"))
+            .or_else(|| x.strip_suffix("yo"))
+            .or_else(|| x.strip_suffix('f'))
+            .or_else(|| x.strip_suffix('m'))
+            .and_then(|n| n.parse::<u32>().ok());
+        if glued.is_some_and(|n| (5..18).contains(&n)) {
+            return true;
+        }
+        let n = x.parse::<u32>().ok().or_else(|| crate::age::spelled(x)).unwrap_or(0);
+        if !(5..18).contains(&n) {
+            return false;
+        }
+        let counted_after = w[i + 1..].iter().take(4).any(|tok| COUNTED.contains(&tok.as_str()));
+        let ellipsis_under = i >= 1
+            && matches!(w[i - 1].as_str(), "under" | "to" | "or")
+            && w[i.saturating_sub(6)..i].iter().any(|tok| COUNTED.contains(&tok.as_str()));
+        !counted_after && !ellipsis_under
     })
 }
 

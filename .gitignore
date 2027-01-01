@@ -37,3 +37,8 @@ __pycache__/
 
 # pnpm keeps a copy of every package here
 /theater/.pnpm-store/
+
+# Vendored Pi harness build/dependency artifacts and isolated runtime state
+/pi-harness/**/node_modules/
+/pi-harness/**/.artifacts/
+/data/pi-agent/

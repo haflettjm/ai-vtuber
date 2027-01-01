@@ -33,6 +33,7 @@ pub const VOICE: &str = "Voice";
 pub const SAMPLES: &str = "Voice samples";
 pub const HEARING: &str = "Hearing";
 pub const SIGN_IN: &str = "Sign-in check";
+pub const AGENT: &str = "Agent harness";
 /// The job of a call that was given none.
 const OTHER: &str = "Other";
 /// The host of a model that runs inside this program.
