@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { UIMessage } from 'ai';
-import { IconMicrophone, IconMicrophoneOff, IconVideo, IconVideoOff, IconVolume, IconVolumeOff } from '@tabler/icons-react';
+import { IconDeviceDesktop, IconMicrophone, IconMicrophoneOff, IconVideo, IconVideoOff, IconVolume, IconVolumeOff } from '@tabler/icons-react';
 import { ConversationView } from './ConversationView';
 import { PerformanceView, type PerformanceEntry } from './PerformanceView';
 import { createStudioEvents } from '../../src/ui/studio-events.js';
@@ -15,6 +15,7 @@ type Route = 'local' | 'mumble' | 'discord';
 type Mutes = Partial<Record<`${Route}_input` | `${Route}_output` | 'deafened', boolean>>;
 /** Her camera in a call, as /integrations/mumble tells it. Null without a call that can show it. */
 type Video = { on: boolean; state: 'off' | 'starting' | 'live'; message: string } | null;
+type DesktopState = { running: boolean; mode: string; pid?: number | null; binary_ready?: boolean; display?: boolean } | null;
 type Past = { busy: boolean; failed: string; more: boolean };
 type Message = { key: number; role: 'user' | 'assistant' | 'system'; eventType: string; source: string; author: string | null; text: string; stage?: string | null; wall: number | null };
 const filters = [['all', 'All'], ['mic', 'Local mic'], ['typed', 'Typed'], ['mumble', 'Mumble'], ['discord', 'Discord'], ['chat', 'TikTok and chat'], ['unknown', 'Other']] as const;
@@ -86,6 +87,9 @@ function App() {
   const [video, setVideo] = useState<Video>(null);
   const videoChanging = useRef(false);
   const [videoBusy, setVideoBusy] = useState(false);
+  const [desktop, setDesktop] = useState<DesktopState>(null);
+  const desktopChanging = useRef(false);
+  const [desktopBusy, setDesktopBusy] = useState(false);
 
   async function refreshMutes() {
     try { const r = await fetch('/mutes'); if (!r.ok) throw new Error('Mute state unavailable'); const now = await r.json(); if (!changing.current) setMutes(now); }
@@ -102,14 +106,20 @@ function App() {
   async function refreshStatus() {
     try { const r = await fetch('/status'); if (r.ok) setWrong(trouble(await r.json())); } catch { /* The lost connection has its own message. */ }
   }
+  async function refreshDesktop() {
+    try {
+      const r = await fetch('/avatar/desktop');
+      if (r.ok && !desktopChanging.current) setDesktop(await r.json());
+    } catch { /* Keep last state until Nova answers. */ }
+  }
   useEffect(() => {
-    void refreshMutes(); void refreshStatus(); void history.sync();
-    const timer = window.setInterval(() => void refreshMutes(), 3000);
+    void refreshMutes(); void refreshStatus(); void refreshDesktop(); void history.sync();
+    const timer = window.setInterval(() => { void refreshMutes(); void refreshDesktop(); }, 3000);
     const slowTimer = window.setInterval(() => void refreshStatus(), 10000);
-    const onFocus = () => void refreshMutes();
+    const onFocus = () => { void refreshMutes(); void refreshDesktop(); };
     window.addEventListener('focus', onFocus);
     const stream = new EventSource('/events');
-    stream.onopen = () => { activityState.current = { listening: false, thinking: false, speaking: false }; setConnected(true); setLost(false); setError(''); setThinking(false); setActivity('Idle'); void refreshMutes(); void refreshStatus(); void history.sync(); };
+    stream.onopen = () => { activityState.current = { listening: false, thinking: false, speaking: false }; setConnected(true); setLost(false); setError(''); setThinking(false); setActivity('Idle'); void refreshMutes(); void refreshStatus(); void refreshDesktop(); void history.sync(); };
     stream.onerror = () => { activityState.current = { listening: false, thinking: false, speaking: false }; setConnected(false); setLost(true); setThinking(false); setActivity('Disconnected'); };
     stream.onmessage = ({ data }) => {
       try {
@@ -209,6 +219,18 @@ function App() {
     catch (reason) { setError(`Could not change the video. ${(reason as Error).message}`); }
     finally { videoChanging.current = false; setVideoBusy(false); }
   }
+  async function toggleDesktop() {
+    if (desktopChanging.current) return;
+    desktopChanging.current = true; setDesktopBusy(true);
+    try {
+      setDesktop(await (await post('/avatar/desktop', { on: !desktop?.running })).json());
+      setError('');
+    } catch (reason) {
+      setError(`Could not toggle desktop avatar. ${(reason as Error).message}`);
+    } finally {
+      desktopChanging.current = false; setDesktopBusy(false);
+    }
+  }
   async function interrupt() {
     try { await post('/interrupt'); setError(''); } catch (reason) { setError(`Could not interrupt. ${(reason as Error).message}`); }
   }
@@ -257,6 +279,9 @@ function App() {
             <button className={video?.on ? 'control on' : 'control'} disabled={!video || lost || videoBusy} aria-pressed={!!video?.on} aria-label="Show Nova on video" title={!video ? 'Video works while she is in a Mumble call' : video.state === 'starting' ? 'Video is starting' : video.on ? 'Video on · Mumble call' : `Video off · Mumble call${video.message ? ` · ${video.message}` : ''}`} onClick={() => void toggleVideo()}>
               {video?.on ? <IconVideo className="ui-icon" aria-hidden="true" size={17} /> : <IconVideoOff className="ui-icon" aria-hidden="true" size={17} />}<span>{video?.state === 'starting' ? 'Starting' : 'Video'}</span>
             </button>
+            <button className={desktop?.running ? 'control on' : 'control'} disabled={lost || desktopBusy} aria-pressed={!!desktop?.running} aria-label="Spawn desktop avatar" title={desktop?.running ? 'Nova is on your desktop (click to close)' : desktop?.display === false ? 'No desktop display available to backend; run ./desktop-app/project-nova on host' : 'Spawn Nova on your desktop'} onClick={() => void toggleDesktop()}>
+              <IconDeviceDesktop className="ui-icon" aria-hidden="true" size={17} /><span>{desktopBusy ? 'Starting' : 'Desktop'}</span>
+            </button>
             <button className="control interrupt" aria-label="Stop Nova" title="Interrupt Nova" onClick={() => void interrupt()}><span className="stop-glyph" aria-hidden="true">■</span><span>Stop</span></button>
           </>}
           {view === 'controls' && <a className="control console-link" href="/console" target="_blank" rel="noreferrer">Full page <span aria-hidden="true">↗</span></a>}
@@ -273,6 +298,7 @@ function App() {
           <div ref={profileSlot} className="orbit" role="img" aria-label="Live selected avatar preview" />
           <div className="companion-actions">
             <span className="companion-route">{routeKnown ? places[route] : 'Checking input'}</span>
+            <button type="button" className="primary-link" disabled={lost || desktopBusy} onClick={() => void toggleDesktop()}>{desktop?.running ? 'Hide desktop' : 'Spawn desktop'}</button>
             <button type="button" className="primary-link" onClick={() => open('avatar')}>Avatar <span aria-hidden="true">↗</span></button>
           </div>
         </aside>

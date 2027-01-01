@@ -55,6 +55,10 @@ Files for these pages:
 |---|---|---|
 | POST | `/say` | Type to her as the owner. `text`, cut at 2000 characters |
 | POST | `/chat` | A message from live chat, as a stranger. `text` (500), `author` (64), `platform` (32) |
+| POST | `/stream/event` | Normalized TikTok LIVE / Twitch event (`chat`, `gift`, `raid`, `sub`, `follow`, `likes`, `battle_start`, `battle_score`, `battle_powerup`, `battle_challenge`, `battle_end`) |
+| GET | `/stream/battle` | Live TikTok PK battle state, clock, scores, powerups and Top 3 MVPs |
+| GET | `/pi/status` | Embedded retooled Pi harness status, entry path, Node binary and web search availability |
+| POST | `/pi/task` | Run a trusted owner task via the embedded Pi RPC harness (`prompt`, optional `label` and `model`) |
 | POST | `/interrupt` | Stop the reply she is giving |
 | GET | `/conversation` | Saved turns of all sessions. `before` (an id) and `limit` (50, at most 200) |
 | GET | `/situation` | The kind of talk, chosen and worked out |
@@ -69,6 +73,8 @@ Files for these pages:
 | GET | `/events` | Live stream (SSE) of every event, plus a `meter` event ten times a second |
 | GET | `/status` | Whether brain and voice are ready |
 | GET | `/perf` | Load of processor, memory and graphics card |
+| GET | `/telemetry` | Rolling 5m and session p50/p95/p99 histograms, bus counters, gauges, machine stats and recent traces |
+| GET | `/telemetry/traces/{trace_id}` | Full span list for one turn or Pi harness trace |
 | GET | `/thoughts?after=ID` | Her steps and model calls newer than `after`, oldest first. Model calls come without their long texts |
 | GET | `/thoughts/{id}` | One of them in full: what was sent to the model, its reasoning and its answer |
 | GET | `/usage` | Tokens, sound and cost per model. `day_start`: the reader's midnight, in Unix seconds |
@@ -129,6 +135,8 @@ The stage page uses these.
 | GET | `/avatar/voice` | Live stream (SSE) for the stage: her sound, moves and the look |
 | GET | `/avatar/animations` | The clips |
 | GET | `/avatar/animations/{name}` | One clip |
+| GET | `/avatar/desktop` | Desktop companion status (`running`, `mode`, `pid`, `binary_ready`, `display`) |
+| POST | `/avatar/desktop` | Spawn or close the desktop companion window (`on`: optional bool, defaults to toggle) |
 
 Moves made from a description. A stage page has to be open to finish one.
 

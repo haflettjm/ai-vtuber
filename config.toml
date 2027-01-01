@@ -76,13 +76,13 @@ recent_turns = 12          # chat history sent each turn
 k_facts = 6                # remembered facts retrieved per turn
 k_past_turns = 2           # lines from earlier sessions retrieved per turn
 max_memory_distance = 0.38 # cosine distance cut-off (tight so unrelated past turns stay out)
-max_skills = 2
-min_skill_similarity = 0.72  # measured: real matches 0.75-1.0, small talk up to 0.69
+max_skills = 3
+min_skill_similarity = 0.68  # slightly looser so follow-ups and topic skills land naturally
 fact_merge_distance = 0.08 # a new fact this close to an old one replaces it
 thinker_effort = "off"     # disable reasoning on single-GPU local llama-server so Thinker never starves Speaker
 proactive = true           # may bring something up by herself after a silence; how often is in [brain.talk]
-idle_s = 25                # silence before she brings something up, with one person or in a quiet call
-proactive_cooldown_s = 90  # minimum gap between things it says on its own
+idle_s = 15                # silence before she brings something up, with one person or in a quiet call
+proactive_cooldown_s = 45  # minimum gap between things it says on its own
 summarize_every_turns = 16 # turns between automatic episode summaries
 story_max_chars = 3600     # story of earlier talks in every prompt (about 900 tokens at most); older parts are compacted
 memory_half_life_days = 30 # an unused memory counts half as fresh after this long; it is never deleted by itself
@@ -94,17 +94,17 @@ avoid_repeats = true       # leave out a sentence that says one of her recent li
 remember_lines = 60        # her own lines that count as recent, also from earlier sessions
 min_topics = 4             # with fewer topics left, she thinks of new ones in the background
 topic_rest_days = 14       # a topic she brought up stays away this long
-unanswered = 2             # times in a row she brings something up without an answer, each after twice the wait
-stream_unanswered = 6      # the same on a livestream
-stream_idle_s = 12         # silence and pause between her topics on a livestream
-stream_gap_s = 30
-busy_voices = 2            # from this many people talking within busy_window_s she leaves the room to them
+unanswered = 3             # times in a row she brings something up without an answer, each after twice the wait
+stream_unanswered = 8      # the same on a livestream
+stream_idle_s = 8          # silence and pause between her topics on a livestream
+stream_gap_s = 20
+busy_voices = 3            # from this many people talking within busy_window_s she leaves the room to them
 busy_window_s = 90
-busy_idle_s = 75           # silence and pause that then apply
-busy_gap_s = 300
+busy_idle_s = 35           # silence and pause that then apply
+busy_gap_s = 90
 hush_min = 10              # told to be quiet, she brings nothing up for this long; she still answers
 curious = true             # get to know new people, ask people she knows how they are
-max_questions = 4          # things she asks one new person of her own accord in one session
+max_questions = 6          # things she asks one new person of her own accord in one session
 stale_after_s = 4          # a finished reply that waited this long while people talked on is not said
 
 [mood]
@@ -140,18 +140,20 @@ idle_sway = 1.0
 enabled = true
 backend = "elevenlabs"
 api_key_env = "ELEVENLABS_API_KEY"
-# Hot-swappable while listen is running (./scripts/swap-voice.sh [emma|chloe|sakura|nya|list])
+# Hot-swappable while listen is running (./scripts/swap-voice.sh [emma|chloe|sakura|nya|swavkey|nova|list])
 # emma   = khRJR4biCazcMtaSblGC (Emma - Natural UGC Storyteller)
 # chloe  = 1RgOAZT1cscKjTFOVVW6 (Chloe - Bright, Relatable)
 # sakura = Mre81FT5WrNgC4rax2Lu (Sakura - Clear, Warm, Japanese, narrator)
-# nya    = himC1tMkC8kwMzzibjH2 (Nya - Warm, Smooth)
+# nya     = himC1tMkC8kwMzzibjH2 (Nya - Warm, Smooth)
+# swavkey = S29Yy3PosGjTwEfhnQXd (Swavkey - cloned)
+# nova    = ramSMydsPZbTWLt5NKXy (Nova - bare clone)
 voice_id = "1RgOAZT1cscKjTFOVVW6"
 model_id = "eleven_v4_turbo"
 sample_rate = 24000
 sink = ""
-filler_after_ms = 2600
+filler_after_ms = 5000
 filler_cooldown_s = 45.0
-speaker_timeout_s = 10
+speaker_timeout_s = 18
 
 [operator]
 enabled = true
@@ -167,8 +169,8 @@ addressed_no = 0.30
 wants_floor_yes = 0.70
 wants_floor_no = 0.35
 interject_yes = 0.60
-comedic_yes = 0.72
-chime_in_cooldown_s = 25.0
+comedic_yes = 0.62
+chime_in_cooldown_s = 15.0
 hold_extra_ms = 650
 
 [identity]
@@ -212,6 +214,18 @@ idle = false               # learn by herself while nobody talks with her
 idle_after_min = 20        # minutes without talk before that
 idle_every_h = 6           # least hours from one such run to the next
 idle_daily_tokens = 1000000 # most tokens these runs may use in 24 hours
+
+# Embedded retooled Pi harness under pi-harness/ (isolated state in data/pi-agent/).
+[pi]
+enabled = true
+node_path = ""
+entry_path = "pi-harness/packages/coding-agent/dist/bundle/cli.js"
+agent_dir = "data/pi-agent"
+inherit_user_web_search = true
+inherit_user_models = true
+allow_web_search = true
+allow_skill_authoring = true
+timeout_s = 75
 
 # More models to choose from under "Nova's brain" on the console. [llm] above is the first one.
 [[brains]]

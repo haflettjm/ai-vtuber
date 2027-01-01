@@ -71,6 +71,205 @@ struct AppState {
     voice_samples: crate::voice_sample::VoiceSamples,
     machine: Arc<crate::perf::Machine>,
     learner: Option<Arc<crate::evolve::learner::Learner>>,
+    battle: crate::battle::BattleTracker,
+    desktop_avatar: Arc<DesktopAvatar>,
+}
+
+struct RunningDesktop {
+    child: std::process::Child,
+    mode: &'static str,
+}
+
+#[derive(Default)]
+struct DesktopAvatar {
+    child: Mutex<Option<RunningDesktop>>,
+}
+
+const DESKTOP_PAGE: &str =
+    "/embed/?nova=1&heavy=motion&lang=en&cameraIntro=0&controls=1&model=/avatar/model.vrm&scene=transparent&ui=chat";
+
+fn find_desktop_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(env_bin) = std::env::var_os("NOVA_DESKTOP_BIN") {
+        candidates.push(PathBuf::from(env_bin));
+    }
+    candidates.push(PathBuf::from("desktop-app/project-nova"));
+    candidates.push(PathBuf::from("theater/src-tauri/target/release/project-nova-desktop"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn has_display() -> bool {
+    std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+impl DesktopAvatar {
+    fn reap_locked(slot: &mut Option<RunningDesktop>) {
+        if let Some(proc_info) = slot.as_mut() {
+            match proc_info.child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    *slot = None;
+                }
+                Ok(None) => {}
+            }
+        }
+    }
+
+    fn status(&self) -> Value {
+        let mut slot = self.child.lock().unwrap();
+        Self::reap_locked(&mut slot);
+        let (running, mode, pid) = match slot.as_ref() {
+            Some(p) => (true, p.mode, Some(p.child.id())),
+            None => (false, "none", None),
+        };
+        json!({
+            "running": running,
+            "mode": mode,
+            "pid": pid,
+            "binary_ready": find_desktop_binary().is_some(),
+            "display": has_display(),
+        })
+    }
+
+    fn stop(&self) -> Value {
+        let old = {
+            let mut slot = self.child.lock().unwrap();
+            Self::reap_locked(&mut slot);
+            slot.take()
+        };
+        if let Some(mut proc_info) = old {
+            let _ = proc_info.child.kill();
+            let _ = proc_info.child.wait();
+        }
+        self.status()
+    }
+
+    fn spawn(&self, port: u16) -> Result<Value, (StatusCode, String)> {
+        {
+            let mut slot = self.child.lock().unwrap();
+            Self::reap_locked(&mut slot);
+            if slot.is_some() {
+                return Ok(self.status());
+            }
+        }
+        if !has_display() {
+            return Err((
+                StatusCode::CONFLICT,
+                "Nova cannot see a desktop display (DISPLAY/WAYLAND_DISPLAY) from inside this process. Run ./desktop-app/project-nova on your desktop.".into(),
+            ));
+        }
+        let nova_url = format!("http://127.0.0.1:{port}");
+        let spawned = if let Some(bin) = find_desktop_binary() {
+            std::process::Command::new(bin)
+                .env("NOVA_URL", &nova_url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|child| RunningDesktop { child, mode: "desktop-app" })
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Could not launch desktop app: {e}")))?
+        } else {
+            let url = format!("{nova_url}{DESKTOP_PAGE}");
+            let profile = std::env::var("HOME")
+                .map(|h| format!("{h}/.cache/ai-vtuber-desktop-avatar"))
+                .unwrap_or_default();
+            let mut found = None;
+            for browser in ["chromium-browser", "chromium", "google-chrome"] {
+                let mut cmd = std::process::Command::new(browser);
+                cmd.args([format!("--app={url}"), "--window-size=480,760".into()]);
+                if !profile.is_empty() {
+                    cmd.arg(format!("--user-data-dir={profile}"));
+                }
+                if let Ok(child) = cmd
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    found = Some(RunningDesktop { child, mode: "window" });
+                    break;
+                }
+            }
+            found.ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "No desktop avatar binary or Chromium browser found. Build it with scripts/build-desktop.sh.".into(),
+                )
+            })?
+        };
+        {
+            let mut slot = self.child.lock().unwrap();
+            *slot = Some(spawned);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let mut slot = self.child.lock().unwrap();
+        if let Some(proc_info) = slot.as_mut() {
+            match proc_info.child.try_wait() {
+                Ok(Some(exit)) => {
+                    let mode = proc_info.mode;
+                    *slot = None;
+                    if exit.success() {
+                        drop(slot);
+                        let mut st = self.status();
+                        st["focused_existing"] = json!(true);
+                        return Ok(st);
+                    }
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Desktop avatar ({mode}) exited right away ({exit})."),
+                    ));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    *slot = None;
+                }
+            }
+        }
+        drop(slot);
+        Ok(self.status())
+    }
+
+    fn set(&self, port: u16, want: Option<bool>) -> Result<Value, (StatusCode, String)> {
+        let running = self.status()["running"].as_bool().unwrap_or(false);
+        let target = want.unwrap_or(!running);
+        if target {
+            self.spawn(port)
+        } else {
+            Ok(self.stop())
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct DesktopBody {
+    #[serde(default)]
+    on: Option<bool>,
+}
+
+async fn get_desktop_avatar(State(s): State<AppState>) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    ([(CACHE_CONTROL, "no-store")], Json(s.desktop_avatar.status())).into_response()
+}
+
+async fn set_desktop_avatar(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let req: DesktopBody = if body.is_empty() {
+        DesktopBody::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let port = s.port;
+    let ctrl = s.desktop_avatar.clone();
+    match tokio::task::spawn_blocking(move || ctrl.set(port, req.on)).await {
+        Ok(Ok(st)) => Json(st).into_response(),
+        Ok(Err((code, msg))) => err_resp(code, msg),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("desktop task failed: {e}")),
+    }
 }
 
 /// Seconds since 1970.
@@ -195,6 +394,7 @@ pub async fn serve_with_avatar_and_mumble(
     let address = listener.local_addr()?;
     crate::thoughts::follow(&bus);
     // The pages and their files, then the data behind them.
+    let battle = brain.as_ref().map(|b| b.battle()).unwrap_or_default();
     let app = Router::new()
         .route("/avatar", get(|| async {
             ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/avatar.html")))
@@ -228,6 +428,7 @@ pub async fn serve_with_avatar_and_mumble(
         .route("/avatar/trial/{id}", post(trial_move).layer(axum::extract::DefaultBodyLimit::max(crate::moves::MAX_FILE)))
         .route("/avatar/animations", get(list_avatar_animations))
         .route("/avatar/animations/{name}", get(get_avatar_animation))
+        .route("/avatar/desktop", get(get_desktop_avatar).post(set_desktop_avatar))
         .route("/", get(|| async {
             ([(CACHE_CONTROL, "no-store")], Html(PAGE))
         }))
@@ -274,6 +475,18 @@ pub async fn serve_with_avatar_and_mumble(
         }))
         .route("/usage", get(crate::usage::page))
         .route("/perf", get(|State(s): State<AppState>| async move { Json(s.machine.read()) }))
+        .route("/telemetry", get(|State(s): State<AppState>| async move {
+            (
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                Json(crate::telemetry::snapshot(s.machine.read())),
+            )
+        }))
+        .route("/telemetry/traces/{trace_id}", get(|axum::extract::Path(trace_id): axum::extract::Path<String>| async move {
+            match crate::telemetry::trace(&trace_id) {
+                Some(tr) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(tr)).into_response(),
+                None => err_resp(StatusCode::NOT_FOUND, "Trace not found or expired."),
+            }
+        }))
         .route("/events", get(events))
         .route("/mute", post(set_mute))
         .route("/mutes", get(get_mutes).post(set_route_mute))
@@ -293,6 +506,10 @@ pub async fn serve_with_avatar_and_mumble(
         .route("/speakers", get(get_speakers))
         .route("/speakers/enroll", post(enroll_speaker))
         .route("/chat", post(post_chat))
+        .route("/stream/event", post(post_stream_event))
+        .route("/stream/battle", get(get_stream_battle))
+        .route("/pi/status", get(get_pi_status))
+        .route("/pi/task", post(post_pi_task))
         .route("/status", get(|State(s): State<AppState>| async move {
             Json(s.status.lock().unwrap().clone())
         }))
@@ -319,10 +536,15 @@ pub async fn serve_with_avatar_and_mumble(
         // Every page and route, so that a new one cannot be forgotten: a website that points its
         // own name at 127.0.0.1 can neither listen in nor give orders.
         .layer(axum::middleware::from_fn(|request: axum::extract::Request, next: axum::middleware::Next| async move {
-            match book::from_here(request.headers()) {
-                Ok(()) => next.run(request).await,
-                Err(refused) => refused,
+            if let Err(refused) = book::from_here(request.headers()) {
+                return refused;
             }
+            if !matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
+                && let Err(refused) = require_vtuber(request.headers())
+            {
+                return refused;
+            }
+            next.run(request).await
         }))
         .with_state(AppState {
             bus,
@@ -344,6 +566,8 @@ pub async fn serve_with_avatar_and_mumble(
             voice_samples: Default::default(),
             machine: Arc::default(),
             learner,
+            battle,
+            desktop_avatar: Arc::default(),
         });
     let url = format!("http://{address}/");
     tokio::spawn(async move {
@@ -1019,6 +1243,69 @@ struct ChatBody {
 
 /// A chat message from a stream tool or a test. Long ones are cut: text at 500 characters, the
 /// author at 64, the platform at 32.
+async fn post_stream_event(
+    State(s): State<AppState>,
+    Json(ev): Json<crate::battle::StreamEvent>,
+) -> Response {
+    let stim = s.battle.apply_event(ev, &s.bus);
+    let queued = stim.is_some();
+    if let (Some(stim), Some(b)) = (stim, s.brain.as_ref()) {
+        b.push_stimulus(stim);
+    }
+    Json(json!({ "ok": true, "queued": queued, "battle": s.battle.snapshot() })).into_response()
+}
+
+async fn get_stream_battle(State(s): State<AppState>) -> Response {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(s.battle.snapshot())).into_response()
+}
+
+async fn get_pi_status(State(s): State<AppState>) -> Response {
+    let pi = s.brain.as_ref().and_then(|b| b.pi_harness()).unwrap_or_else(|| {
+        crate::pi_harness::PiHarness::new(crate::pi_harness::PiConfig::default(), s.bus.clone(), s.port)
+    });
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(pi.status())).into_response()
+}
+
+#[derive(Deserialize)]
+struct PiTaskBody {
+    prompt: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn post_pi_task(State(s): State<AppState>, Json(body): Json<PiTaskBody>) -> Response {
+    let prompt = body.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "prompt is required");
+    }
+    let pi = s.brain.as_ref().and_then(|b| b.pi_harness()).unwrap_or_else(|| {
+        crate::pi_harness::PiHarness::new(crate::pi_harness::PiConfig::default(), s.bus.clone(), s.port)
+    });
+    let label = if body.label.trim().is_empty() { "ui_task".into() } else { body.label.trim().to_string() };
+    match pi.run_task(
+        crate::pi_harness::PiTaskRequest { prompt, trusted: true, label, model: body.model },
+        crate::harness::CancelToken::new(),
+    ).await {
+        Ok(res) => {
+            if let Some(b) = s.brain.as_ref() && !res.answer.is_empty() {
+                b.push_stimulus(crate::harness::Stimulus {
+                    id: 0,
+                    priority: crate::harness::Priority::ToolResult,
+                    source: "pi_harness".into(),
+                    text: res.answer.clone(),
+                    trusted: true,
+                    created_at: std::time::Instant::now(),
+                    ttl: Some(std::time::Duration::from_secs(90)),
+                });
+            }
+            Json(res).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, &format!("{e:#}")),
+    }
+}
+
 async fn post_chat(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1095,9 +1382,25 @@ fn scan_avatars(root: &std::path::Path) -> Vec<CatalogEntry> {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(Value::Null);
-        let vrm_from_manifest = manifest.get("vrm_file").and_then(|v| v.as_str()).map(|f| dir.join(f));
+        let vrm_from_manifest = manifest
+            .get("vrm_file")
+            .and_then(|v| v.as_str())
+            .filter(|f| {
+                !f.is_empty()
+                    && !f.contains(['/', '\\'])
+                    && !f.contains("..")
+                    && f.to_ascii_lowercase().ends_with(".vrm")
+            })
+            .map(|f| dir.join(f))
+            .filter(|p| {
+                p.is_file()
+                    && match (dir.canonicalize(), p.canonicalize()) {
+                        (Ok(root), Ok(target)) => target.starts_with(root),
+                        _ => false,
+                    }
+            });
         let vrm_path = match vrm_from_manifest {
-            Some(p) if p.is_file() => p,
+            Some(p) => p,
             _ => {
                 let mut found = None;
                 if let Ok(sub) = std::fs::read_dir(&dir) {
@@ -1604,6 +1907,7 @@ mod tests {
 
     #[tokio::test]
     async fn moves_are_guarded_made_saved_played_and_deleted() {
+        crate::moves::reset_for_test();
         let dir = tempfile::tempdir().unwrap();
         let bus = Bus::new();
         let url = serve_with_brain(bus.clone(), Default::default(), Default::default(), Default::default(), 0, None, 45.0, 30, dir.path().join("a.vrm")).await.unwrap();
@@ -1650,6 +1954,20 @@ mod tests {
         assert_eq!(post("avatar/moves/big_spin/delete").send().await.unwrap().status(), StatusCode::NO_CONTENT);
         assert_eq!(client.get(format!("{url}avatar/animations/big_spin")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
         crate::moves::cancel();
+    }
+
+    #[tokio::test]
+    async fn desktop_avatar_route_requires_header_and_reports_state() {
+        let url = serve(Bus::new(), Default::default(), Default::default(), Default::default(), 0).await.unwrap();
+        let client = reqwest::Client::new();
+        let endpoint = format!("{url}avatar/desktop");
+        assert_eq!(client.post(&endpoint).json(&json!({"on": true})).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        let status: Value = client.get(&endpoint).send().await.unwrap().json().await.unwrap();
+        assert_eq!(status["running"], false);
+        assert!(status.get("binary_ready").is_some());
+        assert!(status.get("display").is_some());
+        let stopped: Value = client.post(&endpoint).header("x-vtuber", "1").json(&json!({"on": false})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(stopped["running"], false);
     }
 
     #[tokio::test]

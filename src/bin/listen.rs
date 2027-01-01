@@ -349,6 +349,8 @@ async fn listen(
         };
         Learner::new(&cfg, "runs", around, brain.as_ref().map(|b| (b.embedder(), b.memory())))
     };
+    vtuber::telemetry::follow(&session.bus);
+    vtuber::safety::use_settings(&cfg.safety);
     if let Some(b) = &brain { learner.hear(b); }
     let learn_task = tokio::spawn(learner.clone().watch(session.bus.subscribe()));
     match ui::serve_with_avatar_and_mumble(
@@ -583,6 +585,8 @@ async fn finish_brain(
         Err(e) => eprintln!("New moves off: {e:#}"),
     }
     vtuber::moves::use_skills(cfg.brain.skill_folders(), brain.embedder());
+    let pi = vtuber::pi_harness::PiHarness::new(cfg.pi.clone(), session.bus.clone(), cfg.ui.port);
+    let brain = brain.with_pi(pi);
 
     Some(brain)
 }
@@ -597,7 +601,7 @@ fn thinker_cfg(cfg: &config::Config, llm: &LlmConfig, reasons: bool) -> LlmConfi
         extra_body.insert("chat_template_kwargs".into(), serde_json::json!({"enable_thinking": true, "reasoning_effort": cfg.brain.thinker_effort}));
     }
     LlmConfig {
-        reasoning_effort: cfg.brain.thinker_effort.clone(),
+        reasoning_effort: if thinks { cfg.brain.thinker_effort.clone() } else { "off".into() },
         max_tokens: if thinks { 4000 } else { 900 },
         slot_id: Some(1),
         extra_body,

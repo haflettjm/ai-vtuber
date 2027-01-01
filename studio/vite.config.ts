@@ -31,9 +31,10 @@ export default defineConfig({
       'Cross-Origin-Resource-Policy': 'same-origin',
     },
     proxy: Object.fromEntries([
-      '/events', '/status', '/mutes', '/mute', '/say', '/interrupt', '/avatar',
+      '/events', '/status', '/mutes', '/mute', '/say', '/interrupt', '/avatar', '/avatar/desktop',
       '/bones.js', '/brains', '/brain', '/voices', '/voice', '/integrations', '/situation', '/speakers', '/audit', '/chat',
-      '/feed.js', '/perf.js', '/perf', '/usage', '/conversation', '/history.js', '/memory', '/senses', '/look', '/hear', '/read-out', '/floor', '/stage', '/embed', '/theater',
+      '/feed.js', '/perf.js', '/perf', '/telemetry', '/usage', '/conversation', '/history.js', '/memory', '/senses', '/look', '/hear', '/read-out', '/floor', '/stage', '/embed', '/theater',
+      '/stream', '/pi', '/thoughts', '/thoughts.js',
       '/assets/', '/materials/', '/scene/', '/vrm/', '/emage/', '/wasm/', '/favicon.png',
     ].map(path => [path, 'http://127.0.0.1:8766'])),
   },

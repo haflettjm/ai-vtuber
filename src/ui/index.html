@@ -278,6 +278,7 @@ dt{color:var(--mute)}dd{margin:0;font-variant-numeric:tabular-nums;text-align:ri
   </div>
   <div class="links controls">
     <button class="primary" id="open-stage" type="button">Open her stage</button>
+    <button id="spawn-desktop" type="button" aria-pressed="false" title="Spawn Nova as a desktop companion window">Desktop avatar</button>
     <a href="/stage" target="_blank" rel="noopener">Stage only</a>
   </div>
   <div class="sound" role="group" aria-label="Sound controls">
@@ -1164,6 +1165,26 @@ function showStage(on){
   set($('stage-btn'),on?'Hide':'Show');$('stage-btn').setAttribute('aria-expanded',on);localStorage.setItem('nova-stage',on?'1':'0');
 }
 $('open-stage').addEventListener('click',()=>open('/avatar','_blank','noopener'));
+let desktopOn=false;
+function showDesktop(d){
+  if(!d)return;
+  desktopOn=!!d.running;
+  const b=$('spawn-desktop');
+  if(!b)return;
+  set(b,desktopOn?'Close desktop avatar':'Desktop avatar');
+  b.setAttribute('aria-pressed',String(desktopOn));
+  b.classList.toggle('primary',desktopOn);
+  b.title=desktopOn?'Close Nova desktop companion':d.display===false?'No desktop display available to backend; run ./desktop-app/project-nova on host':'Spawn Nova as a desktop companion window';
+}
+async function refreshDesktop(){
+  try{const r=await fetch('/avatar/desktop');if(r.ok)showDesktop(await r.json());}catch(_){}
+}
+$('spawn-desktop').addEventListener('click',async()=>{
+  const b=$('spawn-desktop');b.disabled=true;
+  const r=await post('/avatar/desktop',{on:!desktopOn});b.disabled=false;
+  if(r.ok)showDesktop(r.data);else{trouble='Could not spawn desktop avatar. '+sentence(r.error);showNotices();}
+});
+refreshDesktop();
 $('stage-btn').addEventListener('click',()=>showStage($('stage-view').hidden));
 if(studioEmbed){
   const on=localStorage.getItem('nova-stage')!=='0';

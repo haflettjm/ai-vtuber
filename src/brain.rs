@@ -394,6 +394,14 @@ pub struct Brain {
     pub ear: crate::asr::Ear,
     /// The pages that are open now.
     pub pages: Arc<crate::warm::Pages>,
+    /// Live TikTok/Twitch PK battle and stream event tracker.
+    battle: crate::battle::BattleTracker,
+    /// Optional embedded retooled Pi agent harness (`vt-4c2`).
+    pi: Option<crate::pi_harness::PiHarness>,
+    /// Priority + TTL stimulus queue for async Pi results, stream gifts, and PK battle beats.
+    stimuli: Mutex<crate::harness::StimulusQueue>,
+    /// Non-always skill names active during the previous 2 turns for sticky continuation.
+    recent_skills: Mutex<VecDeque<String>>,
 }
 
 // Said while a reply takes long.
@@ -580,7 +588,49 @@ impl Brain {
             floor: Default::default(),
             sight: Default::default(),
             ear: Default::default(),
+            battle: crate::battle::BattleTracker::new(),
+            pi: None,
+            stimuli: Mutex::new(crate::harness::StimulusQueue::new()),
+            recent_skills: Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// Attach the embedded retooled Pi agent harness (`vt-4c2`).
+    pub fn with_pi(mut self: Arc<Self>, pi: crate::pi_harness::PiHarness) -> Arc<Self> {
+        if let Some(b) = Arc::get_mut(&mut self) {
+            b.pi = Some(pi);
+        }
+        self
+    }
+
+    /// Shared handle to the live TikTok/Twitch PK battle tracker.
+    pub fn battle(&self) -> crate::battle::BattleTracker {
+        self.battle.clone()
+    }
+
+    /// Optional handle to the embedded Pi agent harness (`vt-4c2`).
+    pub fn pi_harness(&self) -> Option<crate::pi_harness::PiHarness> {
+        self.pi.clone()
+    }
+
+    /// Queue an asynchronous stimulus (Pi result, PK battle alert, gift hype, or buffered chat).
+    pub fn push_stimulus(&self, stim: crate::harness::Stimulus) {
+        let depth = {
+            let mut q = self.stimuli.lock().unwrap();
+            q.push(stim);
+            q.len()
+        };
+        crate::telemetry::gauge("stimulus_queue_depth", depth as f64);
+    }
+
+    fn pop_stimulus(&self) -> Option<crate::harness::Stimulus> {
+        let (item, depth) = {
+            let mut q = self.stimuli.lock().unwrap();
+            let it = q.pop();
+            (it, q.len())
+        };
+        crate::telemetry::gauge("stimulus_queue_depth", depth as f64);
+        item
     }
 
     /// Lets the thinker use a computer, within the limits of `cfg`. `kill` stops it at once.
@@ -1610,7 +1660,28 @@ impl Brain {
                         let tag = SpeakerTag::chat_viewer(e.data["author"].as_str().unwrap_or("viewer"), e.data["platform"].as_str().unwrap_or("chat"));
                         self.notice_words(&chat_text, &tag, e.t).await;
                     }
-                    if chat_text.is_empty() || self.deafened() || listening || self.is_turn_active() || !parts.is_empty() {
+                    if chat_text.is_empty() || self.deafened() {
+                        continue;
+                    }
+                    let author = e.data["author"].as_str().unwrap_or("viewer");
+                    let platform = e.data["platform"].as_str().unwrap_or("chat");
+                    let chat_tag = SpeakerTag::chat_viewer(author, platform);
+                    let shows_picture = e.data["pictures"].is_u64();
+                    let pictures = e.data["pictures"].as_u64();
+
+                    if listening || self.is_turn_active() || !parts.is_empty() {
+                        // Buffer viewer chat into StimulusQueue instead of dropping it while busy.
+                        if shows_picture || chat_text.contains('?') || chat_text.to_ascii_lowercase().contains("nova") {
+                            self.push_stimulus(crate::harness::Stimulus {
+                                id: e.t.to_bits(),
+                                priority: crate::harness::Priority::External,
+                                source: format!("chat:{}:{}", platform, chat_tag.name),
+                                text: chat_text,
+                                trusted: false,
+                                created_at: Instant::now(),
+                                ttl: Some(Duration::from_secs(18)),
+                            });
+                        }
                         continue;
                     }
                     let cooled = self
@@ -1621,12 +1692,6 @@ impl Brain {
                     if !cooled {
                         continue;
                     }
-                    let author = e.data["author"].as_str().unwrap_or("viewer");
-                    let platform = e.data["platform"].as_str().unwrap_or("chat");
-                    let chat_tag = SpeakerTag::chat_viewer(author, platform);
-                    let shows_picture = e.data["pictures"].is_u64();
-                    let pictures = e.data["pictures"].as_u64();
-                    *self.last_chat_at.lock().unwrap() = Some(Instant::now());
 
                     let chime = if let Some(op) = &self.operator {
                         let cur_sit = self.current_situation();
@@ -1653,6 +1718,9 @@ impl Brain {
                     } else {
                         false
                     };
+                    // Advance chat cooldown only when a message is actually selected to answer.
+                    *self.last_chat_at.lock().unwrap() = Some(Instant::now());
+                    crate::telemetry::inc("stream.chat_answered", 1);
                     let chat_text = if self.show_pictures(pictures, &chat_tag.id) { format!("(shows you a picture) {chat_text}") } else { chat_text };
                     let tok = CancelToken::new();
                     if !self.may_reply_unheard(deafen_generation, &tok) { continue; }
@@ -1720,6 +1788,9 @@ impl Brain {
 
     /// Something to say by herself, when nobody speaks and no thought is running.
     async fn pop_due_initiative(&self) -> Option<talk::OwnIdea> {
+        if let Some(stim) = self.battle.tick(&self.bus) {
+            self.push_stimulus(stim);
+        }
         if self.mic_muted.load(Ordering::Relaxed)
             || self.deafened()
             || *self.mic_busy.borrow()
@@ -1727,6 +1798,17 @@ impl Brain {
             || self.think_state.lock().unwrap().running
         {
             return None;
+        }
+        if let Some(stim) = self.pop_stimulus() {
+            let prompt = match stim.priority {
+                crate::harness::Priority::ToolResult => format!(
+                    "(Your background Pi agent just finished a task for your owner. Share the key answer naturally in your own voice, concisely:\n{})",
+                    stim.text
+                ),
+                _ => stim.text,
+            };
+            self.touch();
+            return Some(talk::OwnIdea::Intent(prompt));
         }
         self.own_idea().await
     }
@@ -2201,7 +2283,8 @@ impl Brain {
                 .await?;
         }
 
-        // 3. Choose the skills that fit.
+        // 3. Choose the skills that fit (with +0.08 continuation bonus for previous 2 turns' skills).
+        let recent_active: Vec<String> = self.recent_skills.lock().unwrap().iter().cloned().collect();
         let (chosen, skill_candidates): (Vec<(String, String)>, Vec<SkillCandidate>) = {
             let mut skills = self.skills.lock().unwrap();
             if let Err(e) = skills.refresh(self.embedder.as_ref()) {
@@ -2209,7 +2292,7 @@ impl Brain {
             }
             let cutoff = self.cfg.min_skill_similarity;
             let chosen = skills
-                .select(&emb, self.cfg.max_skills, cutoff)
+                .select_with_momentum(&emb, self.cfg.max_skills, cutoff, &recent_active)
                 .into_iter()
                 .map(|(s, _)| (s.name.clone(), s.body.clone() + &crate::moves::suits(&s.moves)))
                 .collect::<Vec<_>>();
@@ -2223,6 +2306,15 @@ impl Brain {
                     selected: chosen.iter().any(|(n, _)| n == &s.name),
                 })
                 .collect();
+            let mut rs = self.recent_skills.lock().unwrap();
+            for (name, _) in &chosen {
+                if !matches!(name.as_str(), "conversation" | "embodiment") {
+                    if rs.len() >= 6 {
+                        rs.pop_front();
+                    }
+                    rs.push_back(name.clone());
+                }
+            }
             (chosen, candidates)
         };
 
@@ -2263,6 +2355,42 @@ impl Brain {
         ctx_block.push_str(&crate::moves::prompt());
         ctx_block.push_str(&self.emotes.prompt(moment, wall()));
         ctx_block.push_str(&crate::wardrobe::prompt());
+        ctx_block.push_str(&self.battle.prompt_block());
+
+        // Trigger background Pi agent harness on explicit trusted Owner research/skill requests.
+        if !proactive && meta.speaker.trusted && crate::pi_harness::wants_agent_task(&query)
+            && let Some(pi) = self.pi.clone()
+            && !pi.is_busy()
+        {
+            let brain = self.clone();
+            let prompt_text = query.clone();
+            tokio::spawn(async move {
+                match pi.run_task(
+                    crate::pi_harness::PiTaskRequest {
+                        prompt: prompt_text,
+                        trusted: true,
+                        label: "owner_request".into(),
+                        model: None,
+                    },
+                    CancelToken::new(),
+                ).await {
+                    Ok(res) if !res.answer.is_empty() => {
+                        brain.push_stimulus(crate::harness::Stimulus {
+                            id: 0,
+                            priority: crate::harness::Priority::ToolResult,
+                            source: "pi_harness".into(),
+                            text: res.answer,
+                            trusted: true,
+                            created_at: Instant::now(),
+                            ttl: Some(Duration::from_secs(90)),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) => brain.error("pi_harness", &e),
+                }
+            });
+            ctx_block.push_str("\n(Your background Pi agent just started researching or building a skill for this request. Acknowledge naturally in one upbeat line that you are on it right now without inventing the result yet.)\n");
+        }
         ctx_block.push_str(&self.audience.note(Instant::now()));
         if !proactive { ctx_block.push_str(&self.lore_block(&query, &recent).await); }
         let pictures = if is_addressed_user { self.pictures_for(&meta.speaker.id) } else { vec![] };
@@ -2594,6 +2722,10 @@ impl Brain {
                     maybe_d = delta_rx.recv() => {
                         match maybe_d {
                             Some(d) => {
+                                if !d.is_empty() {
+                                    // Reset stall timer on active token flow so long stories aren't cut mid-stream.
+                                    timeout_sleep.as_mut().reset(tokio::time::Instant::now() + patience);
+                                }
                                 streamed_raw.push_str(&d);
                                 // The body needs a few seconds, so it starts before the words do.
                                 wished = wished || crate::moves::wish_from(&streamed_raw);
@@ -2610,8 +2742,8 @@ impl Brain {
                     }
                     _ = &mut filler_sleep, if !filler_fired => {
                         filler_fired = true;
-                        // Once the reply is arriving, a filler would only hold it up.
-                        if streamed_raw.is_empty() { filler_task = start_filler(); }
+                        // Only fire after filler_after_ms when no reply tokens have arrived yet.
+                        if streamed_raw.trim().is_empty() { filler_task = start_filler(); }
                     }
                     _ = &mut timeout_sleep => {
                         timed_out = true;
@@ -2647,7 +2779,9 @@ impl Brain {
                 return Ok(());
             }
 
-            if !wished { crate::moves::improvise(&streamed_raw); }
+            // Only generate a full-body .vrma when the reply explicitly asked for {move:...}
+            // so EMAGE prosody-synced speech motion is not hijacked on ordinary talk.
+            let _ = wished;
 
             // There is a first clause. Say it, and fetch the rest while it plays.
             if let Some(ec) = early {
