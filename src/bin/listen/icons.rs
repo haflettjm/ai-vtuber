@@ -1,6 +1,11 @@
 //! Small line icons drawn in logical points, independent of installed fonts.
 use eframe::egui::{self, Color32, Stroke, vec2};
 
+pub(super) fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../ui/favicon.png"))
+        .expect("embedded Nova icon is a valid PNG")
+}
+
 /// Icons drawn in code, so that no font is needed.
 pub(super) enum Icon {
     Wave,

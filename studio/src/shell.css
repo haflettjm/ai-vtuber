@@ -4,7 +4,7 @@
 .topbar .control:focus-visible, .rail .nav-item:focus-visible, .companion-actions button:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px;
 }
-.rail .brand-mark { font-size: 18px; font-weight: 650; }
+.rail .brand-mark { background: none; border: 0; border-radius: 0; box-shadow: none; }
 .nav-glyph { font-family: system-ui, sans-serif; line-height: 1; }
 .stop-glyph { font-size: 11px; }
 .rail a.nav-item { text-decoration: none; }

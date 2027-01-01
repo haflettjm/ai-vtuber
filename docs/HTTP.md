@@ -34,6 +34,7 @@ Files for these pages:
 
 | Method | Route | For |
 |---|---|---|
+| GET | `/favicon.png`, `/favicon.ico` | Nova browser icons |
 | GET | `/studio/studio.js` | Studio |
 | GET | `/studio/studio.css` | Studio |
 | GET | `/avatar.js` | Avatar page |
