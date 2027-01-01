@@ -44,6 +44,7 @@ Files for these pages:
 | GET | `/history.js` | Saved messages, for the console and Studio |
 | GET | `/feed.js` | One live connection shared by all tabs |
 | GET | `/perf.js` | Performance view |
+| GET | `/thoughts.js` | Thoughts view of the console |
 | GET | `/bones.js` | Movement preview |
 | GET | `/nav.js` | Links between the pages |
 | GET | `/nova.css` | Look of the memory and learning pages |
@@ -68,6 +69,8 @@ Files for these pages:
 | GET | `/events` | Live stream (SSE) of every event, plus a `meter` event ten times a second |
 | GET | `/status` | Whether brain and voice are ready |
 | GET | `/perf` | Load of processor, memory and graphics card |
+| GET | `/thoughts?after=ID` | Her steps and model calls newer than `after`, oldest first. Model calls come without their long texts |
+| GET | `/thoughts/{id}` | One of them in full: what was sent to the model, its reasoning and its answer |
 | GET | `/usage` | Tokens, sound and cost per model. `day_start`: the reader's midnight, in Unix seconds |
 
 ## Mutes, voice and model

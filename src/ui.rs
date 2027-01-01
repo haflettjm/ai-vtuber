@@ -193,6 +193,7 @@ pub async fn serve_with_avatar_and_mumble(
     let avatar_telemetry = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(180)));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let address = listener.local_addr()?;
+    crate::thoughts::follow(&bus);
     // The pages and their files, then the data behind them.
     let app = Router::new()
         .route("/avatar", get(|| async {
@@ -254,6 +255,19 @@ pub async fn serve_with_avatar_and_mumble(
         }))
         .route("/feed.js", get(|| async {
             ([(CONTENT_TYPE, "text/javascript; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/feed.js"))
+        }))
+        .route("/thoughts", get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            let after = q.get("after").and_then(|v| v.parse().ok()).unwrap_or(0);
+            ([(CACHE_CONTROL, "no-store")], Json(crate::thoughts::since(after)))
+        }))
+        .route("/thoughts/{id}", get(|AxumPath(id): AxumPath<u64>| async move {
+            match crate::thoughts::one(id) {
+                Some(entry) => ([(CACHE_CONTROL, "no-store")], Json(entry)).into_response(),
+                None => err_resp(StatusCode::NOT_FOUND, "This is no longer kept."),
+            }
+        }))
+        .route("/thoughts.js", get(|| async {
+            ([(CONTENT_TYPE, "text/javascript; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/thoughts.js"))
         }))
         .route("/perf.js", get(|| async {
             ([(CONTENT_TYPE, "text/javascript; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/perf.js"))

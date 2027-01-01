@@ -542,6 +542,9 @@ tokio::task_local! { static JOB: &'static str; }
 /// Runs `f` with its model calls counted under `job`.
 pub async fn as_job<F: Future>(job: &'static str, f: F) -> F::Output { JOB.scope(job, f).await }
 
+/// The job that model calls made here are counted under.
+pub fn job_now() -> &'static str { JOB.try_with(|j| *j).unwrap_or(OTHER) }
+
 /// Host and port only: an address can hold a password or a key.
 fn host_of(url: &str) -> String {
     let Ok(u) = reqwest::Url::parse(url.trim()) else { return "unknown".into() };
@@ -551,7 +554,7 @@ fn host_of(url: &str) -> String {
 
 impl Call {
     fn new(host: String, model: &str, unit: &str, amount: f64) -> Self {
-        let job = JOB.try_with(|j| *j).unwrap_or(OTHER);
+        let job = job_now();
         Self {
             meter: &METER, amount, figures: None, billed: None, end: End::Cancelled,
             key: Key { host, model: model.into(), job: job.into(), unit: unit.into() },

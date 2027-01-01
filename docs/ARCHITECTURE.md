@@ -113,6 +113,7 @@ Everything above also goes to: runs/*.jsonl, the pages (/events), her memory (da
 | `src/events.rs`, `src/eventlog.rs`, `src/state.rs` | The bus; the session log; what is being said now |
 | `src/ui.rs`, `src/ui/*.rs` | Pages and routes |
 | `src/usage.rs`, `src/perf.rs` | Tokens and cost of every model call, kept in `data/usage.json`; load of the machine |
+| `src/thoughts.rs` | The Thoughts view of the console: the newest 500 steps and 80 model calls with their full text. In memory only, never written to disk |
 | `src/audit.rs` | Optional review queue, off by default |
 
 ### Programs (`src/bin/`)

@@ -5,83 +5,78 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nova Console</title>
+<link rel="stylesheet" href="/nova.css">
 <script src="/feed.js"></script>
 <style>
-:root{
-  color-scheme:dark;
-  --bg:#111317;--panel:#171A20;--card:#1E222A;--line:#313846;--edge:#667389;
-  --ink:#ECEFF4;--mute:#a7b2c4;--blue:#64caff;--green:#34D399;
-  --amber:#F5B041;--red:#FF9A9A;--radius:10px;
-}
+/* Colours, fonts, the rail and the shared parts come from nova.css, as on the other pages. */
 *{box-sizing:border-box;min-width:0}
 [hidden]{display:none!important}
 html,body{height:100%;margin:0}
-body{
-  background:var(--bg);color:var(--ink);
-  font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
-  display:flex;flex-direction:column;overflow:hidden;
-}
+body{overflow:hidden}
+.shell{height:100%;min-height:0}
+.console{height:100dvh;display:flex;flex-direction:column;gap:14px;padding:20px 24px 24px}
 h1,h2,h3,p{margin:0}
-h1,h2,button,nav,.brand{display:flex;align-items:center;gap:8px}
-h1{font-size:20px;font-weight:650;letter-spacing:-.03em}
+h1,h2,button,.views,.console .brand{display:flex;align-items:center;gap:8px}
+h1{font-size:22px;line-height:1.1;font-weight:400;letter-spacing:-.025em}
 h2{font-size:14px;font-weight:650}
 h3{font-size:12.5px;font-weight:600;color:var(--mute);margin:12px 0 6px}
 a{color:var(--blue)}
 svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 h2 svg{color:var(--blue)}
-h1 svg{width:32px;height:32px;padding:5px;border-radius:10px;color:#091c29;background:linear-gradient(135deg,#78e6ee,#67adff)}
-select,button,input{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--edge);border-radius:8px}
+select,button,input{font:inherit;color:var(--ink);background:rgba(255,255,255,.05);border:1px solid var(--edge);border-radius:var(--radius-pill)}
+select,input{background:var(--field);border-radius:var(--radius-sm)}
+option{background:var(--card)}
 select,button{min-height:36px;padding:0 12px;cursor:pointer;justify-content:center;font-size:13px;font-weight:550}
-input:not([type=checkbox],[type=radio]){width:100%;min-height:36px;padding:0 10px;background:var(--panel)}
-input[type=checkbox],input[type=radio]{width:17px;height:17px;margin:0;flex:none;accent-color:var(--blue)}
-button:hover:enabled,select:hover{border-color:#94a3b8;filter:brightness(1.12)}
+input:not([type=checkbox],[type=radio]){width:100%;min-height:36px;padding:0 10px}
+input[type=checkbox],input[type=radio]{width:17px;height:17px;margin:0;flex:none;accent-color:var(--accent)}
+button:hover:enabled,select:hover{border-color:var(--accent-line);background-color:rgba(255,255,255,.09)}
+select:hover{background-color:var(--field)}
 button:disabled{opacity:.55;cursor:not-allowed}
-:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
-.primary{background:var(--blue);border-color:var(--blue);color:#0b1720;font-weight:650}
+.primary,.primary:hover:enabled{background:var(--accent);border-color:var(--accent);color:var(--accent-on);font-weight:650}
+.primary:hover:enabled{background:#ffad68}
 .sub{font-size:12.5px;color:var(--mute)}
 .bad{color:var(--red)}
 
 .links{display:flex;align-items:center;flex-wrap:wrap;gap:4px 14px;font-size:13px}
 .links a{white-space:nowrap}
-header{display:flex;align-items:center;gap:10px 18px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
-.pill,.chip{display:inline-flex;align-items:center;gap:7px;padding:2px 10px;border-radius:999px;border:1px solid var(--line);background:var(--card);font-size:12.5px;color:var(--mute);white-space:nowrap;flex:none}
+header{display:flex;align-items:center;gap:10px 18px}
+.pill,.chip{display:inline-flex;align-items:center;gap:7px;padding:2px 10px;border-radius:999px;border:1px solid var(--line);background:rgba(255,255,255,.04);font-size:12.5px;color:var(--mute);white-space:nowrap;flex:none}
 .dot,.chip::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--mute);flex:none}
 .dot.live,.chip.on::before{background:var(--green)}
 .dot.listen{background:var(--blue)}
 .dot.think,.chip.busy::before{background:var(--amber)}
 .dot.muted{background:var(--red)}
 .chip.on{color:var(--green)}.chip.busy{color:var(--amber)}
-.brand,.sound,.sound button{flex:none}
+.console .brand,.sound,.sound button{flex:none}
 .sound{display:flex;align-items:center;gap:8px;margin-left:auto}
 .sound-for{font-size:12px;line-height:1.3;color:var(--mute);margin-right:4px}
 .sound-for b{display:block;font-size:13.5px;color:var(--ink)}
 .sound button{white-space:nowrap}
 .sound button b{color:var(--green)}
 .sound .off{display:none}
-.sound [aria-pressed=true]{background:#4a1f25;border-color:#c96a72;color:#ffd9d9}
-.sound [aria-pressed=true] b{color:#ffd9d9}
+.sound [aria-pressed=true]{background:var(--danger-tint);border-color:var(--danger-line);color:var(--danger)}
+.sound [aria-pressed=true] b{color:var(--danger)}
 .sound [aria-pressed=true] .off{display:block}
 .sound [aria-pressed=true] .on{display:none}
 
-.notice{display:flex;align-items:center;gap:10px 14px;padding:10px 16px;background:#7a1f2a;color:#fff;font-size:15px;border-bottom:1px solid #c96a72}
-.notice.soft{background:#3b2d10;border-color:#8a6a22}
+.notice{display:flex;align-items:center;gap:10px 14px;margin:0;padding:10px 16px;font-size:14px}
+.notice+.notice{margin-top:8px}
+#notices:empty{display:none}
 .notice svg{width:22px;height:22px}
 .notice p{flex:1;overflow-wrap:anywhere}
-.notice button{background:#fff;color:#4a1018;border-color:#fff;font-weight:700;white-space:nowrap}
-.notice.soft button{color:#3b2d10}
-.notice :focus-visible{outline-color:#fff}
+.notice button{color:inherit;border-color:currentColor;font-weight:650;white-space:nowrap}
 
-main{flex:1;display:grid;grid-template-columns:clamp(264px,22vw,320px) minmax(0,1fr) clamp(276px,24vw,350px);grid-template-rows:minmax(0,1fr);min-height:0}
-aside{background:var(--panel);padding:14px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;overflow-wrap:anywhere;scrollbar-width:thin}
+main{flex:1;overflow:hidden;border:1px solid var(--line);border-radius:var(--radius-lg);background:rgba(13,13,15,.5);display:grid;grid-template-columns:clamp(264px,22vw,320px) minmax(0,1fr) clamp(276px,24vw,350px);grid-template-rows:minmax(0,1fr);min-height:0}
+aside{background:rgba(23,23,25,.72);padding:14px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;overflow-wrap:anywhere;scrollbar-width:thin}
 #setup{border-right:1px solid var(--line)}
 #inspector{border-left:1px solid var(--line)}
 aside>*{flex:none}
-.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:13px}
+.card{padding:13px}
 .group{font-size:13px;font-weight:650;color:var(--mute);margin:4px 2px -4px}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
 .card label.field{display:grid;gap:4px;font-size:12.5px;color:var(--mute);margin-top:10px}
 label.check{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px}
-.card select{width:100%;background:var(--panel)}
+.card select{width:100%}
 .actions{display:flex;gap:8px;margin-top:10px}
 .actions button{flex:1}
 details summary{cursor:pointer;font-size:13px;font-weight:600;padding:3px 0;border-radius:4px}
@@ -97,25 +92,41 @@ fieldset{border:0;padding:0;margin:0}
 .mutes{display:grid;grid-template-columns:1fr auto auto;gap:9px 16px;align-items:center;font-size:13px;margin-top:10px}
 .mutes>:not(:nth-child(3n+1)){justify-self:center}
 .mutes b{font-size:12px;color:var(--mute);font-weight:600}
-#bones{height:210px;border-radius:var(--radius);overflow:hidden;margin:8px 0}
+#bones{height:210px;border-radius:var(--radius-sm);overflow:hidden;margin:8px 0}
 
-#conversation{display:flex;flex-direction:column;min-height:0;padding:12px 18px 16px;gap:10px}
+#conversation,#thoughts{display:flex;flex-direction:column;min-height:0;padding:12px 18px 16px;gap:10px}
+main:not(:has(#thoughts.current)) #thoughts,main:has(#thoughts.current) #conversation{display:none}
+#thought-rows{flex:1;min-height:0;overflow-y:auto;scrollbar-width:thin;border-radius:6px;padding:2px}
+.step{background:rgba(255,255,255,.035);border:1px solid var(--line);border-left:3px solid var(--kind,var(--accent-soft));border-radius:var(--radius-sm);margin-bottom:6px}
+.step.decisions{--kind:#7cc7ff}.step.actions{--kind:var(--green)}.step.models{--kind:#b9a2ff}.step.problems{--kind:var(--red);background:var(--danger-tint)}
+.step>summary{display:flex;align-items:baseline;gap:4px 10px;padding:8px 12px;list-style:none;font-size:13.5px;font-weight:400}
+.step>summary::-webkit-details-marker{display:none}
+.step>summary:hover{background:rgba(255,255,255,.04)}
+.step time{flex:none;color:var(--mute);font-size:12px;font-variant-numeric:tabular-nums}
+.step>summary b{flex:none;color:var(--kind,var(--accent-soft));font-weight:650}
+.step .gist{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.step[open] .gist{white-space:normal;overflow-wrap:anywhere}
+.step .inside{display:grid;gap:10px;padding:4px 12px 12px}
+.step dl{grid-template-columns:minmax(110px,170px) 1fr;gap:6px 14px;font-size:13px}
+.step dd{text-align:left;overflow-wrap:anywhere}
+.step .inside>button{justify-self:start}
+.step pre{margin:6px 0 0;padding:10px 12px;max-height:420px;overflow:auto;background:var(--field);border:1px solid var(--line);border-radius:var(--radius-sm);font:12.5px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
 .feed-head{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap}
 .tabs{display:flex;flex-wrap:wrap;gap:4px;margin-left:auto}
 .tabs button{min-height:32px;padding:0 11px;background:none;border-color:transparent;color:var(--mute);gap:6px}
-.tabs button[aria-pressed=true]{background:#203143;border-color:var(--blue);color:var(--blue)}
-.count{min-width:19px;padding:0 5px;border-radius:999px;background:var(--blue);color:#0b1720;font-size:12px;font-weight:700;line-height:19px;text-align:center}
+.tabs button[aria-pressed=true]{background:var(--accent-tint);border-color:var(--accent-line);color:var(--accent-soft)}
+.count{min-width:19px;padding:0 5px;border-radius:999px;background:var(--accent);color:var(--accent-on);font-size:12px;font-weight:700;line-height:19px;text-align:center}
 .feed{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
 #turns{flex:1;overflow-y:auto;overflow-anchor:none;overflow-wrap:anywhere;padding:2px 4px 2px 2px;scrollbar-width:thin;border-radius:6px}
 #turns>:first-child{margin-top:auto}
-.turn{background:#15181e;border:1px solid var(--line);border-left:3px solid var(--who,var(--line));border-radius:8px;padding:8px 13px 9px;margin-bottom:8px}
-.turn.nova{--who:var(--green);background:#17241f}
-.turn.err{--who:var(--red);background:#24161A}
+.turn{background:rgba(255,255,255,.035);border:1px solid var(--line);border-left:3px solid var(--who,var(--line));border-radius:var(--radius-sm);padding:8px 13px 9px;margin-bottom:8px}
+.turn.nova{--who:var(--accent-soft);background:rgba(255,153,69,.07)}
+.turn.err{--who:var(--red);background:var(--danger-tint)}
 .turn.newest{border-color:var(--who);box-shadow:0 0 0 1px var(--who)}
 .turn-head{display:flex;align-items:center;flex-wrap:wrap;gap:2px 8px;margin-bottom:2px;font-size:12.5px;color:var(--mute)}
 .who{font-weight:650;font-size:13.5px;color:var(--who)}
 .meta{margin-left:auto;font-variant-numeric:tabular-nums;font-size:12px}
-.badge{padding:1px 7px;border-radius:4px;background:#262B36;color:var(--mute);font-size:12px}
+.badge{padding:1px 7px;border-radius:4px;background:rgba(255,255,255,.09);color:var(--mute);font-size:12px}
 .fresh{display:none;padding:0 7px;border-radius:4px;background:var(--ink);color:var(--bg);font-size:11.5px;font-weight:700}
 .newest .fresh{display:inline}
 .nums{display:flex;flex-wrap:wrap;gap:2px 14px;margin-top:5px;font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}
@@ -131,7 +142,7 @@ fieldset{border:0;padding:0;margin:0}
 #older button{display:inline-flex;margin-left:8px}
 #jump{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);box-shadow:0 4px 18px #000b;border-radius:999px;white-space:nowrap}
 #empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;color:var(--mute);padding:16px;pointer-events:none}
-#empty svg{width:52px;height:52px;color:var(--blue);padding:12px;background:#192c3c;border-radius:16px}
+#empty svg{width:52px;height:52px;color:var(--blue);padding:12px;background:var(--accent-tint);border-radius:16px}
 #empty strong{font-size:17px;color:var(--ink);margin:10px 0 2px}
 #live{font-size:15px;color:var(--blue);max-height:25%;overflow:auto;overflow-wrap:anywhere;flex:none}
 #live:empty{display:none}
@@ -146,7 +157,7 @@ fieldset{border:0;padding:0;margin:0}
 .meters{grid-template-columns:auto 1fr 48px}
 .kv{grid-template-columns:auto 1fr 40px}
 .num{text-align:right;font-variant-numeric:tabular-nums;color:var(--ink)}
-.bar{height:7px;background:var(--panel);border:1px solid #465065;border-radius:4px;overflow:hidden}
+.bar{height:7px;background:var(--field);border:1px solid var(--edge);border-radius:4px;overflow:hidden}
 .bar i{display:block;height:100%;width:100%;transform-origin:left center;transform:scaleX(0);background:var(--green);transition:transform 80ms linear}
 .bar.p i{background:var(--blue)}
 .bar.a i{background:var(--amber)}
@@ -189,22 +200,26 @@ ul{list-style:none;margin:0;padding:0}
 dl{display:grid;grid-template-columns:1fr auto;gap:4px 10px;margin:0;font-size:12.5px}
 dt{color:var(--mute)}dd{margin:0;font-variant-numeric:tabular-nums;text-align:right}
 
-nav{display:none}
-@media(max-width:1180px){
-  header{flex-wrap:wrap;gap:10px 12px;padding:10px 12px}
+.views{display:flex;gap:4px}
+.views button{background:none;border-color:transparent;color:var(--mute)}
+.views button[aria-pressed=true]{color:var(--accent-soft);background:var(--accent-tint);border-color:var(--accent-line)}
+@media(min-width:1031px){html:not(.studio-embed) .views :is([aria-controls=setup],[aria-controls=inspector]){display:none}}
+@media(max-width:1260px){
+  header{flex-wrap:wrap;gap:10px 12px}
   .sound{flex:1 1 100%;margin:0}
   .sound button{flex:1}
 }
-@media(max-width:950px){
-  nav{display:flex;padding:6px;background:var(--panel);border-bottom:1px solid var(--line);gap:4px}
-  nav button{flex:1;background:none;border-color:transparent;color:var(--mute);min-height:40px}
-  nav button[aria-pressed=true]{color:var(--blue);background:#203143;border-color:var(--blue)}
+@media(max-width:1030px){
+  .views button{flex:1;min-height:40px}
   main{grid-template-columns:minmax(0,1fr)}
   main>:not(.current){display:none!important}
   #setup,#inspector{border:0}
   aside{padding:14px max(14px,calc(50% - 300px))}
 }
 @media(max-width:620px){
+  html:not(.studio-embed) .shell{display:flex;flex-direction:column}
+  .rail{flex:none}
+  .console{flex:1;height:auto;min-height:0;gap:10px;padding:12px}
   .sound{flex-wrap:wrap;gap:6px}
   .sound-for{flex:1 1 100%;margin:0}
   .sound-for b{display:inline;margin-left:4px}
@@ -214,20 +229,31 @@ nav{display:none}
   .notice button{flex:1 1 100%;min-height:42px}
   #conversation{padding:10px 12px 12px}
   .feed-head h2{display:none}
+  .views{overflow-x:auto;scrollbar-width:none}
+  .views button{padding:0 8px;gap:5px;flex:1 0 auto}
+  .step>summary{flex-wrap:wrap}
+  .step .gist{flex:1 1 100%}
+  .step dl{grid-template-columns:minmax(0,1fr);gap:2px}
+  .step dd{margin-bottom:6px}
   .tabs{margin:0;gap:2px}
   .tabs button{padding:0 9px}
 }
 @media(max-height:480px){#empty svg{display:none}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
 /* Compact layout when this console is embedded in Nova Studio. */
-.studio-embed { --blue:#ffba81; --panel:#151416; --card:#201e21; --line:#393439; --edge:#504751; }
+.studio-embed .shell { display:block; background:none; }
+.studio-embed .rail { display:none; }
+.studio-embed .console { height:100dvh; gap:0; padding:0; }
+.studio-embed #notices:not(:empty) { padding:0 12px 8px; }
+.studio-embed main { border:0; border-radius:0; background:none; }
+.studio-embed aside { background:none; }
 .studio-embed header { padding:8px 12px; }
 .studio-embed header .brand,.studio-embed header .links { display:none; }
 .studio-embed .sound { flex:1; display:flex; flex-wrap:wrap; margin:0; }
 .studio-embed .sound button { flex:1; }
-.studio-embed nav { display:flex; padding:4px 10px; gap:4px; border-bottom:1px solid var(--line); }
-.studio-embed nav button { background:transparent; border-color:transparent; color:var(--mute); min-height:40px; }
-.studio-embed nav button[aria-pressed=true] { background:#3a2820; color:#ffd7b2; border-color:#74513a; }
+.studio-embed .views { display:flex; padding:4px 10px; gap:4px; border-bottom:1px solid var(--line); }
+.studio-embed .views button { background:transparent; border-color:transparent; color:var(--mute); min-height:40px; }
+.studio-embed .views button[aria-pressed=true] { background:var(--accent-tint); color:var(--accent-soft); border-color:var(--accent-line); }
 .studio-embed main { grid-template-columns:minmax(0,1fr); }
 .studio-embed main > :not(.current) { display:none!important; }
 .studio-embed main > .current { border:0; padding:12px; }
@@ -236,23 +262,22 @@ nav{display:none}
 .studio-embed #setup .card .sub:empty { display:none; }
 .studio-embed #inspector > .card { max-width:720px; width:100%; margin-inline:auto; }
 @media (max-width:620px) {
-  .studio-embed .sound button,.studio-embed nav button { min-height:44px; }
-  .studio-embed nav button { flex:1; }
+  .studio-embed .sound button,.studio-embed .views button { min-height:44px; }
+  .studio-embed .views button { flex:1; }
 }
 </style>
 </head>
 <body>
+<div class="shell">
+<nav class="rail" data-here="console" aria-label="Nova"></nav>
+<div class="console">
 <header>
   <div class="brand">
-    <h1><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/></svg>Nova</h1>
+    <h1>Console</h1>
     <span class="pill"><span class="dot" id="dot"></span><span id="state-label">Connecting</span></span>
   </div>
   <div class="links controls">
     <button class="primary" id="open-stage" type="button">Open her stage</button>
-    <a href="/studio/" target="_blank" rel="noopener">Studio</a>
-    <a href="/memory" target="_blank" rel="noopener">Memory</a>
-    <a href="/learning" target="_blank" rel="noopener">Learning</a>
-    <a href="/theater/" target="_blank" rel="noopener">Theater</a>
     <a href="/stage" target="_blank" rel="noopener">Stage only</a>
   </div>
   <div class="sound" role="group" aria-label="Sound controls">
@@ -264,10 +289,11 @@ nav{display:none}
   </div>
 </header>
 <div id="notices" role="alert"></div>
-<nav aria-label="Console views">
+<nav class="views" aria-label="Console views">
   <button type="button" aria-controls="setup" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z"/></svg>Setup</button>
   <button type="button" aria-controls="conversation" aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4h12q3 0 3 3v8q0 3-3 3H9l-6 4V7q0-3 3-3Z M8 10h8m-8 4h5"/></svg>Chat</button>
   <button type="button" aria-controls="inspector" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Activity</button>
+  <button type="button" aria-controls="thoughts" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 18h6m-5 3h4M8 15q-3-2-3-6a7 7 0 0 1 14 0q0 4-3 6z"/></svg>Thoughts</button>
 </nav>
 <main>
   <aside id="setup" aria-label="Setup">
@@ -378,6 +404,22 @@ nav{display:none}
     </form>
     <p id="say-note" class="bad" role="alert"></p>
   </section>
+  <section id="thoughts" aria-label="Thoughts">
+    <div class="feed-head">
+      <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 18h6m-5 3h4M8 15q-3-2-3-6a7 7 0 0 1 14 0q0 4-3 6z"/></svg>Thoughts</h2>
+      <div class="tabs" role="group" aria-label="Show">
+        <button type="button" data-group="all" aria-pressed="true">All</button>
+        <button type="button" data-group="thinking" aria-pressed="false">Thinking</button>
+        <button type="button" data-group="decisions" aria-pressed="false">Decisions</button>
+        <button type="button" data-group="actions" aria-pressed="false">Actions</button>
+        <button type="button" data-group="models" aria-pressed="false">Model calls</button>
+        <button type="button" data-group="problems" aria-pressed="false">Problems</button>
+      </div>
+    </div>
+    <p class="sub">Newest first. Click a row for the details. Only kept until she restarts.</p>
+    <p class="note" id="thought-note" role="status">Nothing yet. Talk to her and her thoughts show up here.</p>
+    <div id="thought-rows" tabindex="0" role="group" aria-label="Her steps, newest first"></div>
+  </section>
   <aside id="inspector" aria-label="Activity">
     <div class="card" id="stage-card">
       <div class="card-head"><h2>Her stage</h2><button id="stage-btn" type="button" aria-expanded="true">Hide</button></div>
@@ -441,6 +483,10 @@ nav{display:none}
     </div>
   </aside>
 </main>
+</div>
+</div>
+<script type="module" src="/nav.js"></script>
+<script src="/thoughts.js"></script>
 <script src="/perf.js"></script>
 <script src="/bones.js?v=2"></script>
 <script>
@@ -464,7 +510,7 @@ const sentence=s=>{s=s.trim();return s&&s[0].toUpperCase()+s.slice(1)+(/[.!?]$/.
 /** Runs `work` and ignores more clicks on `button` until it is done. */
 async function once(button,work){if(button.disabled)return;button.disabled=true;try{await work();}finally{button.disabled=false;}}
 
-const views=document.querySelectorAll('nav button');
+const views=document.querySelectorAll('.views button');
 const studioEmbed=document.documentElement.classList.contains('studio-embed');
 function openView(id){
   if(studioEmbed && id==='inspector' && !$('stage-view').hidden && !$('stage-view').src) $('stage-view').src='/stage';
@@ -703,7 +749,7 @@ import('/history.js').then(async m=>{
 }).catch(e=>{console.error(e);older={busy:false,failed:'',more:false};showEmpty();});
 
 // One colour for each caller. They keep the same one in the feed and in the list of people.
-const COLOURS=['#7cc7ff','#ffb27a','#d7a6ff','#ffd866','#ff9ec4','#8fe3e3','#b9c4ff','#c9dc7a'];
+const COLOURS=['#7cc7ff','#8ee6b0','#d7a6ff','#ffd866','#ff9ec4','#8fe3e3','#b9c4ff','#c9dc7a'];
 const colours=new Map();
 function hash(s){let h=0;for(const c of s)h=(h*31+c.codePointAt(0))>>>0;return h%COLOURS.length;}
 function colour(name,remember=true){
