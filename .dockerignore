@@ -36,6 +36,8 @@ scripts/discord/*
 !scripts/discord/nova-discord.mjs
 !scripts/discord/audio.mjs
 !scripts/discord/routes.mjs
+!scripts/stream
+!scripts/stream/**
 # Explicit exclusions guard against context walkers that re-include children of allowed dirs.
 assets/avatars
 **/.env
