@@ -1,6 +1,6 @@
 # `@firetable/web-runtime`
 
-Project XiaoChun's workspace fork of `@mlc-ai/web-runtime` (`0.28.0-dev2`, upstream [`apache/tvm` `web/`](https://github.com/apache/tvm/tree/cbb1e12/web) commit `cbb1e12`), licensed under **Apache-2.0** (see [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE)).
+A workspace fork of `@mlc-ai/web-runtime` (`0.28.0-dev2`, upstream [`apache/tvm` `web/`](https://github.com/apache/tvm/tree/cbb1e12/web) commit `cbb1e12`), licensed under **Apache-2.0** (see [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE)).
 
 ## Enhancements Over Upstream `0.28.0-dev2`
 

@@ -6,7 +6,7 @@ Nova serves her pages and controls with `axum`, from `src/ui.rs` and `src/ui/`. 
 
 - **This computer only.** The server listens on `127.0.0.1` and nowhere else. There is no login, so do not forward the port.
 - **Every `POST` needs the header `x-vtuber: 1`.** Without it the answer is 403. A page from another site cannot send this header, so it cannot press Nova's buttons.
-- **Private routes also check the address.** They answer 403 unless the `Host` is `127.0.0.1`, `localhost` or `[::1]`. These are all `/memory/...` and `/learning/...` routes that read or change data, `/conversation`, `/look`, `/hear`, `/read-out` and `/floor`. They are marked "private" below.
+- **Every route checks the address.** The answer is 403 unless the `Host` is `127.0.0.1`, `localhost` or `[::1]`. A website that points its own name at this computer can therefore neither read nor send anything.
 - Bodies are JSON unless the table says otherwise. A refused request usually answers `{"error": "..."}`.
 - 503 means that the part is off, for example the brain or the review queue.
 
@@ -55,7 +55,7 @@ Files for these pages:
 | POST | `/say` | Type to her as the owner. `text`, cut at 2000 characters |
 | POST | `/chat` | A message from live chat, as a stranger. `text` (500), `author` (64), `platform` (32) |
 | POST | `/interrupt` | Stop the reply she is giving |
-| GET | `/conversation` | Private. Saved turns of all sessions. `before` (an id) and `limit` (50, at most 200) |
+| GET | `/conversation` | Saved turns of all sessions. `before` (an id) and `limit` (50, at most 200) |
 | GET | `/situation` | The kind of talk, chosen and worked out |
 | POST | `/situation` | Choose it. `mode`: `auto`, `direct`, `voice_call`, `video_call`, `livestream` |
 | GET | `/speakers` | Voices she knows |
@@ -103,10 +103,10 @@ The stage page uses these.
 | Method | Route | Purpose and input |
 |---|---|---|
 | GET | `/senses` | What she can do now, and `why_blind` when she cannot see pictures |
-| POST | `/look` | Private. Show her 1 to 4 pictures. `pictures` (JPEG, PNG or WebP as data URLs, 4 MB each) and `text` |
-| POST | `/hear` | Private. Write down a recording: 16 kHz mono 16-bit samples as bytes. 409 while her own microphone is live |
-| POST | `/read-out` | Private. Her voice reads a line that is not hers. `text` (600). 409 in a call |
-| POST | `/floor` | Private. A page asks to make sound. `page` (a name) and `hold`. It lasts 20 seconds unless it asks again. 409 while she speaks |
+| POST | `/look` | Show her 1 to 4 pictures. `pictures` (JPEG, PNG or WebP as data URLs, 4 MB each) and `text` |
+| POST | `/hear` | Write down a recording: 16 kHz mono 16-bit samples as bytes. 409 while her own microphone is live |
+| POST | `/read-out` | Her voice reads a line that is not hers. `text` (600). 409 in a call |
+| POST | `/floor` | A page asks to make sound. `page` (a name) and `hold`. It lasts 20 seconds unless it asks again. 409 while she speaks |
 
 ## Avatar and stage
 
@@ -143,8 +143,6 @@ Moves made from a description. A stage page has to be open to finish one.
 
 ## Memory
 
-All private.
-
 | Method | Route | Purpose and input |
 |---|---|---|
 | GET | `/memory/data` | Everything the page shows |
@@ -170,8 +168,6 @@ All private.
 | POST | `/memory/tidy/skip` | `ids` |
 
 ## Learning
-
-All private.
 
 | Method | Route | Purpose and input |
 |---|---|---|

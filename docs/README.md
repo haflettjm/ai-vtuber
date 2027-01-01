@@ -22,7 +22,7 @@ Start with the [main README](../README.md): what Nova is and how to run her.
 - [HTTP.md](HTTP.md): every page and route.
 - [PERFORMANCE.md](PERFORMANCE.md): measured speed of Whisper and a local model in December 2026.
 - [studio/README.md](../studio/README.md): the source of Nova Studio.
-- [theater/NOVA.md](../theater/NOVA.md): the 3D stage and the small desktop app.
+- [theater/README.md](../theater/README.md): the 3D stage and the small desktop app.
 - [CLAUDE.md](../CLAUDE.md) and [AGENTS.md](../AGENTS.md): notes for coding agents, with the build commands.
 
 ## History

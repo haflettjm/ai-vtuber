@@ -260,13 +260,13 @@ Decides whether a line is for her, whether someone is done, and what she does wh
 
 ## `[safety]`
 
-**This section has no effect at the moment.** Nova accepts it, but her voice always uses the built-in check with the defaults below.
+Every line she speaks goes through this check, which also stops API keys and home folder paths. It covers her voice, not the text shown in the console. A blocked term split over two spoken clauses is not caught.
 
 | Key | Default | In the file | Meaning |
 |---|---|---|---|
-| `enabled` | `true` | same | Meant to switch the check off. |
-| `blocked_terms` | `[]` | same | Meant to add words that are never spoken. |
-| `replacement` | `"Filtered."` | same | Meant to be said instead. |
+| `enabled` | `true` | same | `false` switches the whole check off, including the one for keys and paths. |
+| `blocked_terms` | `[]` | same | Words that are never spoken. Case does not matter, and parts of longer words match too. |
+| `replacement` | `"Filtered."` | same | Said instead of the whole clause. |
 
 ## `[audit]`
 

@@ -1,6 +1,6 @@
 # CLAUDE.md — Claude Agent Project Guide
 
-Welcome to **Project XiaoChun** (100% browser-native anime companion with WebGPU LLM + EMAGE full-body motion + Edge-TTS).
+This folder is Nova's 3D stage. Read [README.md](README.md) for what it does, and the `CLAUDE.md` in the repository root for the project rules.
 
 ## 📖 Primary Architectural Specification
 
@@ -29,7 +29,7 @@ pnpm dev
 pnpm tauri:dev
 
 # Fast protocol trigger for speech testing
-pnpm speak "Hello XiaoChun"
+pnpm speak "Hello Nova"
 
 # Strict TypeScript type check (DAILY VERIFICATION: must pass with 0 errors!)
 npx tsc --noEmit

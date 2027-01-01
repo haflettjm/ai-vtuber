@@ -1,4 +1,4 @@
-# Project XiaoChun — Coding Agent Engineering & Architecture Reference (AGENTS.md)
+# Nova's 3D stage: engineering reference for coding agents
 
 > This document is the engineering standards and architecture pitfall guide prepared specifically for AI-assisted Coding Agents. **Read this carefully before making any code changes, refactors, or extensions to this project.**
 
@@ -6,7 +6,7 @@
 
 ## 1. Core Architecture & Tech Stack Overview
 
-Project XiaoChun is a **100% browser-native 3D AI companion** with strong on-device privacy and real-time performance.
+The stage is a browser app that draws Nova in 3D and moves her in real time.
 
 | Module | Core Technologies & Key Files | Key Responsibility & Dedicated Documentation |
 | :--- | :--- | :--- |
@@ -364,55 +364,4 @@ pnpm build
     * `fix(motion): eliminate 1-frame T-pose flicker during outfit swap`
     * `perf(vrmWorker): offload glTF repacking and bspatch diffing to dedicated worker`
     * `docs(agents): document VRMEngine modularization and zero-allocation performance rules`
-- If changes touch motion smoothness, angular velocity, transition durations, or core dynamics parameters, update `src/config.ts`, `README-CN.md`, `README.md`, and this file accordingly.
-
----
-
-## 7. Release & Bundle Versioning Standards
-
-### 7.1 Single Source of Truth for Versioning
-- **Primary Source**: `src-tauri/tauri.conf.json` (`"version": "x.y.z"`) is the authoritative source of truth for the application version.
-- **Synchronized Targets**:
-  Whenever releasing a new version, the version number **must be strictly synchronized** across three files:
-  1. `src-tauri/tauri.conf.json` $\to$ `"version": "x.y.z"`
-  2. `package.json` $\to$ `"version": "x.y.z"`
-  3. `src-tauri/Cargo.toml` $\to$ `version = "x.y.z"`
-
-### 7.2 macOS Bundle Identity & Artifact Naming
-- **Product Name**: `"productName": "Project XiaoChun"`
-- **Bundle Identifier**: `"identifier": "tech.firetable.project-xiaochun"`
-- **Generated Artifacts**:
-  * macOS DMG: `Project XiaoChun_${VERSION}_${ARCH}.dmg` (e.g. `Project XiaoChun_0.1.2_aarch64.dmg`)
-  * Target Platforms: Apple Silicon (`aarch64-apple-darwin`) & Intel (`x86_64-apple-darwin`).
-
-### 7.3 CI/CD & Homebrew Distribution Pipeline
-- **Workflow File**: `.github/workflows/release-tauri.yml`
-- **Dynamic Version Resolution**:
-  CI automatically parses the release version directly from `src-tauri/tauri.conf.json` (`jq -r .version`).
-- **Release Tagging**:
-  GitHub Releases and Git tags are formatted as `v${VERSION}` (e.g. `v0.1.2`).
-- **In-app updater (official plugin)**:
-  * `bundle.createUpdaterArtifacts: true` plus `plugins.updater.pubkey` / `endpoints` in `src-tauri/tauri.conf.json`.
-  * Endpoint: `https://github.com/FireTable/project-xiaochun/releases/latest/download/latest.json`.
-  * CI must have GitHub secret `TAURI_SIGNING_PRIVATE_KEY` (full contents of `.tauri/xiaochun.key`). Password secret is optional when the key has none. Workflow fails closed if the key is missing.
-  * `tauri-action` `includeUpdaterJson: true` uploads `.sig` files and a merged `latest.json`. macOS in-app payload is `.app.tar.gz`, not the Homebrew `.dmg`.
-  * Local `pnpm tauri:build` must `export TAURI_SIGNING_PRIVATE_KEY` or `TAURI_SIGNING_PRIVATE_KEY_PATH` — the bundler does not read `.env`. See `.env.example` and [`docs/HYBRID_DESKTOP_APP.md`](docs/HYBRID_DESKTOP_APP.md) §3.5–3.6.
-  * All Tauri installs (dev / DMG / Homebrew) use the in-app checker. `brew upgrade --cask` remains available.
-- **Homebrew Cask Auto-Update**:
-  * The CI job `update-homebrew` automatically computes the SHA256 checksum of the published DMG.
-  * Updates `Casks/project-xiaochun.rb` on the `main` branch with the new version, download URL, and SHA256 hash.
-  * End users install and update via:
-    ```bash
-    brew tap FireTable/project-xiaochun https://github.com/FireTable/project-xiaochun
-    brew install --cask project-xiaochun
-    # or upgrade:
-    brew upgrade --cask project-xiaochun
-    ```
-
-### 7.4 Pre-Release Verification Checklist
-Before releasing or cutting a new version:
-1. `npx tsc --noEmit` passes with 0 errors.
-2. `cd src-tauri && cargo check` passes cleanly.
-3. GitHub secret `TAURI_SIGNING_PRIVATE_KEY` is set (otherwise the release workflow fails).
-4. Commit messages adhere to Conventional Commits: `chore(release): bump version to x.y.z`.
-
+- If changes touch motion smoothness, angular velocity, transition durations, or core dynamics parameters, update `src/config.ts`, `README.md`, and this file accordingly.

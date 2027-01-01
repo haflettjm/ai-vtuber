@@ -1,6 +1,6 @@
 # emage-onnx
 
-Offline toolchain that **slims, quantizes and optimizes** the EMAGE ONNX models used by 小蠢 (XiaoChun) in the browser, without retraining: slim `cls`-only step, INT8 MatMul + Conv weights, removal of dead cross-attention layers, and offline ORT graph optimization. (Formerly `emage-onnx-slim`; it is no longer only about slimming.)
+Offline toolchain that **slims, quantizes and optimizes** the EMAGE ONNX models used by the stage in the browser, without retraining: slim `cls`-only step, INT8 MatMul + Conv weights, removal of dead cross-attention layers, and offline ORT graph optimization. (Formerly `emage-onnx-slim`; it is no longer only about slimming.)
 It is a **companion of [VolgaGerm/emage-onnx-export](https://github.com/VolgaGerm/emage-onnx-export)** (sibling checkout `../emage-onnx-export`, the README-documented `export_onnx.py` + `--quantize` flow stays authoritative). This pack never modifies that repo: it only **reads** its `onnx/*.onnx` baselines, its `PantoMatrix` git history (to extract the model code at `MODEL_COMMIT=0bbb03d`) and `demo.wav`; everything it produces goes to `packages/emage-onnx/out/` (gitignored).
 
 中文说明: [README-CN.md](README-CN.md)
@@ -186,7 +186,6 @@ Not wired into any release flow: `publish-npm.yml` only publishes `packages/proj
 
 The deployable set is `out/final/`: `emage_step_int8.onnx`, `vq_{upper,hands,lower}_idx_int8.onnx`, `postprocess_int8.onnx` (71.59 MB, 57.72 MB with brotli q9). They use the names `config.ts` requests with `useInt8 = true`, so no code change is needed to switch to them.
 
-**Status in this repo (merged into `main`, shipped with v0.1.14)**: the five files are on the CDN at `https://cdn.firetable.tech/xiaochun/emage/` (SHA-256 and byte sizes identical to `out/final/`, HTTP 200, `access-control-allow-origin: *`, `content-encoding: zstd` when requested), `APP_CONFIG.emage.base` defaults to that URL for production builds, and `emage.cacheName` is `emage-models-v2` (file names are unchanged from the old INT8 set and Cache Storage is keyed by URL, so reusing the bucket would be confusing; `emageWorker.ts` deletes older `emage-models-*` buckets after a successful load). The old files at `https://cdn.firetable.tech/xiaochun/` are untouched, so older app builds keep working.
 
 1. Local trial: a gitignored `public/onnx-slim3/` holds symlinks to `out/final/*.onnx`; run the app with `VITE_EMAGE_BASE=/onnx-slim3` in `.env.local`.
 2. Deployment side: nothing else to change unless the Cloudflare/CI build environment sets `VITE_EMAGE_BASE_PROD` (then it overrides the new default and must be removed or set to `https://cdn.firetable.tech/xiaochun/emage`). `EMAGE_MODELS_BASE` in `wrangler*.jsonc` is not read by `src/` and was updated only for consistency.
@@ -194,7 +193,7 @@ The deployable set is `out/final/`: `emage_step_int8.onnx`, `vq_{upper,hands,low
 
 ## License and provenance
 
-* The scripts and docs in this package are XiaoChun's own and are MIT licensed ([LICENSE](LICENSE)). The package ships **no** weights or third-party model code.
+* The scripts and docs in this package are MIT licensed ([LICENSE](LICENSE)). The package ships **no** weights or third-party model code.
 * The weights they process are EMAGE from PantoMatrix: Hugging Face [`H-Liu1997/emage_audio`](https://huggingface.co/H-Liu1997/emage_audio) (model card license: **Apache-2.0**), trained on [BEAT2](https://huggingface.co/datasets/H-Liu1997/BEAT2) (dataset card license: Apache-2.0). The code repository [PantoMatrix/PantoMatrix](https://github.com/PantoMatrix/PantoMatrix) has **no LICENSE file at its root**, so the license of its code is unclear (the scripts extract the model code at `0bbb03d` into a local cache only and do not redistribute it). Papers and authors: see [NOTICE](NOTICE) (EMAGE, CVPR 2024; BEAT, ECCV 2022).
 * The ONNX files produced here are **derivative works** of those weights (wrapper export, cross-attention layers 0..3 removed, INT8 / Conv quantization, offline graph optimization; the `vq_*` / `postprocess` inputs come from [emage-onnx-export](https://github.com/VolgaGerm/emage-onnx-export), MIT). When you redistribute them, ship the full Apache-2.0 text ([LICENSE-APACHE-2.0](LICENSE-APACHE-2.0)) and [NOTICE](NOTICE) with them.
 * SMPL-X and FLAME body/face models have their own licenses (they usually restrict commercial use); this package neither contains nor uses them.

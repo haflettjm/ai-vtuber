@@ -406,9 +406,9 @@ All of them implement `Llm` in `src/llm.rs`. `<think>` blocks and code fences ar
 There are two ways to see her:
 
 - `/avatar`, a plain page that is part of the program;
-- `/stage`, the 3D stage from `theater/`, a fork of Project XiaoChun. `scripts/build-stage.sh` builds it into `stage/`. That needs large files which are not in this repository. Without it `/stage` shows the plain page.
+- `/stage`, the 3D stage from `theater/`. `scripts/build-stage.sh` builds it into `stage/`. That needs large files which are not in this repository. Without it `/stage` shows the plain page.
 
-The stage listens to `/avatar/voice`. It gets her sound ahead of time, the look of the stage, and moves to play. [theater/NOVA.md](../theater/NOVA.md) tells what was changed in the fork, and covers the small desktop app.
+The stage listens to `/avatar/voice`. It gets her sound ahead of time, the look of the stage, and moves to play. [theater/README.md](../theater/README.md) covers how it is built and the small desktop app.
 
 In a Mumble call, `src/video.rs` starts a hidden browser that draws the page behind `/stage` and sends its pictures to the call. Her camera is off when a call starts.
 
@@ -458,7 +458,7 @@ To join or leave, Nova replaces herself with a fresh start of the program, with 
 ## 13. Rules that must hold
 
 - **Loopback only.** The pages listen on `127.0.0.1`. There is no login.
-- **`x-vtuber: 1` on every `POST`.** Other websites cannot send it. Memory, learning, saved talks and the stage's eyes and ears also check the `Host` of a request.
+- **`x-vtuber: 1` on every `POST`.** Other websites cannot send it. Every route also checks the `Host` of a request, so a website that points its own name at `127.0.0.1` is refused.
 - **Keys only from the environment**, never in `config.toml` or a log.
 - **Trust.** Callers, chat and text from files are never trusted. They cannot start computer actions above tier 1, move the avatar around or change the persona.
 - **Under 18.** When someone says they are, flirting stops for 4 hours, and nothing is learned or noticed about emotes, moves and facts. This is a prompt and word matching, not an age check.
