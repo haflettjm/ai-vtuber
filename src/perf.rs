@@ -3,15 +3,18 @@ use serde_json::{json, Value};
 use std::{fs, path::PathBuf, sync::Mutex};
 
 /// Load of this computer, for the console. It keeps the last reading, since use of the processor is
-/// the difference between two.
+/// the difference between two, and caches percentages across concurrent polls inside 25 ticks (~250 ms).
 #[derive(Default)]
 pub struct Machine {
-    last: Mutex<Option<Ticks>>,
+    last: Mutex<Option<Sample>>,
 }
 
 #[derive(Clone, Copy)]
 // In clock ticks since the start: `busy` and `total` for the computer, `own` for Nova.
 struct Ticks { busy: u64, total: u64, own: u64 }
+
+#[derive(Clone, Copy)]
+struct Sample { ticks: Ticks, cpu: Option<f64>, own: Option<f64> }
 
 fn number(path: PathBuf) -> Option<u64> { fs::read_to_string(path).ok()?.trim().parse().ok() }
 
@@ -41,22 +44,37 @@ impl Machine {
         let now = fs::read_to_string("/proc/stat").ok().as_deref().and_then(cpu_ticks)
             .zip(fs::read_to_string("/proc/self/stat").ok().as_deref().and_then(own_ticks))
             .map(|((busy, total), own)| Ticks { busy, total, own });
-        let before = now.and_then(|n| self.last.lock().unwrap().replace(n));
-        let (cpu, own) = match (before, now) {
-            (Some(a), Some(b)) if b.total > a.total => {
-                let span = (b.total - a.total) as f64;
-                (Some(100.0 * b.busy.saturating_sub(a.busy) as f64 / span),
-                 Some(100.0 * cores * b.own.saturating_sub(a.own) as f64 / span))
+        let (cpu, own) = {
+            let mut last = self.last.lock().unwrap();
+            match (*last, now) {
+                (Some(prev), Some(curr)) if curr.total.saturating_sub(prev.ticks.total) >= 25 => {
+                    let span = (curr.total - prev.ticks.total) as f64;
+                    let c = Some(100.0 * curr.busy.saturating_sub(prev.ticks.busy) as f64 / span);
+                    let o = Some(100.0 * cores * curr.own.saturating_sub(prev.ticks.own) as f64 / span);
+                    *last = Some(Sample { ticks: curr, cpu: c, own: o });
+                    (c, o)
+                }
+                (Some(prev), Some(_)) => (prev.cpu, prev.own),
+                (None, Some(curr)) => {
+                    *last = Some(Sample { ticks: curr, cpu: None, own: None });
+                    (None, None)
+                }
+                _ => (None, None),
             }
-            _ => (None, None),
         };
         let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
         let total = kb(&mem, "MemTotal:");
+        let threads = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:")?.trim().parse::<u64>().ok());
+        let open_fds = fs::read_dir("/proc/self/fd").ok().map(|d| d.count() as u64);
         json!({
             "cpu_pct": cpu, "nova_cpu_pct": own, "cores": cores,
             "ram_used": total.zip(kb(&mem, "MemAvailable:")).map(|(t, a)| t.saturating_sub(a)), "ram_total": total,
             "nova_ram": kb(&status, "VmRSS:"),
+            "threads": threads,
+            "open_fds": open_fds,
             "gpu": gpu(),
         })
     }

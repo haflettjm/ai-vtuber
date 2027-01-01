@@ -277,14 +277,26 @@ async function pollUsage() {
   askingUsage = false;
 }
 let polling = false;
+let telemetry = null;
 async function poll() {
-  if (polling || document.hidden) return;
+  if (polling || document.hidden || document.documentElement.classList.contains('studio-embed')) return;
   polling = true;
   try {
-    const r = await fetch('/perf');
+    const r = await fetch('/telemetry');
     if (r.ok) {
-      machine = await r.json();
+      telemetry = await r.json();
+      machine = telemetry.machine || {};
       note('gpu', machine.gpu?.busy_pct); note('vram', machine.gpu?.vram_used); note('cpu', machine.cpu_pct); note('own', machine.nova_cpu_pct); note('ram', machine.ram_used);
+      const m2e = telemetry.histograms?.mouth_to_ear_ms?.window_5m?.p50;
+      const bi = telemetry.histograms?.barge_in_stop_ms?.window_5m?.p50;
+      const pi = telemetry.histograms?.pi_run_ms?.window_5m?.p50;
+      note('m2e', m2e); note('barge', bi); note('pi', pi);
+    } else {
+      const rp = await fetch('/perf');
+      if (rp.ok) {
+        machine = await rp.json();
+        note('gpu', machine.gpu?.busy_pct); note('vram', machine.gpu?.vram_used); note('cpu', machine.cpu_pct); note('own', machine.nova_cpu_pct); note('ram', machine.ram_used);
+      }
     }
   } catch (_) { machine = {}; dirty = true; }
   polling = false;

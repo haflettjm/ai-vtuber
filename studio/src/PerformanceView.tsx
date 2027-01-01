@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { UsagePanel } from './UsagePanel';
 import './performance.css';
 
@@ -11,6 +12,17 @@ export type PerformanceEntry = {
   warnings?: string[];
   phase?: string;
   rig_tier?: string;
+};
+
+type HistSummary = { count: number; p50: number | null; p95: number | null; p99: number | null; mean: number | null };
+type TelemetrySnapshot = {
+  uptime_s: number;
+  bus_events_per_s: number;
+  histograms: Record<string, { window_5m: HistSummary; session: HistSummary }>;
+  counters: Record<string, number>;
+  gauges: Record<string, number>;
+  machine?: { cpu_pct?: number | null; nova_cpu_pct?: number | null; open_fds?: number | null; threads?: number | null };
+  recent_traces?: Array<{ trace_id: string; kind: string; duration_ms: number; span_count: number; errors: number }>;
 };
 
 type PerformanceTab = 'events' | 'usage';
@@ -80,6 +92,24 @@ function EventRow({ entry }: { entry: PerformanceEntry }) {
 }
 
 export function PerformanceView({ entries, tab, onTabChange, filter, onFilterChange }: Props) {
+  const [snap, setSnap] = useState<TelemetrySnapshot | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const res = await fetch('/telemetry');
+        if (res.ok && alive) setSnap(await res.json());
+      } catch { /* ignore transient poll failure */ }
+    };
+    void load();
+    const id = setInterval(() => void load(), 3000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+  const fmt = (h?: { window_5m: HistSummary }) => {
+    const w = h?.window_5m;
+    if (!w || !w.count || w.p50 == null) return '--';
+    return `${Math.round(w.p50)} / ${Math.round(w.p95 ?? w.p50)} / ${Math.round(w.p99 ?? w.p95 ?? w.p50)} ms`;
+  };
   const shown = tab === 'events' ? entries.filter(entry => filter === 'all'
     || (filter === 'avatar' ? entry.eventType === 'avatar_telemetry' : entry.eventType !== 'avatar_telemetry')) : [];
 
@@ -95,6 +125,18 @@ export function PerformanceView({ entries, tab, onTabChange, filter, onFilterCha
       </div>
       {tab === 'events' && <span className="perf-count">{shown.length} {shown.length === 1 ? 'event' : 'events'}</span>}
     </div>
+    {tab === 'events' && snap && <dl className="perf-metrics" aria-label="Rolling latency p50, p95, p99 (5m)">
+      <div><dt>Mouth to ear</dt><dd>{fmt(snap.histograms.mouth_to_ear_ms)}</dd></div>
+      <div><dt>Barge-in stop</dt><dd>{fmt(snap.histograms.barge_in_stop_ms)}</dd></div>
+      <div><dt>Speaker LLM</dt><dd>{fmt(snap.histograms.speaker_total_ms)}</dd></div>
+      <div><dt>TTS first audio</dt><dd>{fmt(snap.histograms.tts_ttfa_ms)}</dd></div>
+      <div><dt>Operator</dt><dd>{fmt(snap.histograms.operator_ms)}</dd></div>
+      <div><dt>Memory</dt><dd>{fmt(snap.histograms.memory_retrieve_ms)}</dd></div>
+      <div><dt>Pi harness</dt><dd>{fmt(snap.histograms.pi_run_ms)}</dd></div>
+      <div><dt>Bus rate</dt><dd>{snap.bus_events_per_s.toFixed(1)}/s</dd></div>
+      <div><dt>Bus lagged</dt><dd>{snap.counters.bus_lagged_total ?? 0}</dd></div>
+      <div><dt>Threads / FDs</dt><dd>{snap.machine?.threads ?? '--'} / {snap.machine?.open_fds ?? '--'}</dd></div>
+    </dl>}
     {tab === 'events' ? <>
       <div className="perf-filters" role="group" aria-label="Performance event type">
         {filters.map(([id, label]) => <button type="button" key={id} className="filter" aria-pressed={filter === id}
