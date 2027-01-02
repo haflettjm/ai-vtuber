@@ -110,18 +110,136 @@ function clampSwing(values: Float32Array, offset: number, maxAngle: number) {
 // 库生成的 track 名字后缀用的是 VRM 实际节点名("J_Bip_L_Shoulder"),
 // 跟我们 ANTI_CLIP_BONES 的 humanoid 规范名("leftShoulder")对不上。
 // 用 vrm.humanoid 反向查:遍历 humanoid 找到 name 匹配的节点,返回规范名。
+const FINGER_HUMANOID_NAMES = [
+  'leftThumbMetacarpal', 'leftThumbProximal', 'leftThumbDistal',
+  'leftIndexProximal', 'leftIndexIntermediate', 'leftIndexDistal',
+  'leftMiddleProximal', 'leftMiddleIntermediate', 'leftMiddleDistal',
+  'leftRingProximal', 'leftRingIntermediate', 'leftRingDistal',
+  'leftLittleProximal', 'leftLittleIntermediate', 'leftLittleDistal',
+  'rightThumbMetacarpal', 'rightThumbProximal', 'rightThumbDistal',
+  'rightIndexProximal', 'rightIndexIntermediate', 'rightIndexDistal',
+  'rightMiddleProximal', 'rightMiddleIntermediate', 'rightMiddleDistal',
+  'rightRingProximal', 'rightRingIntermediate', 'rightRingDistal',
+  'rightLittleProximal', 'rightLittleIntermediate', 'rightLittleDistal',
+];
+
 function buildNodeToHumanoidMap(vrm: VRM): Map<string, string> {
   const map = new Map<string, string>();
   const names = ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head',
     'leftShoulder', 'leftUpperArm', 'leftLowerArm', 'leftHand',
     'rightShoulder', 'rightUpperArm', 'rightLowerArm', 'rightHand',
     'leftUpperLeg', 'leftLowerLeg', 'leftFoot', 'leftToes',
-    'rightUpperLeg', 'rightLowerLeg', 'rightFoot', 'rightToes'];
+    'rightUpperLeg', 'rightLowerLeg', 'rightFoot', 'rightToes',
+    ...FINGER_HUMANOID_NAMES];
   for (const hname of names) {
     const node = vrm.humanoid.getNormalizedBoneNode(hname as any);
     if (node) map.set(node.name, hname);
   }
   return map;
+}
+
+// Synthesizes missing distal/intermediate finger and thumb tracks on partial-finger VRMA clips
+// (for example poke-fingers.vrma, shh-lean.vrma, cheer-up.vrma) so omitted joints never freeze
+// straight at 0 degrees while adjacent fingers curl.
+function completePartialFingerTracks(
+  clip: THREE.AnimationClip,
+  vrm: VRM,
+  nodeToHname: Map<string, string>,
+): void {
+  const trackByHname = new Map<string, THREE.KeyframeTrack>();
+  for (const track of clip.tracks) {
+    if (!track.name.endsWith('.quaternion')) continue;
+    const dot = track.name.lastIndexOf('.');
+    if (dot < 0) continue;
+    const hname = nodeToHname.get(track.name.slice(0, dot));
+    if (hname) trackByHname.set(hname, track);
+  }
+
+  const qTmp = new THREE.Quaternion();
+  const eTmp = new THREE.Euler(0, 0, 0, 'XYZ');
+  const fingerNames = ['Index', 'Middle', 'Ring', 'Little'] as const;
+  const thumbTargets: Record<'Metacarpal' | 'Proximal' | 'Distal', { relaxed: [number, number, number]; fist: [number, number, number] }> = {
+    Metacarpal: { relaxed: [-0.06, 0.12, -0.10], fist: [-0.12, 0.36, -0.30] },
+    Proximal: { relaxed: [-0.03, 0.08, -0.12], fist: [-0.08, 0.30, -0.42] },
+    Distal: { relaxed: [0.0, 0.04, -0.08], fist: [0.0, 0.14, -0.28] },
+  };
+
+  for (const [side, sign] of [['left', 1], ['right', -1]] as const) {
+    const hasAnyFinger = FINGER_HUMANOID_NAMES.some((n) => n.startsWith(side) && trackByHname.has(n));
+    if (!hasAnyFinger) continue;
+
+    // Sub-case A: Finger has Proximal track, missing Intermediate or Distal.
+    for (const finger of fingerNames) {
+      const proxHname = `${side}${finger}Proximal`;
+      const proxTrack = trackByHname.get(proxHname);
+      if (!proxTrack) continue;
+      const times = proxTrack.times;
+      const pVals = proxTrack.values;
+      const frameCount = times.length;
+      if (frameCount === 0) continue;
+
+      for (const [part, ratio, cap] of [['Intermediate', 0.72, 1.55], ['Distal', 0.48, 1.20]] as const) {
+        const hname = `${side}${finger}${part}`;
+        if (trackByHname.has(hname)) continue;
+        const node = vrm.humanoid.getNormalizedBoneNode(hname as any);
+        if (!node) continue;
+        const outVals = new Float32Array(frameCount * 4);
+        for (let k = 0; k < frameCount; k++) {
+          const idx = k * 4;
+          qTmp.set(pVals[idx], pVals[idx + 1], pVals[idx + 2], pVals[idx + 3]);
+          eTmp.setFromQuaternion(qTmp, 'XYZ');
+          const curlMag = Math.max(0.14, Math.abs(eTmp.z));
+          const curlSign = eTmp.z !== 0 ? Math.sign(eTmp.z) : -sign;
+          eTmp.set(0, 0, curlSign * Math.min(cap, curlMag * ratio), 'XYZ');
+          qTmp.setFromEuler(eTmp);
+          outVals[idx] = qTmp.x;
+          outVals[idx + 1] = qTmp.y;
+          outVals[idx + 2] = qTmp.z;
+          outVals[idx + 3] = qTmp.w;
+        }
+        const newTrack = new THREE.QuaternionKeyframeTrack(`${node.name}.quaternion`, times.slice(), outVals);
+        clip.tracks.push(newTrack);
+        trackByHname.set(hname, newTrack);
+      }
+    }
+
+    // Sub-case B: Hand has curled fingers, missing one or more thumb tracks.
+    const refTrack = trackByHname.get(`${side}MiddleProximal`)
+      ?? trackByHname.get(`${side}RingProximal`)
+      ?? trackByHname.get(`${side}IndexProximal`);
+    if (!refTrack) continue;
+    const refTimes = refTrack.times;
+    const refVals = refTrack.values;
+    const refCount = refTimes.length;
+    if (refCount === 0) continue;
+
+    for (const part of ['Metacarpal', 'Proximal', 'Distal'] as const) {
+      const hname = `${side}Thumb${part}`;
+      if (trackByHname.has(hname)) continue;
+      const node = vrm.humanoid.getNormalizedBoneNode(hname as any);
+      if (!node) continue;
+      const { relaxed, fist } = thumbTargets[part];
+      const outVals = new Float32Array(refCount * 4);
+      for (let k = 0; k < refCount; k++) {
+        const idx = k * 4;
+        qTmp.set(refVals[idx], refVals[idx + 1], refVals[idx + 2], refVals[idx + 3]);
+        eTmp.setFromQuaternion(qTmp, 'XYZ');
+        const fistT = THREE.MathUtils.clamp((Math.abs(eTmp.z) - 0.35) / 0.95, 0, 1);
+        const x = THREE.MathUtils.lerp(relaxed[0], fist[0], fistT);
+        const y = THREE.MathUtils.lerp(relaxed[1], fist[1], fistT);
+        const z = THREE.MathUtils.lerp(relaxed[2], fist[2], fistT);
+        eTmp.set(x, sign * y, sign * z, 'XYZ');
+        qTmp.setFromEuler(eTmp);
+        outVals[idx] = qTmp.x;
+        outVals[idx + 1] = qTmp.y;
+        outVals[idx + 2] = qTmp.z;
+        outVals[idx + 3] = qTmp.w;
+      }
+      const newTrack = new THREE.QuaternionKeyframeTrack(`${node.name}.quaternion`, refTimes.slice(), outVals);
+      clip.tracks.push(newTrack);
+      trackByHname.set(hname, newTrack);
+    }
+  }
 }
 
 export interface RetargetOptions {
@@ -256,6 +374,9 @@ export function retargetClip(
   if (harmonizedFrames > 0) {
     console.log(`[Retarget] harmonized torso curvature on ${harmonizedFrames} frame(s)`);
   }
+
+  // 4.6) Complete missing thumb/distal finger tracks on partial-finger VRMA clips
+  completePartialFingerTracks(clip, vrm, nodeToHname);
 
   // 5) 轨迹 low-pass 四元数平滑滤波 (消除高频抖动，大幅提升动作丝滑度)
   for (const track of clip.tracks) {

@@ -35,6 +35,8 @@ export interface PlayMotionOptions {
    * 仅在特定需要原地跑步或漫游动画时可显式开启。
    */
   lockHipsXZ?: boolean;
+  /** Keep clip hips Y intact (required for low GoGo Loco sit/kneel/lay/float poses). */
+  preserveHipsY?: boolean;
   /**
    * 动作截取时间区间 [startTime, endTime]（秒）。
    * 用于掐掉动捕原始素材首尾的 T-Pose / A-Pose 标定帧。
@@ -298,7 +300,7 @@ export class UniversalMotionController {
         const fixXZ = !!options?.lockHipsXZ;
         // 2. 垂直高度保护：若动作起始帧 Y 偏离模型 restY 超过阈值 (如 AI 生成动捕在 Y=2.10m 烘焙导致空中漂浮)，
         //    自动将起始帧基准高度平移校准至 restY，同时 100% 完整保留起跳/下蹲等相对运动幅度！
-        const fixY = Math.abs(offY) > 0.25;
+        const fixY = !options?.preserveHipsY && offY > 0.45;
 
         if (fixXZ || fixY) {
           for (let i = 0; i < t.values.length; i += 3) {
