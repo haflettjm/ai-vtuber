@@ -1511,19 +1511,22 @@ if body and body.data.shape_keys:
     bind_expr("surprised", [("Brow - Surprise", 0.9), ("Eye - Surprise", 0.85)])
     bind_expr("relaxed", [("Eyes - Blink Calm", 0.75), ("Mouth - Relax", 0.75)])
 
-# Add SpringBone chains on hair/ear/tail/bust root bones
+# Add SpringBone chains on hair/ear/tail/skirt/ribbon root bones (skip boob/breast; dangle.js repairs those cleanly)
 sb = ext.spring_bone1
 sb.springs.clear()
 visited = set()
 for b in arm.data.bones:
     low = b.name.lower()
-    if b.parent and any(k in low for k in ("hair", "pigtail", "bang", "tail", "ear", "boob", "breast", "skirt", "ribbon")):
-        if not any(k in b.parent.name.lower() for k in ("hair", "pigtail", "bang", "tail", "ear", "boob", "breast", "skirt", "ribbon")):
+    if any(k in low for k in ("boob", "breast")):
+        continue
+    if b.parent and any(k in low for k in ("hair", "pigtail", "bang", "tail", "ear", "skirt", "ribbon")):
+        if not any(k in b.parent.name.lower() for k in ("hair", "pigtail", "bang", "tail", "ear", "skirt", "ribbon")):
             chain = []
             cur = b
             while cur and cur.name not in visited and len(chain) < 8:
-                visited.add(cur.name)
-                chain.append(cur)
+                if not chain or (cur.head_local - chain[-1].head_local).length >= 0.008:
+                    visited.add(cur.name)
+                    chain.append(cur)
                 cur = cur.children[0] if cur.children else None
             if len(chain) >= 2:
                 sp = sb.springs.add()
@@ -1531,9 +1534,9 @@ for b in arm.data.bones:
                 for jb in chain:
                     j = sp.joints.add()
                     j.node.bone_name = jb.name
-                    j.stiffness = 0.7 if "boob" in low or "breast" in low else 0.45
-                    j.drag_force = 0.45
-                    j.hit_radius = 0.025
+                    j.stiffness = 0.58
+                    j.drag_force = 0.52
+                    j.hit_radius = 0.016
 
 # Cap any oversized FBX-embedded textures at 1024px so VRM loads fast in WebGL
 for img in bpy.data.images:
@@ -1677,6 +1680,103 @@ def patch_vrm_glb_materials(vrm_path: pathlib.Path, slot_textures: dict[str, dic
             pbr = mat.setdefault("pbrMetallicRoughness", {})
             pbr["baseColorFactor"] = [float(x) for x in ov["color"]]
             pbr.pop("baseColorTexture", None)
+
+    # Patch VRMC_springBone with body/head/glasses colliders, non-zero hair gravity, and zero-length joint filtering.
+    sb = gltf.get("extensions", {}).get("VRMC_springBone")
+    hb = gltf.get("extensions", {}).get("VRMC_vrm", {}).get("humanoid", {}).get("humanBones", {})
+    nodes = gltf.get("nodes", [])
+    if isinstance(sb, dict) and isinstance(hb, dict) and nodes:
+        colliders: list[dict[str, Any]] = []
+        group_indices: dict[str, int] = {}
+        collider_groups: list[dict[str, Any]] = []
+
+        def node_of(hbone: str) -> int | None:
+            entry = hb.get(hbone)
+            ni = entry.get("node") if isinstance(entry, dict) else None
+            return ni if isinstance(ni, int) and 0 <= ni < len(nodes) else None
+
+        def add_group(gname: str, specs: list[tuple[str, dict[str, Any]]]) -> None:
+            c_idxs: list[int] = []
+            for hbone, shape in specs:
+                ni = node_of(hbone)
+                if ni is None:
+                    continue
+                c_idxs.append(len(colliders))
+                colliders.append({"node": ni, "shape": shape})
+            if c_idxs:
+                group_indices[gname] = len(collider_groups)
+                collider_groups.append({"name": gname, "colliders": c_idxs})
+
+        add_group("Head", [
+            ("head", {"sphere": {"offset": [0.0, 0.072, 0.022], "radius": 0.074}}),
+            ("neck", {"sphere": {"offset": [0.0, 0.050, 0.005], "radius": 0.052}}),
+        ])
+        add_group("Torso", [
+            ("chest", {"capsule": {"offset": [0.0, 0.020, 0.010], "tail": [0.0, 0.160, 0.015], "radius": 0.095}}),
+            ("spine", {"sphere": {"offset": [0.0, 0.040, 0.005], "radius": 0.088}}),
+            ("hips", {"sphere": {"offset": [0.0, 0.0, 0.0], "radius": 0.105}}),
+        ])
+        add_group("Arms", [
+            ("leftUpperArm", {"capsule": {"offset": [0.0, 0.0, 0.0], "tail": [0.0, 0.210, 0.0], "radius": 0.042}}),
+            ("rightUpperArm", {"capsule": {"offset": [0.0, 0.0, 0.0], "tail": [0.0, 0.210, 0.0], "radius": 0.042}}),
+            ("leftLowerArm", {"capsule": {"offset": [0.0, 0.0, 0.0], "tail": [0.0, 0.190, 0.0], "radius": 0.036}}),
+            ("rightLowerArm", {"capsule": {"offset": [0.0, 0.0, 0.0], "tail": [0.0, 0.190, 0.0], "radius": 0.036}}),
+            ("leftHand", {"sphere": {"offset": [0.0, 0.040, 0.0], "radius": 0.036}}),
+            ("rightHand", {"sphere": {"offset": [0.0, 0.040, 0.0], "radius": 0.036}}),
+        ])
+        add_group("Legs", [
+            ("leftUpperLeg", {"capsule": {"offset": [0.0, -0.020, 0.0], "tail": [0.0, -0.320, 0.0], "radius": 0.068}}),
+            ("rightUpperLeg", {"capsule": {"offset": [0.0, -0.020, 0.0], "tail": [0.0, -0.320, 0.0], "radius": 0.068}}),
+        ])
+
+        sb["colliders"] = colliders
+        sb["colliderGroups"] = collider_groups
+
+        def t_len(node_idx: int) -> float:
+            tr = nodes[node_idx].get("translation", [0.0, 0.0, 0.0])
+            return (float(tr[0]) ** 2 + float(tr[1]) ** 2 + float(tr[2]) ** 2) ** 0.5
+
+        patched_springs: list[dict[str, Any]] = []
+        for sp in sb.get("springs", []):
+            raw_joints = sp.get("joints", [])
+            if not raw_joints:
+                continue
+            kept = [raw_joints[0]]
+            for j in raw_joints[1:]:
+                ni = j.get("node")
+                if isinstance(ni, int) and 0 <= ni < len(nodes) and t_len(ni) >= 0.008:
+                    kept.append(j)
+            if len(kept) < 2:
+                continue
+            first_node_idx = kept[0]["node"]
+            low = str(nodes[first_node_idx].get("name", sp.get("name", ""))).lower()
+            if "bang" in low:
+                stiffness, gravity_power, drag_force, hit_radius = 0.95, 0.12, 0.58, 0.012
+                gnames = ("Head", "Torso", "Arms")
+            elif "hair" in low or "pigtail" in low:
+                stiffness, gravity_power, drag_force, hit_radius = 0.58, 0.14, 0.52, 0.016
+                gnames = ("Head", "Torso", "Arms")
+            elif "ear" in low:
+                stiffness, gravity_power, drag_force, hit_radius = 1.05, 0.02, 0.50, 0.015
+                gnames = ("Head",)
+            elif "skirt" in low or "tail" in low or "ribbon" in low:
+                stiffness, gravity_power, drag_force, hit_radius = 0.55, 0.10, 0.48, 0.020
+                gnames = ("Torso", "Arms", "Legs")
+            else:
+                stiffness, gravity_power, drag_force, hit_radius = 0.60, 0.10, 0.50, 0.016
+                gnames = ("Head", "Torso", "Arms")
+            for j in kept:
+                j["stiffness"] = stiffness
+                j["gravityPower"] = gravity_power
+                j["dragForce"] = drag_force
+                j["hitRadius"] = hit_radius
+                j["gravityDir"] = [0.0, -1.0, 0.0]
+            sp["joints"] = kept
+            sp["colliderGroups"] = [group_indices[g] for g in gnames if g in group_indices]
+            if not sp.get("name"):
+                sp["name"] = str(nodes[first_node_idx].get("name", ""))
+            patched_springs.append(sp)
+        sb["springs"] = patched_springs
 
     new_json = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
     pad = (-len(new_json)) % 4

@@ -16,6 +16,7 @@ import { saveLook, setLook } from './look';
 import { isNovaDesktop } from './mode';
 import { dangle } from './dangle';
 import { motionAssetManager } from '@/motion/pipeline/motionAssetManager';
+import { arbitrateCanonicalEyelids } from '@/motion/mannequin/canonicalMannequin';
 import { endPageReply } from './pageVoice';
 import { trouble } from './trouble';
 
@@ -673,10 +674,10 @@ function moveFace(dt) {
       }
     }
 
-    // Drive Sky/Nillie hand-sculpted artist morphs directly alongside ARKit-52.
+    // Drive Sky/Nillie hand-sculpted artist morphs directly alongside ARKit-52 via the canonical eyelid arbiter.
     const hasArtistRig = extraMorphSprings.has('Mouth - Smirk');
+    const artistGoal = {};
     if (hasArtistRig) {
-      const artistGoal = {};
       const baseMood = ARTIST_MOOD_RECIPES[emotion];
       if (baseMood) {
         for (const [k, v] of Object.entries(baseMood)) {
@@ -686,16 +687,35 @@ function moveFace(dt) {
       for (const [k, v] of Object.entries(recipeArtist)) {
         artistGoal[k] = Math.max(artistGoal[k] ?? 0, v);
       }
-      if (rawBlink > 0.02) {
-        artistGoal['Eye - Blink L'] = Math.max(artistGoal['Eye - Blink L'] ?? 0, rawBlink);
-        artistGoal['Eye - Blink R'] = Math.max(artistGoal['Eye - Blink R'] ?? 0, rawBlink);
-      }
+    }
+    const rawEyeBlinkL = Math.max(add[ARKIT_IDX.eyeBlinkLeft], (faces.standard.eyeBlinkLeft ?? 0) * .8, rawBlink * (1 - .8 * faces.over.eyes));
+    const rawEyeBlinkR = Math.max(add[ARKIT_IDX.eyeBlinkRight], (faces.standard.eyeBlinkRight ?? 0) * .8, rawBlink * (1 - .8 * faces.over.eyes));
+    const rawWideL = Math.max(add[ARKIT_IDX.eyeWideLeft], (faces.standard.eyeWideLeft ?? 0) * .8, artistGoal['Eye - Surprise'] ?? 0);
+    const rawWideR = Math.max(add[ARKIT_IDX.eyeWideRight], (faces.standard.eyeWideRight ?? 0) * .8, artistGoal['Eye - Surprise'] ?? 0);
+    const lids = arbitrateCanonicalEyelids({
+      blinkL: rawEyeBlinkL,
+      blinkR: rawEyeBlinkR,
+      happyArchL: artistGoal['Eye - Blink Happy L'] ?? 0,
+      happyArchR: artistGoal['Eye - Blink Happy R'] ?? 0,
+      sleepyL: artistGoal['Eye - Blink Sleepy L'] ?? 0,
+      sleepyR: artistGoal['Eye - Blink Sleepy R'] ?? 0,
+      wideL: rawWideL,
+      wideR: rawWideR,
+      hasArtistRig,
+    });
+    if (hasArtistRig) {
+      artistGoal['Eye - Blink L'] = lids.artistBlinkL;
+      artistGoal['Eye - Blink R'] = lids.artistBlinkR;
+      artistGoal['Eye - Blink Happy L'] = lids.artistHappyL;
+      artistGoal['Eye - Blink Happy R'] = lids.artistHappyR;
+      artistGoal['Eye - Blink Sleepy L'] = lids.artistSleepyL;
+      artistGoal['Eye - Blink Sleepy R'] = lids.artistSleepyR;
+      artistGoal['Eye - Surprise'] = lids.artistSurprise;
       for (const [name, sp] of extraMorphSprings) {
         const list = meshMorphs.get(name);
         if (!list) continue;
         let g = artistGoal[name] ?? 0;
         if (/^Mouth\s-|^Oh$/i.test(name)) g *= openDuck;
-        else if (/^Eye\s-\sBlink\s(?:Happy|Sleepy)/i.test(name)) g *= blinkDuck;
         const val = clamp(glide(sp, g, /Blink/i.test(name) ? 24 : 11, Math.min(dt, 0.05)), 0, 1.6);
         if (val > 0.04) stageTel.faceActiveSet.add(name);
         for (const { influences, index } of list) influences[index] = val;
@@ -706,11 +726,11 @@ function moveFace(dt) {
     for (let i = 0; i < 52; i++) {
       const n = ARKIT_52[i];
       let val;
-      if (n === 'eyeBlinkLeft' || n === 'eyeBlinkRight') {
-        val = Math.max(add[i], (faces.standard[n] ?? 0) * .8, rawBlink * (1 - .8 * faces.over.eyes));
-      } else {
-        val = Math.max(morphState[i], said[i], add[i], (faces.standard[n] ?? 0) * .8);
-      }
+      if (n === 'eyeBlinkLeft') val = lids.arkitBlinkL;
+      else if (n === 'eyeBlinkRight') val = lids.arkitBlinkR;
+      else if (n === 'eyeWideLeft') val = lids.arkitWideL;
+      else if (n === 'eyeWideRight') val = lids.arkitWideR;
+      else val = Math.max(morphState[i], said[i], add[i], (faces.standard[n] ?? 0) * .8);
       val = clamp(val, 0, 1);
       if (val >= 0.05) stageTel.faceActiveSet.add(n);
       if (n === 'mouthSmileLeft' || n === 'mouthSmileRight') smileMax = Math.max(smileMax, val);
@@ -756,6 +776,32 @@ const CLIP_LOOKS = {
   pokeFingers: [{ t: .2, w: ['soft', 'down', 'away'], s: .85 }],
   sleepyNod: [{ t: .7, w: ['shut', 'soft'], s: .95 }, { t: 2.5, w: ['wide', 'gasp'], s: .75 }, { t: 3.1, w: ['smile'], s: .7 }],
 };
+const UPPER_BODY_COMPAT_CLIPS = new Set([
+  'singleHandWave', 'waving', 'detailNarrate', 'gentleEncourage', 'explainPoint',
+  'fistThinking', 'thinking', 'bowSalute', 'cheerUp', 'relaxStretch', 'sleepyNod',
+  'swayIdle', 'handHeart', 'catPaws', 'puppyPaws', 'fistCute', 'pokeDimple',
+  'pokeFingers', 'poutHum', 'shhLean', 'impatientWait', 'gazeObserve',
+  'fingerObserve', 'checkTime',
+]);
+const EMOTE_CONTACTS = {
+  pokeDimple: [{ start: 0.35, end: 1.75, goal: { rh: 'cheek', rf: 'point' }, weight: 0.74 }],
+  shhLean: [{ start: 0.45, end: 5.00, goal: { rh: 'lips', rf: 'point' }, weight: 0.78 }],
+  fistThinking: [{ start: 0.35, end: 10.0, goal: { rh: 'chin', rf: 'fist' }, weight: 0.68 }],
+  thinking: [{ start: 0.35, end: 10.0, goal: { rh: 'chin', rf: 'soft' }, weight: 0.65 }],
+  catPaws: [{ start: 0.20, end: 2.35, goal: { lh: 'paws', rh: 'paws', lf: 'fist', rf: 'fist' }, weight: 0.54 }],
+  puppyPaws: [{ start: 0.20, end: 2.35, goal: { lh: 'paws', rh: 'paws', lf: 'soft', rf: 'soft' }, weight: 0.52 }],
+  fistCute: [{ start: 0.20, end: 2.20, goal: { lh: 'paws', rh: 'paws', lf: 'fist', rf: 'fist' }, weight: 0.50 }],
+};
+function isSeatedOrUprightGogo(poseId) {
+  return Boolean(poseId) && !/^gogo_(lay|prone|all_fours|float$)/.test(poseId);
+}
+function clearGogoPoseRemote() {
+  fetch('/avatar/stage', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-vtuber': '1' },
+    body: JSON.stringify({ set: { gogo_pose: 'none' } }),
+  }).catch(() => {});
+}
 const FILLER_CLIPS = new Set(['think', 'nod']);
 const BACKEND_GESTURES = new Set([
   'present', 'dismiss', 'wave', 'big_wave', 'nod', 'shake', 'shrug', 'bow', 'salute', 'point',
@@ -823,9 +869,40 @@ function playScriptedClip(clipId, label) {
   activeClipId = clipId;
   activeMoveName = '';
   stageTel.gesturesInWindow.add(label);
-  const catUrl = MOTION_CATALOG[clipId]?.url ?? '';
+  const catItem = MOTION_CATALOG[clipId];
+  const catUrl = catItem?.url ?? '';
   looks = CLIP_LOOKS[clipId] ? { list: CLIP_LOOKS[clipId], url: catUrl } : { list: null, url: '' };
   if (CLIP_LOOKS[clipId]) faceUntil = now + 4500;
+  const contacts = EMOTE_CONTACTS[clipId] ?? null;
+
+  const useSeatedOverlay = Boolean(activeGogoPose)
+    && isSeatedOrUprightGogo(activeGogoPose)
+    && (UPPER_BODY_COMPAT_CLIPS.has(clipId) || gogoStationary);
+  if (useSeatedOverlay && vrmEngine.currentVRM && catItem && vrmEngine.mannequin?.playUpperBodyClip) {
+    vrmEngine.mannequin?.clear?.(0.2);
+    const vrmNow = vrmEngine.currentVRM;
+    vrmEngine.motionPipeline.universalMotion.parseToClip(catItem.url, vrmNow, catItem)
+      .then(clip => {
+        if (!activeGogoPose || vrmEngine.currentVRM !== vrmNow) return;
+        const { duration } = vrmEngine.mannequin.playUpperBodyClip(vrmNow, clip, {
+          fadeDuration: 0.38,
+          timeScale: CLIP_TIME_SCALE,
+          contacts,
+        });
+        const wallMs = Math.max(2000, ((duration || 3.4) - .45) * 1000);
+        gestureUntil = performance.now() + wallMs;
+        if (comboQueue.length > 0 && !comboTimer) comboTimer = setTimeout(runNextComboStep, Math.max(400, wallMs - 450));
+      })
+      .catch(e => {
+        console.warn('emote overlay', label, clipId, e);
+        if (comboQueue.length > 0 && !comboTimer) comboTimer = setTimeout(runNextComboStep, 300);
+      });
+    return;
+  }
+
+  vrmEngine.mannequin?.stopUpperBodyClip?.(0.2);
+  vrmEngine.mannequin?.clear?.(0.25);
+  vrmEngine.mannequin?.setEmoteContacts?.(contacts, CLIP_TIME_SCALE);
   vrmEngine.playMotion(clipId, { loop: false, fadeDuration: .8, timeScale: CLIP_TIME_SCALE })
     .then(({ duration }) => {
       const wallMs = Math.max(2000, ((duration || 3.4) / CLIP_TIME_SCALE - .45) * 1000);
@@ -872,8 +949,10 @@ function resolveComboStep(raw, auto) {
 function performCombo(parts, opts = {}) {
   const isAuto = Boolean(opts.auto);
   const now = performance.now();
-  const clipBusy = now < Math.max(ownUntil, gestureUntil) || Boolean(vrmEngine.motionPipeline?.universalMotion?.isActive?.());
-  if (isAuto && (activeGogoPose || clipBusy || comboQueue.length > 0 || hasExplicitReplyEmote || now < buildingMoveUntil)) return;
+  const clipBusy = now < Math.max(ownUntil, gestureUntil)
+    || Boolean(!activeGogoPose && vrmEngine.motionPipeline?.universalMotion?.isActive?.())
+    || Boolean(vrmEngine.mannequin?.isUpperBodyClipActive?.());
+  if (isAuto && ((activeGogoPose && !isSeatedOrUprightGogo(activeGogoPose)) || clipBusy || comboQueue.length > 0 || hasExplicitReplyEmote || now < buildingMoveUntil)) return;
   const steps = parts.slice(0, 4).map(p => resolveComboStep(p, isAuto)).filter(Boolean);
   if (!steps.length) return;
   if (!isAuto) clearCombo();
@@ -896,8 +975,19 @@ function scheduleExplicitFromReply(lines, cues = []) {
     let rawCue = '';
     if (inner.includes(':')) {
       const [k, v] = inner.split(':', 2).map(s => s.trim());
+      if (k === 'move') {
+        hasExplicitReplyEmote = true;
+        return;
+      }
       if (k === 'face' || k === 'emotion') {
         if (!skipLateLocal) replyTimers.push(setTimeout(() => applyFaceRecipe(v, 5200), delayMs));
+        return;
+      }
+      if (k === 'mannequin' || k === 'pose') {
+        if (!skipLateLocal) replyTimers.push(setTimeout(() => {
+          if (v === 'clear' || v === 'rest') vrmEngine.mannequin?.clear?.(0.35);
+          else vrmEngine.mannequin?.setTarget?.({ rh: v, rf: 'soft' }, 4.0);
+        }, delayMs));
         return;
       }
       if (k === 'gesture' || k === 'emote') rawCue = v;
@@ -968,11 +1058,6 @@ function gesture(raw, tries = 0, opts = {}) {
     if (name === 'laugh') faceUntil = now + 2200;
     return;
   }
-  if (activeGogoPose) {
-    if (opts.auto) return;
-    activeGogoPose = '';
-    syncBodyTurn();
-  }
   const own = learned.get(clean) ?? learned.get(name);
   const found = own ? null : (lookupClipIds(clean) ?? lookupClipIds(name));
   // A new line clears the clip that is playing, so a gesture on its first words waits for the body to start.
@@ -980,8 +1065,22 @@ function gesture(raw, tries = 0, opts = {}) {
   if ((found || own) && wait > 0 && tries < 12) return void setTimeout(() => gesture(raw, tries + 1, opts), wait);
   if (own) return perform(own, { auto: Boolean(opts.auto) && Boolean(own.auto) });
   if (!found) return;
+  const pickedClipId = activeGogoPose
+    ? (found.list.find(id => UPPER_BODY_COMPAT_CLIPS.has(id)) ?? found.list[0])
+    : found.list[Math.floor(Math.random() * found.list.length)];
+  if (activeGogoPose) {
+    const canOverlay = isSeatedOrUprightGogo(activeGogoPose) && (UPPER_BODY_COMPAT_CLIPS.has(pickedClipId) || gogoStationary);
+    if (!canOverlay) {
+      if (opts.auto || gogoStationary) return;
+      activeGogoPose = '';
+      syncBodyTurn();
+      clearGogoPoseRemote();
+    }
+  }
   const isAuto = Boolean(opts.auto);
-  const clipBusy = now < Math.max(ownUntil, gestureUntil) || Boolean(vrmEngine.motionPipeline?.universalMotion?.isActive?.());
+  const clipBusy = now < Math.max(ownUntil, gestureUntil)
+    || Boolean(!activeGogoPose && vrmEngine.motionPipeline?.universalMotion?.isActive?.())
+    || Boolean(vrmEngine.mannequin?.isUpperBodyClipActive?.());
   if (found.key === lastPlayedKey && now - lastPlayedAt < 1600) return;
   if (isAuto) {
     if (clipBusy || comboQueue.length > 0 || hasExplicitReplyEmote || now < buildingMoveUntil) return;
@@ -989,17 +1088,17 @@ function gesture(raw, tries = 0, opts = {}) {
     nextAutoClipAt = now + CLIP_COOLDOWN_MS;
   } else if (clipBusy) {
     if (comboQueue.length < 3) {
-      comboQueue.push({ kind: 'clip', name: found.key, clipId: found.list[Math.floor(Math.random() * found.list.length)] });
+      comboQueue.push({ kind: 'clip', name: found.key, clipId: pickedClipId });
       if (!comboTimer) comboTimer = setTimeout(runNextComboStep, Math.max(100, Math.max(ownUntil, gestureUntil) - 450 - now));
     }
     return;
   }
-  playScriptedClip(found.list[Math.floor(Math.random() * found.list.length)], found.key);
+  playScriptedClip(pickedClipId, found.key);
 }
 // Moves made from a description. Nova keeps the files; this is her list of them.
 const learned = new Map();
 let round = 0, ownUntil = 0, gestureUntil = 0, onStage = null;
-const MOVES = '/avatar/animations/', fileOf = move => `${MOVES}${move.name}.vrma?v=${move.made}`;
+const MOVES = '/avatar/animations/', GOGO_VER = 'v=5', fileOf = move => `${MOVES}${move.name}.vrma?v=${move.made}`;
 function learn(moves) {
   learned.clear();
   for (const m of moves ?? []) learned.set(m.name, m);
@@ -1007,7 +1106,7 @@ function learn(moves) {
   // must not pile up here. The one that plays now goes with the next list.
   const player = vrmEngine.motionPipeline.universalMotion, keep = new Set([...learned.values()].map(fileOf));
   if (player.getLastUrl()) keep.add(player.getLastUrl());
-  if (activeGogoPose) keep.add(`${MOVES}${encodeURIComponent(activeGogoPose)}.vrma`);
+  if (activeGogoPose) keep.add(`${MOVES}${encodeURIComponent(activeGogoPose)}.vrma?${GOGO_VER}`);
   player.release(motionAssetManager.forget(MOVES, keep));
 }
 async function catchUp() {
@@ -1032,12 +1131,21 @@ function applyGogoPose(poseId) {
     stopGogoPose();
     return;
   }
+  const encoded = encodeURIComponent(poseId);
+  const player = vrmEngine.motionPipeline?.universalMotion;
+  if (poseId === activeGogoPose && player?.isPlaying?.() && (player.getLastUrl?.() || '').includes(encoded)) {
+    syncBodyTurn();
+    return;
+  }
+  vrmEngine.mannequin?.stopUpperBodyClip?.(0.25);
+  vrmEngine.mannequin?.setEmoteContacts?.(null);
+  vrmEngine.mannequin?.clear?.(0.25);
   activeGogoPose = poseId;
   activeClipId = poseId;
   activeMoveName = '';
   clearCombo();
   syncBodyTurn();
-  const url = `${MOVES}${encodeURIComponent(poseId)}.vrma`;
+  const url = `${MOVES}${encoded}.vrma?${GOGO_VER}`;
   const speed = clamp(gogoSpeed, 0.0, 2.5);
   const disableGaze = /^gogo_(lay|prone|all_fours|float|sit_layback|sit_back)/.test(poseId);
   vrmEngine.playMotion(url, {
@@ -1054,6 +1162,8 @@ function stopGogoPose() {
   if (!activeGogoPose) return;
   activeGogoPose = '';
   activeClipId = '';
+  vrmEngine.mannequin?.stopUpperBodyClip?.(0.25);
+  vrmEngine.mannequin?.setEmoteContacts?.(null);
   syncBodyTurn();
   vrmEngine.stopMotion?.(0.45);
 }
@@ -1108,9 +1218,10 @@ function ended(finished) {
 function perform(move, opts = {}) {
   const isAuto = opts.auto ?? Boolean(move.auto);
   if (activeGogoPose) {
-    if (isAuto) return;
+    if (isAuto || gogoStationary) return;
     activeGogoPose = '';
     syncBodyTurn();
+    clearGogoPoseRemote();
   }
   const now = performance.now(), left = ownUntil - 550 - now;
   if (!opts.fromCombo) {
@@ -1128,6 +1239,7 @@ function perform(move, opts = {}) {
     }
   }
   ended(false);
+  vrmEngine.mannequin?.clear?.(0.25);
   activeMoveName = move.name;
   activeClipId = '';
   stageTel.gesturesInWindow.add(`move:${move.name}`);
@@ -1290,9 +1402,12 @@ function scheduleTalkMotionCheck(delayMs = 1600) {
     const now = performance.now();
     const pendingExplicit = hasExplicitReplyEmote || replyTimers.length > 0 || comboQueue.length > 0 || now < buildingMoveUntil;
     const motionObj = vrmEngine.motionPipeline?.universalMotion;
-    const clipBusy = now < Math.max(ownUntil, gestureUntil) || Boolean(motionObj?.isActive?.() ?? motionObj?.isPlaying?.());
+    const clipBusy = now < Math.max(ownUntil, gestureUntil)
+      || Boolean(!activeGogoPose && (motionObj?.isActive?.() ?? motionObj?.isPlaying?.()))
+      || Boolean(vrmEngine.mannequin?.isUpperBodyClipActive?.());
     const emageBusy = Boolean(vrmEngine.motionPipeline?.emage?.isPlaying?.());
-    if (!pendingExplicit && !clipBusy && !emageBusy && !activeGogoPose && now - lastPlayedAt >= 5500) {
+    const canGesture = !activeGogoPose || isSeatedOrUprightGogo(activeGogoPose);
+    if (!pendingExplicit && !clipBusy && !emageBusy && canGesture && now - lastPlayedAt >= 5500) {
       const pool = TALK_FALLBACK_BY_MOOD[emotion] ?? TALK_FALLBACK_BY_MOOD.calm;
       const pick = pool[talkClipIdx++ % pool.length];
       gesture(pick, 0, { auto: true });
@@ -1613,6 +1728,10 @@ function control({ set = {}, do: act = {} }, first) {
   }
   if (act.gogo_stop) stopGogoPose();
   if (act.sps_sfx) playSpsSfx(act.sps_sfx);
+  if (act.mannequin) {
+    if (act.mannequin === 'clear') vrmEngine.mannequin?.clear?.(0.35);
+    else vrmEngine.mannequin?.setTarget?.(act.mannequin, act.mannequin.hold ?? 4.5);
+  }
   if (learned.has(act.clip)) perform(learned.get(act.clip), { auto: false });
   else if (act.clip) playScriptedClip(act.clip, act.clip);
 }
@@ -2159,7 +2278,10 @@ export async function startNova() {
     if (model !== vrm) install(model);
     clearVrmPresetsForArkit();
     moveHead(dt);
-    gogoHeightCur = damp(gogoHeightCur, activeGogoPose ? gogoHeight : 0, 14, dt);
+    const targetH = activeGogoPose ? gogoHeight : 0;
+    const nextH = damp(gogoHeightCur, targetH, 10, dt);
+    const maxStep = 1.1 * Math.min(dt, 0.05);
+    gogoHeightCur += clamp(nextH - gogoHeightCur, -maxStep, maxStep);
     if (Math.abs(gogoHeightCur) > 1e-4 && model?.scene) {
       model.scene.position.y += gogoHeightCur;
     }
@@ -2290,6 +2412,9 @@ export async function startNova() {
     else if (m.t === 'snapshot') wantSnapshot = true;
     else if (m.t === 'moves') learn(m.moves);
     else if (m.t === 'build') {
+      if (m.spec?.poses && !m.trial && !activeGogoPose && !vrmEngine.motionPipeline?.universalMotion?.isActive?.()) {
+        vrmEngine.mannequin?.playPoseSequence?.(m.spec);
+      }
       if (isCameraStream) setTimeout(() => scheduleBuildMove(m), 400);
       else scheduleBuildMove(m);
     }
@@ -2346,5 +2471,5 @@ export async function startNova() {
   const look = await fetch('/avatar/stage', { cache: 'no-store' }).then(r => r.json()).catch(() => ({}));
   const settle = setInterval(() => { if (vrmEngine.currentVRM) { clearInterval(settle); control({ set: look }, true); } }, 200);
   vrmEngine.onOutfitChange(() => { bodyNow = ''; if (vrm) applyBody(); });
-  window.nova = { receive, voice, stats, gesture, expression, faceRecipe: applyFaceRecipe, vrmEngine, makeMove, visible: () => (currentManifest?.all_meshes ?? []).filter(n => sceneMeshes.get(normMesh(n))?.some(x => x.visible)), get face() { return bindings.size; } };
+  window.nova = { receive, voice, stats, gesture, expression, faceRecipe: applyFaceRecipe, control, mannequin: vrmEngine.mannequin, vrmEngine, makeMove, visible: () => (currentManifest?.all_meshes ?? []).filter(n => sceneMeshes.get(normMesh(n))?.some(x => x.visible)), get face() { return bindings.size; } };
 }

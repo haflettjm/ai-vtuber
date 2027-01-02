@@ -3,6 +3,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
 import type { VRM } from '@pixiv/three-vrm';
 import { retargetClip, type RetargetOptions } from '../vrmaRetarget';
+import { invalidateActionPropertyMixers } from './clip';
 import { VRM_ALL_HUMANOID_BONES } from '@/lib/constants';
 import { PIPELINE_BONES, BONE_INDEX_MAP } from '../pipeline/poseBuffer';
 import type { MotionTransitionManager } from '../pipeline/transition';
@@ -259,6 +260,8 @@ export class VRMAMotionPlayer {
   update(delta: number) {
     if (!this.mixer || this.paused) return;
     const dt = delta > 0 ? delta : this.clock.getDelta();
+    invalidateActionPropertyMixers(this.action);
+    for (const act of this.sequenceActions) invalidateActionPropertyMixers(act);
     this.mixer.update(dt);
     if (this.sequenceFadeLock > 0) {
       this.sequenceFadeLock -= dt;

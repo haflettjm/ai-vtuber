@@ -16,7 +16,7 @@ export const LEGS = {
   tap: { out: .012, ahead: 0, yaw: 12, heel: .15, knee: .1, free: true },
   pop: { out: .012, ahead: 0, yaw: 0, heel: 0, knee: .3, free: true, up: true },
   tip: { out: .004, ahead: 0, yaw: 4, heel: 1, knee: 0 },
-  wide: { out: .085, ahead: .01, yaw: 11, heel: 0, knee: -.12 },
+  wide: { out: .125, ahead: .01, yaw: 11, heel: 0, knee: -.12 },
   heel: { out: .015, ahead: .15, yaw: 10, heel: 0, toeUp: .48, knee: 0, free: true },
   curtsy: { out: -.11, ahead: -.14, yaw: 14, heel: .88, knee: .35, free: true },
   kick: { out: .015, ahead: .18, yaw: 4, heel: 0, knee: 0, free: true, up: true, kick: true },
@@ -66,6 +66,14 @@ export function plan(stances, rest) {
     const todo = ['left', 'right'].filter(side => !same(at[side], goal[side]) && !(LEGS[s[side]].up && same(at[side], spot(side, 'flat', base, rest))));
     const pivots = ['left', 'right'].filter(side => !todo.includes(side) && same(at[side], goal[side]) && at[side].yaw !== goal[side].yaw).map(side => { const from = at[side]; at[side] = { ...from, yaw: goal[side].yaw }; return { side, from, to: at[side] }; });
     if (!todo.length) return { steps: [], spin: null, pivots };
+    if (s.jump > 0 && !LEGS[s.left].free && !LEGS[s.right].free) {
+      const hop = todo.map(side => {
+        const from = at[side];
+        at[side] = goal[side];
+        return { side, from, to: goal[side] };
+      });
+      return { steps: [], spin: null, pivots, hop };
+    }
     const free = ['left', 'right'].find(side => LEGS[s[side]].free);
     let order = todo;
     if (todo.length === 2) {
@@ -127,20 +135,32 @@ export function walk(stances, plans, times, count, tempo) {
         from = to;
       }
     }
+    if (plans[i].hop?.length) {
+      const half = Math.sqrt(2 * Math.max(.06, s.jump) / 9.81) * 1.12;
+      for (const h of plans[i].hop) {
+        moves[h.side].push({ ...h, a: Math.max(a, b - half * .88), b: b + half * .88, stay: true });
+      }
+    }
     for (const p of pivots) moves[p.side].push({ ...p, a: Math.max(a, b - .7), b, stay: true });
-    if (!s.up) wish.push({ a: b - .06, b: (times[i + 1] ?? b + 1) - .85 * tempo, w: s.weight });
+    const nextHasStep = Boolean(plans[i + 1]?.steps?.length || plans[i + 1]?.spin || stances[i + 1]?.up);
+    const leadOut = nextHasStep ? .85 * tempo : .22 * tempo;
+    if (!s.up) wish.push({ a: b - .06, b: Math.max(b, (times[i + 1] ?? b + 1) - leadOut), w: s.weight, tight: !nextHasStep });
   });
   // She gets to where a pose wants her weight only if there is time between the steps.
   const rests = [{ a: 0, b: .05, w: stances[0].weight }];
   const pad = SHIFT;
   for (const p of wish) {
     const a = Math.max(p.a, ...must.filter(m => m.a < p.a + .25).map(m => m.b + pad)), b = Math.min(Math.max(a, p.b), ...must.filter(m => m.a >= p.a + .25).map(m => m.a - pad));
-    if (b >= a && a > rests.at(-1).b + .24) rests.push({ a, b, w: p.w });
+    if (b >= a && a > rests.at(-1).b + (p.tight ? .06 : .24)) rests.push({ a, b, w: p.w, tight: p.tight });
   }
   const knots = [];
-  for (const { a, b, w } of [...must, ...rests].sort((x, y) => x.a - y.a)) {
+  for (const { a, b, w, tight } of [...must, ...rests].sort((x, y) => x.a - y.a)) {
     const last = knots.at(-1);
-    if (last) knots.push([Math.max(last[0], a - (.4 + .5 * Math.abs(w - last[1])) * tempo), last[1]]);
+    if (last) {
+      const ramp = (.4 + .5 * Math.abs(w - last[1])) * tempo;
+      const clampedRamp = tight ? Math.min(ramp, Math.max(.18, a - last[0])) : ramp;
+      knots.push([Math.max(last[0], a - clampedRamp), last[1]]);
+    }
     knots.push([Math.max(last?.[0] ?? 0, a), w], [Math.max(last?.[0] ?? 0, b), w]);
   }
   const track = {};

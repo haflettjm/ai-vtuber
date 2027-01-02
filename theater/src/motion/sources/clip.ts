@@ -12,6 +12,20 @@ import {
   type MotionExpressionFn,
 } from '../../core/morph/expressionController';
 
+export function invalidateActionPropertyMixers(action: THREE.AnimationAction | null | undefined): void {
+  const bindings = (action as any)?._propertyBindings;
+  if (!bindings) return;
+  for (let i = 0; i < bindings.length; i++) {
+    const pb = bindings[i];
+    const buf = pb?.buffer;
+    const stride = pb?.valueSize;
+    if (buf && stride !== undefined && buf.length >= stride * 3) {
+      buf[stride] = NaN;
+      buf[stride * 2] = NaN;
+    }
+  }
+}
+
 export interface PlayMotionOptions {
   /** 混合过渡时间（秒），默认约 0.98s（P0c.1 +30%） */
   fadeDuration?: number;
@@ -440,19 +454,9 @@ export class UniversalMotionController {
       return { isFadingOut: false, justEnded: false };
     }
 
-    // 强制刷新 PropertyMixer 缓存脏检测：
-    // Three.js PropertyMixer 在连续两帧采样值完全相同时会跳过 binding.setValue()。
-    // 这会导致处于尾部静止帧（Tail Hold）的骨骼未被覆写，残留上一帧带有 Gaze LookAt 的四元数，
-    // 形成每帧乘以 LookAt 的正反馈恶性循环（如 360° 自旋）以及动作间姿态串联污染。
-    const bindings = (this.currentAction as any)?._propertyBindings;
-    if (bindings) {
-      for (let i = 0; i < bindings.length; i++) {
-        const pb = bindings[i];
-        if (pb?.buffer && pb.valueSize !== undefined) {
-          pb.buffer[pb.valueSize] = NaN;
-        }
-      }
-    }
+    // Flush both PropertyMixer accumulator slots (accu0 and accu1) so static tracks always overwrite
+    // the bone before GazeController applies its per-frame offset.
+    invalidateActionPropertyMixers(this.currentAction);
 
     this.mixer.update(delta);
 

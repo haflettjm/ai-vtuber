@@ -6,11 +6,11 @@ import { Object3D, Vector3 } from 'three';
 import { VRMSpringBoneJoint } from '@pixiv/three-vrm-springbone';
 
 const KINDS = [
-  // Cloth past the hands hangs straight down.
-  [/oversized.*sleeve/i, { stiffness: .06, gravityPower: .9, dragForce: .45, hitRadius: 0 }],
-  [/ear(top|back|down)/i, { stiffness: 1.1, gravityPower: 0, dragForce: .4, hitRadius: 0 }],
-  [/tail/i, { stiffness: .5, gravityPower: .05, dragForce: .42, hitRadius: 0 }],
-  [/ribbon/i, { stiffness: .5, gravityPower: .1, dragForce: .4, hitRadius: 0 }],
+  // Only oversized sleeves use arm colliders; tails, ears, and ribbons must not collide with enclosing root spheres.
+  [/oversized.*sleeve/i, { stiffness: .58, gravityPower: .20, dragForce: .72, hitRadius: .015 }, true],
+  [/ear(top|back|down)/i, { stiffness: 1.15, gravityPower: 0, dragForce: .58, hitRadius: 0 }, false],
+  [/tail/i, { stiffness: .55, gravityPower: .05, dragForce: .58, hitRadius: 0 }, false],
+  [/ribbon/i, { stiffness: .55, gravityPower: .08, dragForce: .58, hitRadius: 0 }, false],
 ];
 
 const BROKEN_BOOB_CHAIN = /^boob_(?:root|[lr])$/i;
@@ -89,7 +89,7 @@ export function dangle(vrm) {
       return;
     }
     const kind = KINDS.find(([name]) => name.test(bone.name));
-    if (kind) found.push([bone, kind[1]]);
+    if (kind) found.push([bone, kind[1], kind[2]]);
   });
 
   for (const bone of boobs) {
@@ -105,11 +105,18 @@ export function dangle(vrm) {
     attachLeafJoint(manager, bone, 0.09, THIGH_SPRING, null);
     added++;
   }
-  for (const [bone, settings] of found) {
+  const armColliders = (manager.colliderGroups ?? []).filter(g => /^arms$/i.test(g.name ?? ''));
+  for (const [bone, settings, useArmColliders] of found) {
     const child = bone.children.find(c => c.isBone) ?? null;
     // The root of a group only holds its parts together.
     if (!child && !found.some(([b]) => b === bone.parent)) continue;
-    const joint = new VRMSpringBoneJoint(bone, child, { ...settings, gravityDir: new Vector3(0, -1, 0) });
+    const tail = child ?? ensureVirtualTail(bone, 0.075);
+    const joint = new VRMSpringBoneJoint(
+      bone,
+      tail,
+      { ...settings, gravityDir: new Vector3(0, -1, 0) },
+      useArmColliders ? armColliders : [],
+    );
     joint.center = center;
     manager.addJoint(joint);
     joint.setInitState();

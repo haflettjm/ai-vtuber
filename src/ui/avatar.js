@@ -2325,6 +2325,7 @@ function buttons(id, items, run) {
     $(id).append(button);
   }
 }
+let syncGogoUI = null;
 if (studio) {
   if (!live) buttons('cameras', presets, frame);
   buttons('expressions', emotions, live ? expression => steer({ do: { expression } }) : expression);
@@ -2491,7 +2492,6 @@ function makeMoves() {
   void refresh();
   setInterval(() => { if (!document.hidden) void refresh(); }, 1000);
 }
-let syncGogoUI = null;
 async function initGogoLoco() {
   const groupsBox = $('gogo-groups');
   const posesBox = $('gogo-poses');
@@ -2606,6 +2606,25 @@ async function initGogoLoco() {
       if (sTimer) { clearTimeout(sTimer); sTimer = 0; }
       steer({ set: { gogo_speed: parseFloat(sInput.value) } });
     };
+  }
+  const buttonsBox = $('mannequin-poses');
+  if (buttonsBox) {
+    const presets = [
+      ['Cheek Pose', { rh: 'cheek', rf: 'soft', hd: [4, -10, 6] }],
+      ['Hands on Hips', { lh: 'waist', rh: 'waist', lf: 'soft', rf: 'soft', to: [3, 0, -4] }],
+      ['Shy / Chin', { lh: 'chin', lf: 'soft', hd: [6, 10, -8], to: [4, -6, 0] }],
+      ['Cat Paws', { lh: 'paws', rh: 'paws', lf: 'fist', rf: 'fist', to: [6, 0, 0] }],
+      ['Wave Live', { rh: 'wave', rf: 'spread', hd: [-2, -6, 6] }],
+      ['Release', 'clear'],
+    ];
+    buttonsBox.textContent = '';
+    for (const [label, mannequin] of presets) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.onclick = () => steer({ do: { mannequin } });
+      buttonsBox.append(b);
+    }
   }
   syncGogoUI(stageLook);
   renderPoses();

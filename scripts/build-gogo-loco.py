@@ -334,7 +334,7 @@ def frame_from_curves(
         ul_io = m(f"{side} Upper Leg In-Out")
         ul_tw = m(f"{side} Upper Leg Twist In-Out")
         rz = deg(-sgn * ul_io * 48.0)
-        rx = deg((ul_fb - 0.60) * 72.0)
+        rx = deg((ul_fb - 0.60) * 75.0)
         ry = deg(-sgn * ul_tw * 58.0)
         rot[f"{key_side}UpperLeg"] = quat_mul(
             quat_mul(euler_xyz_to_quat(0.0, 0.0, rz), euler_xyz_to_quat(rx, 0.0, 0.0)),
@@ -343,7 +343,7 @@ def frame_from_curves(
 
         ll_st = m(f"{side} Lower Leg Stretch")
         ll_tw = m(f"{side} Lower Leg Twist In-Out")
-        knee_bend = max(0.0, (1.0 - ll_st) * 0.5) * 160.0
+        knee_bend = max(0.0, (1.0 - ll_st) * 0.5) * 130.0
         rot[f"{key_side}LowerLeg"] = quat_mul(
             euler_xyz_to_quat(deg(knee_bend), 0.0, 0.0),
             euler_xyz_to_quat(0.0, deg(-sgn * ll_tw * 25.0), 0.0),

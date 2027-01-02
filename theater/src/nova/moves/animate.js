@@ -44,6 +44,7 @@ const GRIP = {
   hair: 'pinch', beckon: 'relaxed', kiss: 'soft', blow: 'spread',
   wave: 'spread', shrug: 'open', crown: 'heart', heart: 'heart',
   chin: 'soft', cheek: 'soft', mouth: 'soft', ear: 'open', waist: 'soft', chest: 'soft', up: 'spread',
+  overhead: 'open', clap: 'open',
 };
 // Hands that hold on to her hips or her head move along with them; the others move with her chest.
 const HELD = { waist: 'hips', thigh: 'hips', back: 'hips', chin: 'head', mouth: 'head', cheek: 'head', ear: 'head', head: 'head', nape: 'head', hair: 'head', lips: 'head', kiss: 'head', crown: 'head' };
@@ -110,6 +111,8 @@ function places(at) {
     beckon: p(shoulder.x + .02, shoulder.y - .05, .33, -85, .8, 8, 0),
     wag: p(shoulder.x - .01, shoulder.y + .02, .26, -8, .9, -6, 0),
     up: p(shoulder.x + .07, shoulder.y + .42 * s, .06, -10, .1, -8, 6),
+    overhead: p(.04, head.y + .34 * s, .07, 72, .08, -4, 8),
+    clap: p(.03, shoulder.y - .06, .24, 78, .55, 6, 4),
     out: p(shoulder.x + .42 * s, shoulder.y + .02, .1, -14, .15, -6, -4),
     front: p(shoulder.x - .02, shoulder.y - .02, .42 * s, -20, .3, -6, 0),
     shrug: p(shoulder.x + .24 * s, shoulder.y - .16 * s, .2, -82, .45, -10, -10),
@@ -169,6 +172,13 @@ function read(spec, spots, shoulder) {
     } else {
       s.to = [clamp(s.to[0] + Math.max(0, -s.push) * 1.15, -26, 56), s.to[1], s.to[2]];
     }
+    const prev = list.at(-1);
+    const isJackHop = (s.left === 'wide' && s.right === 'wide' && prev.left === 'flat' && prev.right === 'flat')
+      || (s.left === 'flat' && s.right === 'flat' && prev.left === 'wide' && prev.right === 'wide');
+    const symArmsUp = (s.lh.spot[1] > .20 && s.rh.spot[1] > .20) || (prev.lh.spot[1] > .20 && prev.rh.spot[1] > .20);
+    if (!s.jump && isJackHop && symArmsUp) {
+      s.jump = .11;
+    }
     list.push(s);
   }
   // A kiss leaves her lips and flies to you.
@@ -201,13 +211,13 @@ export function animate(spec, rig = null) {
   const schedule = () => {
     const times = [0];
     for (let i = 1; i < stances.length; i++) {
-      const a = stances[i - 1], b = stances[i], { steps, spin } = plans[i];
+      const a = stances[i - 1], b = stances[i], { steps, spin, hop } = plans[i];
       let need = rhythmic ? .22 : .3;
       for (const name of SHAPE) need = Math.max(need, far(a[name].spot ?? a[name], b[name].spot ?? b[name]) > .001 ? scale * LONG[name](far(a[name].spot ?? a[name], b[name].spot ?? b[name])) : 0);
       need = Math.max(need, a.low !== b.low ? scale * LONG.y(Math.abs(a.low - b.low)) : 0, a.yaw !== b.yaw && !spin ? scale * LONG.tn(Math.abs(a.yaw - b.yaw)) : 0, a.weight !== b.weight ? .32 + .32 * Math.abs(a.weight - b.weight) : 0);
       let feet = steps.reduce((sum, step) => sum + pace(step), 0) + (spin ? SHIFT + 1.2 + Math.abs(spin.by) / 280 : 0);
-      if (b.jump) feet = Math.max(feet, .85 / tempo);
-      if (a.jump) feet += .42;
+      if (b.jump) feet = Math.max(feet, (hop?.length ? .46 : .85) / tempo);
+      if (a.jump && !hop?.length) feet += .24;
       // Only enforce leg-lift and weight-shift floors when a leg actually switches floor state.
       const swap = a.up !== b.up;
       if (a.up && swap) feet += LIFT;
@@ -248,9 +258,11 @@ export function animate(spec, rig = null) {
     const [a, b] = steps.turns[k + 1] ?? [Math.max(times[k], times[k + 1] - LONG.tn(Math.abs(s.yaw - stances[k].yaw)) * tempo), times[k + 1]];
     return [{ from: stances[k].yaw, to: s.yaw, a, b }];
   }), count), 2.65 * quickBoost, .96);
+  const hasHops = plans.some(p => p.hop?.length);
+  const armHz = hasHops ? 3.2 : 2.75;
   for (const name of ['lh', 'rh']) {
     const long = k => LONG[name](far(stances[k][name].spot, stances[k + 1][name].spot));
-    for (let i = 0; i < 7; i++) line(name + i, name, s => s[name].spot[i], long, 2.75, .86);
+    for (let i = 0; i < 7; i++) line(name + i, name, s => s[name].spot[i], long, armHz, .86);
     for (const part of ['hips', 'head']) line(name + part, name, s => s[name].with === part ? 1 : 0, long);
     // Hands travel in arcs: outward and a little forward, and wide around the hip on the way to her back.
     c[name + 'arc'] = new Float64Array(count); c[name + 'round'] = new Float64Array(count); c[name + 'lift'] = new Float64Array(count);
@@ -380,7 +392,8 @@ export function animate(spec, rig = null) {
   // What has to carry her: the whole shoe, or only its front from before the heel leaves until after it lands.
   const fore = [0, 1].map(i => cover(body.map(b => smoothstep(b.legs[i].heel, 0, .12)), .13));
   const path = body.map(({ legs, share }, f) => {
-    const [l, r] = legs.map((l, i) => V(0, 0, toes.z * -.35 + (toes.z * .35 + .022) * fore[i][f]).applyQuaternion(turn(0, l.yaw, 0)).add(V(l.x, 0, l.z)));
+    const zPush = clamp(c.push[f] * .0055, -.010, .090);
+    const [l, r] = legs.map((l, i) => V(0, 0, toes.z * -.35 + zPush + (toes.z * .35 + .022 - Math.max(0, zPush * .5)) * fore[i][f]).applyQuaternion(turn(0, l.yaw, 0)).add(V(l.x, 0, l.z)));
     // On one leg her weight stays at the inner side of that foot, which is the shorter way.
     const margin = Math.min(.5, .022 / l.distanceTo(r));
     return r.lerp(l, clamp(share, margin, 1 - margin));

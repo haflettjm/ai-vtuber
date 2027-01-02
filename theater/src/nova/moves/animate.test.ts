@@ -270,3 +270,52 @@ it('builds a ~20 second multi-section Dougie routine without compressing to 15s'
     - Math.min(...list.map(b => new Euler().setFromQuaternion(b.turn.leftShoulder, 'XYZ').z));
   expect(shSpan).toBeGreaterThan(.04);
 });
+
+it('traces a 3D horizontal hip circle during a rhythmic hip grind while keeping feet planted and balanced', () => {
+  const poses = [
+    { t: 0.8, hp: [8, -6, 0], to: [0, 0, 8], lh: 'up', rh: 'up' },
+    { t: 1.7, hp: [0, -10, 6], to: [0, 0, 8] },
+    { t: 2.6, hp: [-8, -12, 4], to: [-6, 0, 6] },
+    { t: 3.5, hp: [-10, -10, -4], to: [0, 0, 10] },
+    { t: 4.4, hp: [0, -8, -8], to: [6, 0, 8] },
+    { t: 5.3, hp: [8, -10, -4], to: [0, 0, 6] },
+    { t: 6.2, hp: [10, -12, 4], to: [-6, 0, 4] },
+  ];
+  const m = animate({ duration: 7.2, tempo: 'slow', poses }) as Move;
+  const list = all(m);
+  const hipsX = list.map(b => b.hips.x);
+  const hipsZ = list.map(b => b.hips.z);
+  expect(Math.max(...hipsX) - Math.min(...hipsX)).toBeGreaterThan(.13);
+  expect(Math.max(...hipsZ) - Math.min(...hipsZ)).toBeGreaterThan(.07);
+  for (const foot of ['leftFoot', 'rightFoot'] as const) {
+    expect(Math.max(...list.map(b => b[foot].distanceTo(list[0][foot])))).toBeLessThan(.015);
+  }
+  for (const b of list) expect(falling(b)).toBeLessThan(.004);
+});
+
+it('hops both feet wide and back together simultaneously for jumping jacks on tempo', () => {
+  const poses = [
+    { t: 0.7, hp: [0, -4, 0], ll: 'wide', rl: 'wide', lh: [0, 45, 0], rh: [0, 45, 0] },
+    { t: 1.4, hp: [0, 0, 0], ll: 'flat', rl: 'flat', lh: 'rest', rh: 'rest' },
+    { t: 2.1, hp: [0, -4, 0], ll: 'wide', rl: 'wide', lh: [0, 45, 0], rh: [0, 45, 0] },
+    { t: 2.8, hp: [0, 0, 0], ll: 'flat', rl: 'flat', lh: 'rest', rh: 'rest' },
+    { t: 3.5, hp: [0, -4, 0], ll: 'wide', rl: 'wide', lh: [0, 45, 0], rh: [0, 45, 0] },
+    { t: 4.2, hp: [0, 0, 0], ll: 'flat', rl: 'flat', lh: 'rest', rh: 'rest' },
+    { t: 4.9, hp: [0, -4, 0], ll: 'wide', rl: 'wide', lh: [0, 45, 0], rh: [0, 45, 0] },
+    { t: 5.6, hp: [0, 0, 0], ll: 'flat', rl: 'flat', lh: 'rest', rh: 'rest' },
+  ];
+  const m = animate({ duration: 6.5, tempo: 'easy', poses }) as Move;
+  expect(m.duration).toBeLessThan(9.5);
+  const list = all(m);
+  const maxSpread = Math.max(...list.map(b => b.leftFoot.x - b.rightFoot.x));
+  expect(maxSpread).toBeGreaterThan(.38);
+  const maxHandY = Math.max(...list.map(b => Math.max(b.leftHand.y, b.rightHand.y)));
+  expect(maxHandY).toBeGreaterThan(1.58);
+  for (const b of list) {
+    if (Math.min(b.leftToes.y, b.rightToes.y) > .03) {
+      expect(Math.abs(b.leftToes.y - b.rightToes.y)).toBeLessThan(.015);
+    } else {
+      expect(falling(b)).toBeLessThan(.004);
+    }
+  }
+});

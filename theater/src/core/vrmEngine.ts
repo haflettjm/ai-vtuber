@@ -24,6 +24,7 @@ import { ChatDirector, type TurnState } from '@/director/chatDirector';
 import type { VocalAudioProcessor } from '@/director/vocalProcessor';
 import type { HostAudioInput } from '@/director/hostAudio';
 import { MotionPipeline } from '@/motion/pipeline/motionPipeline';
+import { CanonicalMannequinController } from '@/motion/mannequin/canonicalMannequin';
 import type { PlayMotionOptions, UniversalMotionHandle } from '@/motion/sources/clip';
 import { MOTION_CATALOG, type MotionCatalogId, type MotionGroupName, isMotionCatalogId, selectMotionFromGroup } from '@/motion/catalog';
 import { motionAssetManager } from '@/motion/pipeline/motionAssetManager';
@@ -291,6 +292,7 @@ export class VRMEngine {
 
   // ── 动作管线（sources + constraints 由 pipeline 持有）──
   public readonly motionPipeline = new MotionPipeline();
+  public readonly mannequin = new CanonicalMannequinController();
   public get gazeController() { return this.motionPipeline.gaze; }
   public get footIK() { return this.motionPipeline.footIK; }
   public get emagePlayer() { return this.motionPipeline.emage; }
@@ -3958,6 +3960,7 @@ export class VRMEngine {
 
         this.chatDirector.tick(vrm, this.vrmaPlayer);
         this.updateIdleFlavor(delta);
+        this.mannequin.update(vrm, delta);
 
         // The spring hits raw arm colliders. Swing the normalized arm first;
         // vrm.update copies it onto those bones. The shader cannot move them.

@@ -171,4 +171,56 @@ describe('dangle breast & glute spring repair', () => {
     expect(jBoobL.settings.stiffness).toBe(jBoobR.settings.stiffness);
     expect(jBoobL.settings.dragForce).toBe(jBoobR.settings.dragForce);
   });
+
+  it('stabilizes Oversized LongSleeve leaf chains without antipodal frame flipping', () => {
+    const scene = new THREE.Scene();
+    const wrist = new THREE.Bone();
+    wrist.name = 'Wrist_R';
+    wrist.position.set(-0.4, 1.0, 0);
+    scene.add(wrist);
+
+    const s0 = new THREE.Bone();
+    s0.name = 'Oversized LongSleeve_R';
+    s0.position.set(-0.0041, 0.126, -0.001);
+    s0.rotation.x = THREE.MathUtils.degToRad(-88);
+    wrist.add(s0);
+
+    const s1 = new THREE.Bone();
+    s1.name = 'Oversized LongSleeve_R.001';
+    s1.position.set(0, 0.0794, 0);
+    s0.add(s1);
+
+    const s2 = new THREE.Bone();
+    s2.name = 'Oversized LongSleeve_R.002';
+    s2.position.set(0, 0.0791, 0);
+    s1.add(s2);
+
+    const manager = new VRMSpringBoneManager();
+    scene.updateMatrixWorld(true);
+    const vrm = { scene, springBoneManager: manager, humanoid: { humanBones: {} } };
+    const added = dangle(vrm);
+    expect(added).toBe(3);
+
+    const sleeveJoints = [...manager.joints];
+    for (const j of sleeveJoints) {
+      expect(j.child).not.toBeNull();
+    }
+
+    wrist.rotation.x = THREE.MathUtils.degToRad(95);
+    scene.updateMatrixWorld(true);
+    let maxStepRad = 0;
+    const prevQ = sleeveJoints.map(j => j.bone.quaternion.clone());
+    for (let f = 0; f < 90; f++) {
+      manager.update(1 / 60);
+      for (let i = 0; i < sleeveJoints.length; i++) {
+        const curQ = sleeveJoints[i].bone.quaternion;
+        if (f >= 55) {
+          const step = prevQ[i].angleTo(curQ);
+          if (step > maxStepRad) maxStepRad = step;
+        }
+        prevQ[i].copy(curQ);
+      }
+    }
+    expect(maxStepRad).toBeLessThan(0.03);
+  });
 });
