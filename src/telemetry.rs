@@ -489,9 +489,6 @@ pub fn observe(e: &Event) {
             }
             events::BODY_MOVE => {
                 *s.counters.entry("moves.body_events".into()).or_insert(0) += 1;
-                if let Some(secs) = d.get("thought_of_s").and_then(Value::as_f64) {
-                    s.histograms.entry("move_llm_ms".into()).or_default().record(secs * 1000.0, t);
-                }
             }
             events::AVATAR_STATE => {
                 if d.get("allowed").and_then(Value::as_bool) == Some(true) {

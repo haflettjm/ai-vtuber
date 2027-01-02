@@ -2538,7 +2538,7 @@ export class VRMEngine {
 
     for (const joint of mgr.joints) {
       const name = joint.bone?.name ?? '';
-      if (/bust/i.test(name)) {
+      if (/^(?!.*(?:root|wire)).*(?:bust|boob|breast)/i.test(name)) {
         const isTip = /bust2/i.test(name);
         const tipRatio = cfg.tipStiffnessRatio ?? 0.9;
         joint.settings.stiffness = isTip ? cfg.stiffness * tipRatio : cfg.stiffness;
@@ -2649,7 +2649,7 @@ export class VRMEngine {
     const tipRatio = params.tipStiffnessRatio ?? cfg.tipStiffnessRatio ?? 0.9;
     for (const joint of mgr.joints) {
       const name = joint.bone?.name ?? '';
-      if (/bust/i.test(name)) {
+      if (/^(?!.*(?:root|wire)).*(?:bust|boob|breast)/i.test(name)) {
         const isTip = /bust2/i.test(name);
         if (params.stiffness !== undefined) {
           joint.settings.stiffness = isTip ? params.stiffness * tipRatio : params.stiffness;

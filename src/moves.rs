@@ -861,17 +861,19 @@ impl Talk {
     }
 }
 
-fn is_dance_or_complex_routine(about: &str, seconds: Option<f64>) -> bool {
+fn is_dance_or_complex_routine(about: &str, seconds: Option<f64>, live: bool) -> bool {
     if seconds.is_some_and(|s| s >= 12.0) { return true; }
     let low = about.to_ascii_lowercase();
-    [
-        "dance", "dougie", "griddy", "macarena", "twerk", "salsa", "rumba",
-        "hip hop", "hip-hop", "freestyle", "choreo", "routine", "combo",
-        "combination", "groove", "shimmy", "shuffle", "tiktok", "tik tok",
-        "20 second", "multi",
-    ]
-    .iter()
-    .any(|k| low.contains(k))
+    let live_keys = [
+        "dougie", "griddy", "macarena", "twerk", "salsa", "rumba",
+        "hip hop", "hip-hop", "freestyle", "choreo", "routine",
+        "tiktok", "tik tok", "20 second", "full dance",
+    ];
+    if live_keys.iter().any(|k| low.contains(k)) { return true; }
+    if live { return false; }
+    ["dance", "combo", "combination", "groove", "shimmy", "shuffle", "multi"]
+        .iter()
+        .any(|k| low.contains(k))
 }
 
 /// Asks the model for a move and checks the answer. A bad answer is sent back once with the reason.
@@ -885,7 +887,7 @@ async fn think(llm: &dyn Llm, mut talk: Talk, id: u64, about: &str, seconds: Opt
     if let Some(stance) = crate::stage::posture_line() {
         ask.push_str(&format!("Current body stance on stage: {stance}. Transition naturally from or adjust against how she is standing right now.\n"));
     }
-    if !looped && is_dance_or_complex_routine(about, seconds) {
+    if !looped && is_dance_or_complex_routine(about, seconds, live) {
         let target_hint = seconds.map_or_else(|| "16 to 22 seconds".into(), |s| format!("{s} seconds"));
         ask.push_str(&format!(
             "Build a rich, full multi-section choreography ({target_hint}, 16 to 26 poses in time order, easy or quick pace, beats 0.55 to 0.85s apart): \
@@ -914,11 +916,13 @@ async fn think(llm: &dyn Llm, mut talk: Talk, id: u64, about: &str, seconds: Opt
         library().set(id, Step::Thinking, "");
         written.store(0, Ordering::Relaxed);
         let count = written.clone();
+        let llm_t0 = Instant::now();
         let answer = tokio::select! {
             r = llm.chat_stream(messages.clone(), looped, Box::new(move |d| { count.fetch_add(d.len(), Ordering::Relaxed); })) => r,
             // Dropping the request makes the model server stop at once.
             _ = talk.needed(), if shared => continue,
         }.map_err(|e| format!("Her AI model did not answer: {e:#}"))?;
+        let llm_ms = llm_t0.elapsed().as_secs_f64() * 1000.0;
         let checked = if looped {
             crate::llm::extract_json(&answer.text).ok_or_else(|| "the answer is not one complete JSON object".to_string())
                 .and_then(|raw| serde_json::from_str(&raw).map_err(|e| e.to_string()))
@@ -931,6 +935,7 @@ async fn think(llm: &dyn Llm, mut talk: Talk, id: u64, about: &str, seconds: Opt
         tries += 1;
         match checked {
             Ok(spec) => {
+                crate::telemetry::record("move_llm_ms", llm_ms);
                 USUAL_LENGTH.store((USUAL_LENGTH.load(Ordering::Relaxed) + answer.text.len()) / 2, Ordering::Relaxed);
                 return Ok(spec);
             }

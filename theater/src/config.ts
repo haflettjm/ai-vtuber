@@ -437,13 +437,13 @@ export const APP_CONFIG = {
     // 注册的静态/动捕 VRMA 动作（如 thinking、listening 等）与交互加权分组（如 outfitShowcase 等）统一在 src/motion/catalog.ts 中管理，并享受 TypeScript 编译期强类型关联保障与 warmup 预热支持
     motion: {
       gestureIntensity: 1.0,
-      fingerIntensity: 0.5,
-      torsoIntensity: 0.75,
-      spineIntensity: 0.3,
-      hipIntensity: 0.70,
-      legIntensity: 0.40,
-      footIkIdlePlant: 0.92,
-      headIntensity: 0.80,
+      fingerIntensity: 0.78,
+      torsoIntensity: 0.88,
+      spineIntensity: 0.58,
+      hipIntensity: 0.78,
+      legIntensity: 0.55,
+      footIkIdlePlant: 0.72,
+      headIntensity: 0.88,
       dampingStiffness: 4.8,
       temporalSmoothRadius: 16,
       chunkSeamMaxFrames: 14,
@@ -562,9 +562,9 @@ export const APP_CONFIG = {
   } as MotionPipelineConfig,
   springBone: {
     bust: {
-      stiffness: 0.83, // 刚度 (高韧性强承托，急停时紧实利落复位)
-      dragForce: 0.36, // 阻尼 (适度保留惯性微颤，兼具动感与快速收敛)
-      gravityPower: 0.003, // 重力下垂加速度 (微量自然垂坠感)
+      stiffness: 1.35, // 刚度 (高韧性强承托，急停时紧实利落复位)
+      dragForce: 0.62, // 阻尼 (适度保留惯性微颤，兼具动感与快速收敛)
+      gravityPower: 0.02, // 重力下垂加速度 (微量自然垂坠感)
       hitRadius: 0.0232, // 保持原生碰撞球半径
       tipStiffnessRatio: 0.9, // 尖端末节刚度比例 (0~1，默认 0.9)
       // Extra meters added to the bust collider only after the bust grows past its bind size.

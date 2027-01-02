@@ -1,0 +1,304 @@
+{
+  "groups": [
+    {
+      "id": "sit",
+      "label": "Sit"
+    },
+    {
+      "id": "lay",
+      "label": "Lay"
+    },
+    {
+      "id": "stand",
+      "label": "Stand"
+    },
+    {
+      "id": "float",
+      "label": "Float"
+    }
+  ],
+  "poses": [
+    {
+      "id": "gogo_sit_straight",
+      "label": "Sit Straight",
+      "group": "sit",
+      "file": "gogo_sit_straight.vrma"
+    },
+    {
+      "id": "gogo_sit_cute",
+      "label": "Sit Cute",
+      "group": "sit",
+      "file": "gogo_sit_cute.vrma"
+    },
+    {
+      "id": "gogo_sit_spread",
+      "label": "Sit Spread",
+      "group": "sit",
+      "file": "gogo_sit_spread.vrma"
+    },
+    {
+      "id": "gogo_sit_cute_spread",
+      "label": "Sit Cute Spread",
+      "group": "sit",
+      "file": "gogo_sit_cute_spread.vrma"
+    },
+    {
+      "id": "gogo_sit_back",
+      "label": "Sit Back",
+      "group": "sit",
+      "file": "gogo_sit_back.vrma"
+    },
+    {
+      "id": "gogo_sit_crossed",
+      "label": "Crossed Leg",
+      "group": "sit",
+      "file": "gogo_sit_crossed.vrma"
+    },
+    {
+      "id": "gogo_sit_crossed_relax",
+      "label": "Crossed Relax",
+      "group": "sit",
+      "file": "gogo_sit_crossed_relax.vrma"
+    },
+    {
+      "id": "gogo_sit_one_leg_cross",
+      "label": "One Leg Cross",
+      "group": "sit",
+      "file": "gogo_sit_one_leg_cross.vrma"
+    },
+    {
+      "id": "gogo_sit_side",
+      "label": "Side Sit",
+      "group": "sit",
+      "file": "gogo_sit_side.vrma"
+    },
+    {
+      "id": "gogo_sit_ankle_lock",
+      "label": "Ankle Lock Sit",
+      "group": "sit",
+      "file": "gogo_sit_ankle_lock.vrma"
+    },
+    {
+      "id": "gogo_sit_knees_apart",
+      "label": "Knees Apart",
+      "group": "sit",
+      "file": "gogo_sit_knees_apart.vrma"
+    },
+    {
+      "id": "gogo_sit_knees_in",
+      "label": "Knees In",
+      "group": "sit",
+      "file": "gogo_sit_knees_in.vrma"
+    },
+    {
+      "id": "gogo_sit_layback",
+      "label": "Layback Sit",
+      "group": "sit",
+      "file": "gogo_sit_layback.vrma"
+    },
+    {
+      "id": "gogo_w_sit",
+      "label": "W-Sit",
+      "group": "sit",
+      "file": "gogo_w_sit.vrma"
+    },
+    {
+      "id": "gogo_w_sit_up",
+      "label": "W-Sit Up",
+      "group": "sit",
+      "file": "gogo_w_sit_up.vrma"
+    },
+    {
+      "id": "gogo_seiza",
+      "label": "Seiza",
+      "group": "sit",
+      "file": "gogo_seiza.vrma"
+    },
+    {
+      "id": "gogo_kneeling",
+      "label": "Kneeling",
+      "group": "sit",
+      "file": "gogo_kneeling.vrma"
+    },
+    {
+      "id": "gogo_knees_down",
+      "label": "Knees Down",
+      "group": "sit",
+      "file": "gogo_knees_down.vrma"
+    },
+    {
+      "id": "gogo_long_sit",
+      "label": "Long Sit",
+      "group": "sit",
+      "file": "gogo_long_sit.vrma"
+    },
+    {
+      "id": "gogo_short_sit",
+      "label": "Short Sit",
+      "group": "sit",
+      "file": "gogo_short_sit.vrma"
+    },
+    {
+      "id": "gogo_cross_leg",
+      "label": "Cross Leg Floor",
+      "group": "sit",
+      "file": "gogo_cross_leg.vrma"
+    },
+    {
+      "id": "gogo_side_sit_floor",
+      "label": "Floor Side Sit",
+      "group": "sit",
+      "file": "gogo_side_sit_floor.vrma"
+    },
+    {
+      "id": "gogo_lay_back",
+      "label": "Lay On Back",
+      "group": "lay",
+      "file": "gogo_lay_back.vrma"
+    },
+    {
+      "id": "gogo_lay_chill",
+      "label": "Lay Chill",
+      "group": "lay",
+      "file": "gogo_lay_chill.vrma"
+    },
+    {
+      "id": "gogo_lay_chill_cross",
+      "label": "Lay Crossed",
+      "group": "lay",
+      "file": "gogo_lay_chill_cross.vrma"
+    },
+    {
+      "id": "gogo_lay_chill_long",
+      "label": "Lay Long",
+      "group": "lay",
+      "file": "gogo_lay_chill_long.vrma"
+    },
+    {
+      "id": "gogo_lay_hip_lift",
+      "label": "Hip Lift",
+      "group": "lay",
+      "file": "gogo_lay_hip_lift.vrma"
+    },
+    {
+      "id": "gogo_lay_leg_lock",
+      "label": "Leg Lock",
+      "group": "lay",
+      "file": "gogo_lay_leg_lock.vrma"
+    },
+    {
+      "id": "gogo_lay_relax_asym",
+      "label": "Relax Asymmetric",
+      "group": "lay",
+      "file": "gogo_lay_relax_asym.vrma"
+    },
+    {
+      "id": "gogo_lay_relax",
+      "label": "Lay Relax",
+      "group": "lay",
+      "file": "gogo_lay_relax.vrma"
+    },
+    {
+      "id": "gogo_lay_side",
+      "label": "Lay Side",
+      "group": "lay",
+      "file": "gogo_lay_side.vrma"
+    },
+    {
+      "id": "gogo_lay_side_b",
+      "label": "Lay Side B",
+      "group": "lay",
+      "file": "gogo_lay_side_b.vrma"
+    },
+    {
+      "id": "gogo_lay_side_fwd",
+      "label": "Side Legs Fwd",
+      "group": "lay",
+      "file": "gogo_lay_side_fwd.vrma"
+    },
+    {
+      "id": "gogo_prone",
+      "label": "Prone",
+      "group": "lay",
+      "file": "gogo_prone.vrma"
+    },
+    {
+      "id": "gogo_prone_long",
+      "label": "Prone Long",
+      "group": "lay",
+      "file": "gogo_prone_long.vrma"
+    },
+    {
+      "id": "gogo_prone_up",
+      "label": "Prone Up",
+      "group": "lay",
+      "file": "gogo_prone_up.vrma"
+    },
+    {
+      "id": "gogo_all_fours",
+      "label": "All Fours",
+      "group": "lay",
+      "file": "gogo_all_fours.vrma"
+    },
+    {
+      "id": "gogo_all_fours_split",
+      "label": "All Fours Split",
+      "group": "lay",
+      "file": "gogo_all_fours_split.vrma"
+    },
+    {
+      "id": "gogo_stand",
+      "label": "Stand Idle",
+      "group": "stand",
+      "file": "gogo_stand.vrma"
+    },
+    {
+      "id": "gogo_stand_wide",
+      "label": "Stand Wide",
+      "group": "stand",
+      "file": "gogo_stand_wide.vrma"
+    },
+    {
+      "id": "gogo_stand_widest",
+      "label": "Stand Widest",
+      "group": "stand",
+      "file": "gogo_stand_widest.vrma"
+    },
+    {
+      "id": "gogo_stand_neckdown",
+      "label": "Neck Down",
+      "group": "stand",
+      "file": "gogo_stand_neckdown.vrma"
+    },
+    {
+      "id": "gogo_crouch",
+      "label": "Crouch",
+      "group": "stand",
+      "file": "gogo_crouch.vrma"
+    },
+    {
+      "id": "gogo_squat",
+      "label": "Squat",
+      "group": "stand",
+      "file": "gogo_squat.vrma"
+    },
+    {
+      "id": "gogo_tpose",
+      "label": "T-Pose",
+      "group": "stand",
+      "file": "gogo_tpose.vrma"
+    },
+    {
+      "id": "gogo_float",
+      "label": "Floating",
+      "group": "float",
+      "file": "gogo_float.vrma"
+    },
+    {
+      "id": "gogo_chair_float",
+      "label": "Chair Float",
+      "group": "float",
+      "file": "gogo_chair_float.vrma"
+    }
+  ]
+}

@@ -25,8 +25,8 @@ export class GazeController {
 
   // 眨眼参数
   private blinkTimer = 0;
-  private blinkInterval = 3.0;
-  private blinkDuration = 0.15;
+  private blinkInterval = 2.6;
+  private blinkDuration = 0.17;
   private isBlinking = false;
   private blinkProgress = 0;
   private _currentBlink = 0;
@@ -175,14 +175,12 @@ export class GazeController {
         this.isBlinking = true;
         this.blinkTimer = 0;
         this.blinkProgress = 0;
-        this.blinkInterval = 2.0 + Math.random() * 3.0;
+        this.blinkInterval = 2.2 + Math.random() * 2.2;
       }
       if (this.isBlinking) {
         this.blinkProgress += delta / this.blinkDuration;
-        if (this.blinkProgress <= 0.5) {
-          this._currentBlink = Math.min(0.85, (this.blinkProgress / 0.5) * 0.85);
-        } else if (this.blinkProgress <= 1.0) {
-          this._currentBlink = Math.min(0.85, ((1.0 - this.blinkProgress) / 0.5) * 0.85);
+        if (this.blinkProgress <= 1.0) {
+          this._currentBlink = Math.sin(this.blinkProgress * Math.PI);
         } else {
           this.isBlinking = false;
           this._currentBlink = 0;
@@ -221,9 +219,9 @@ export class GazeController {
 
     // ── 3. 自然生理生命微晃 (Natural Head Vital Sway) 与思考微动 ──
     // 模拟健康人类无意识的极微弱呼吸浮沉与头颈游移 (幅值约 ±0.4°，平滑连续，零机械僵硬感)
-    const naturalSwayPitch = Math.sin(time * 1.15) * 0.007; // 约 0.4° 呼吸微俯仰
-    const naturalSwayYaw = Math.sin(time * 0.65) * 0.008;   // 约 0.45° 极轻微水平呼吸游移
-    const naturalSwayRoll = 0;                              // 严格保持 0 侧倾，杜绝待机自发性歪头与倾斜感
+    const naturalSwayPitch = Math.sin(time * 1.15) * 0.022;
+    const naturalSwayYaw = Math.sin(time * 0.65) * 0.026;
+    const naturalSwayRoll = Math.sin(time * 0.48 + 0.7) * 0.028;
 
     // 思考晃动增量 (当处于思考状态时优雅叠加)
     const thinkSwayPitch = tw > 0.01 ? Math.sin(time * 1.6) * 0.025 * tw : 0;

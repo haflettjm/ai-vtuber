@@ -79,14 +79,14 @@ export class NaturalIdleSystem {
   // ── 模块 1：站姿重心换脚状态机 (Weight-Shift State) ──
   private currentWeightShift = 0.0; // -1 (左脚) ~ 1 (右脚)
   private targetWeightShift = 0.0;
-  private weightShiftTimer = 5.0;
+  private weightShiftTimer = 1.6;
   private isShiftingWeight = false;
   private shiftProgress = 0.0;
   private shiftStartValue = 0.0;
   private shiftDuration = 1.6;
 
   // ── 模块 2：偶发舒展微转体 (Torso Stretch / Micro-turn) ──
-  private torsoTurnTimer = 10.0;
+  private torsoTurnTimer = 4.5;
   private torsoTurnPhase: 'idle' | 'enter' | 'hold' | 'exit' = 'idle';
   private torsoTurnElapsed = 0.0;
   private torsoTurnDuration = 0.0;
@@ -346,7 +346,7 @@ export class NaturalIdleSystem {
         this.shiftProgress = 1.0;
         this.currentWeightShift = this.targetWeightShift;
         this.isShiftingWeight = false;
-        this.weightShiftTimer = 10.0 + Math.random() * 12.0;
+        this.weightShiftTimer = 4.5 + Math.random() * 4.0;
       } else {
         const p = this.shiftProgress;
         const smoothP = p * p * p * (p * (p * 6 - 15) + 10);
@@ -396,7 +396,7 @@ export class NaturalIdleSystem {
       if (p >= 1.0) {
         this.currentTorsoTurnYaw = 0;
         this.torsoTurnPhase = 'idle';
-        this.torsoTurnTimer = 16.0 + Math.random() * 18.0;
+        this.torsoTurnTimer = 7.0 + Math.random() * 6.0;
       }
     }
 
@@ -437,25 +437,26 @@ export class NaturalIdleSystem {
     const idleLowerBlend = Math.max(0.0, Math.min(1.0, 1.0 - locomotionWeight)) * idleWeight;
 
     // ── 身体慢速有机微晃 (Organic Sway: 周期 6~8s，横向 ±7mm，微侧转 ±1.2°，消除石膏雕像死板感) ──
-    const organicSwayX = (Math.sin(time * 0.55) * 0.007 + Math.sin(time * 0.28) * 0.004) * idleLowerBlend * actionFade;
-    const organicSwayZ = Math.cos(time * 0.42) * 0.005 * idleLowerBlend * actionFade;
-    const organicSwayYaw = Math.sin(time * 0.35) * 0.015 * actionFade;
+    const organicSwayX = (Math.sin(time * 0.62) * 0.011 + Math.sin(time * 0.31) * 0.005) * idleLowerBlend * actionFade;
+    const organicSwayZ = Math.cos(time * 0.45) * 0.009 * idleLowerBlend * actionFade;
+    const organicSwayYaw = Math.sin(time * 0.38) * 0.032 * actionFade;
 
     // ── 骨盆 Hips：换脚站姿停靠 + 有机微晃 + 浅呼吸微沉浮 ──
     const hipsIdx = BONE_INDEX_MAP.get('hips');
     if (hipsIdx !== undefined) {
-      const hipSwayX = (this.currentWeightShift * 0.016 * idleWeight + organicSwayX) * (isActiveAction ? 0.5 : 1.0);
-      const hipBobY = (baseBreath * 0.0025 + this.currentDeepBreathPower * 0.004) * idleWeight * actionFade;
+      const hipSwayX = (this.currentWeightShift * 0.028 * idleWeight + organicSwayX) * (isActiveAction ? 0.5 : 1.0);
+      const hipDropY = -0.006 * Math.abs(this.currentWeightShift) * idleWeight * actionFade;
+      const hipBobY = (baseBreath * 0.005 + this.currentDeepBreathPower * 0.006) * idleWeight * actionFade + hipDropY;
       this._hipsPos.set(
         this.restHipsPos.x + hipSwayX * idleLowerBlend,
         this.restHipsPos.y + hipBobY * idleLowerBlend,
         this.restHipsPos.z + organicSwayZ,
       );
-      const hipRate = idleLowerBlend > 0.0001 ? Math.min(1.0, idleLowerBlend * 0.20 + 0.05) : 0;
+      const hipRate = idleLowerBlend > 0.0001 ? Math.min(1.0, idleLowerBlend * 0.28 + 0.08) : 0;
       if (hipRate > 0) {
         out.hipsPosition.lerp(this._hipsPos, hipRate);
-        const hipRoll = -this.currentWeightShift * 0.026 * idleLowerBlend * actionFade;
-        const hipYaw = (this.currentWeightShift * 0.032 + this.currentTorsoTurnYaw * 0.25 + organicSwayYaw) * idleLowerBlend * actionFade;
+        const hipRoll = -this.currentWeightShift * 0.052 * idleLowerBlend * actionFade;
+        const hipYaw = (this.currentWeightShift * 0.065 + this.currentTorsoTurnYaw * 0.35 + organicSwayYaw) * idleLowerBlend * actionFade;
         this._euler.set(0.0, hipYaw, hipRoll);
         this._tempQ.setFromEuler(this._euler);
         this._targetQ.copy(this.restHipsQ).multiply(this._tempQ);
@@ -463,66 +464,70 @@ export class NaturalIdleSystem {
       }
     }
 
-    // 双腿端正保持微弱稳定率，踱步时由 BodyTurn 接管
-    const legSlerpRate = idleLowerBlend * 0.1;
+    // Soft contrapposto knees so legs never lock rigidly at 0.00 deg.
+    const legSlerpRate = idleLowerBlend * 0.22;
     if (legSlerpRate > 0.0001) {
-      this.slerpNamed(out, 'leftUpperLeg', this.restLeftUpperLegQ, legSlerpRate);
-      this.slerpNamed(out, 'rightUpperLeg', this.restRightUpperLegQ, legSlerpRate);
-      this.slerpNamed(out, 'leftLowerLeg', this.restLeftLowerLegQ, legSlerpRate);
-      this.slerpNamed(out, 'rightLowerLeg', this.restRightLowerLegQ, legSlerpRate);
-      this.slerpNamed(out, 'leftFoot', this.restLeftFootQ, legSlerpRate);
-      this.slerpNamed(out, 'rightFoot', this.restRightFootQ, legSlerpRate);
+      const kneeBreath = 0.045 * (0.65 + 0.35 * Math.sin(breathCycle * 0.9)) * actionFade;
+      const freeLeft = Math.max(0, this.currentWeightShift) * actionFade;
+      const freeRight = Math.max(0, -this.currentWeightShift) * actionFade;
+      const lKnee = 0.16 * freeLeft + kneeBreath;
+      const rKnee = 0.16 * freeRight + kneeBreath;
+      this.slerpEuler(out, 'leftUpperLeg', 0.095 * freeLeft + kneeBreath * 0.55, 0.02 * freeLeft, -0.025 * this.currentWeightShift * actionFade, legSlerpRate);
+      this.slerpEuler(out, 'rightUpperLeg', 0.095 * freeRight + kneeBreath * 0.55, -0.02 * freeRight, -0.025 * this.currentWeightShift * actionFade, legSlerpRate);
+      this.slerpEuler(out, 'leftLowerLeg', -lKnee, 0, 0, legSlerpRate);
+      this.slerpEuler(out, 'rightLowerLeg', -rKnee, 0, 0, legSlerpRate);
+      this.slerpEuler(out, 'leftFoot', lKnee * 0.42, 0, 0.02 * this.currentWeightShift * actionFade, legSlerpRate);
+      this.slerpEuler(out, 'rightFoot', rKnee * 0.42, 0, 0.02 * this.currentWeightShift * actionFade, legSlerpRate);
       this.slerpNamed(out, 'leftToes', this.restLeftToesQ, legSlerpRate);
       this.slerpNamed(out, 'rightToes', this.restRightToesQ, legSlerpRate);
     }
 
     // ── 躯干脊柱与胸腔 (Spine & Chest) ──
-    // 原地小踱步转身保持上半身平稳端庄，不施加反向力矩扭扯与侧倾代偿，彻底消灭起步时的回正抽动与偏斜
-    const spinePitch = 0.010 * baseBreath + 0.015 * this.currentDeepBreathPower;
-    const spineYaw = (this.currentTorsoTurnYaw * 0.65 - this.currentWeightShift * 0.010 + organicSwayYaw * 0.6) * actionFade;
-    const spineRoll = this.currentWeightShift * 0.018 * idleLowerBlend;
+    const spinePitch = 0.024 * baseBreath + 0.022 * this.currentDeepBreathPower;
+    const spineYaw = (this.currentTorsoTurnYaw * 0.72 - this.currentWeightShift * 0.022 + organicSwayYaw * 0.65) * actionFade;
+    const spineRoll = this.currentWeightShift * 0.036 * idleLowerBlend;
     this.slerpEuler(out, 'spine', spinePitch, spineYaw, spineRoll, idleWeight);
 
-    const chestPitch = -0.022 * baseBreath - 0.048 * this.currentDeepBreathPower;
-    const chestYaw = (this.currentTorsoTurnYaw * 0.85 - this.currentWeightShift * 0.008 + organicSwayYaw * 0.8) * actionFade;
-    const chestRoll = this.currentWeightShift * 0.012 * idleLowerBlend;
+    const chestPitch = -0.038 * baseBreath - 0.056 * this.currentDeepBreathPower;
+    const chestYaw = (this.currentTorsoTurnYaw * 0.92 - this.currentWeightShift * 0.018 + organicSwayYaw * 0.85) * actionFade;
+    const chestRoll = this.currentWeightShift * 0.028 * idleLowerBlend;
     this.slerpEuler(out, 'chest', chestPitch, chestYaw, chestRoll, idleWeight);
 
-    const upperChestPitch = -0.014 * baseBreath - 0.028 * this.currentDeepBreathPower;
-    const upperChestYaw = this.currentTorsoTurnYaw * 0.30 * actionFade;
-    this.slerpEuler(out, 'upperChest', upperChestPitch, upperChestYaw, 0, idleWeight);
+    const upperChestPitch = -0.022 * baseBreath - 0.032 * this.currentDeepBreathPower;
+    const upperChestYaw = this.currentTorsoTurnYaw * 0.38 * actionFade;
+    const upperChestRoll = this.currentWeightShift * 0.016 * idleLowerBlend;
+    this.slerpEuler(out, 'upperChest', upperChestPitch, upperChestYaw, upperChestRoll, idleWeight);
 
     // ── 双肩与锁骨 ──
-    const shoulderLift = Math.max(0, baseBreath) * 0.016 + this.currentDeepBreathPower * 0.035;
+    const shoulderLift = Math.max(0, baseBreath) * 0.024 + this.currentDeepBreathPower * 0.042;
     this.slerpEuler(out, 'leftShoulder', 0, 0, shoulderLift, idleWeight);
     this.slerpEuler(out, 'rightShoulder', 0, 0, -shoulderLift, idleWeight);
 
     // ── 双臂与小臂芦苇晃动 (Organic Arm & Forearm Reed Sway) ──
-    const swaySlow = time * 0.55;
+    const swaySlow = time * 0.62;
 
-    // 上臂悬垂微动 (UpperArm Float)
-    const leftUpperPitch = Math.sin(breathCycle - 0.30) * 0.012 + (this.currentWeightShift > 0.3 ? 0.015 : 0.0);
-    const rightUpperPitch = Math.sin(breathCycle - 0.38) * 0.012 + (this.currentWeightShift < -0.3 ? 0.015 : 0.0);
-    const leftUpperRoll = -1.33 - this.currentWeightShift * 0.012 + Math.sin(swaySlow - 0.4) * 0.008;
-    const rightUpperRoll = 1.33 - this.currentWeightShift * 0.012 - Math.sin(swaySlow - 0.4) * 0.008;
+    const leftUpperPitch = Math.sin(breathCycle - 0.30) * 0.026 + (this.currentWeightShift > 0.25 ? 0.03 : 0.01);
+    const rightUpperPitch = Math.sin(breathCycle - 0.38) * 0.026 + (this.currentWeightShift < -0.25 ? 0.03 : 0.01);
+    const leftUpperRoll = -1.29 - this.currentWeightShift * 0.022 + Math.sin(swaySlow - 0.4) * 0.018;
+    const rightUpperRoll = 1.29 - this.currentWeightShift * 0.022 - Math.sin(swaySlow - 0.4) * 0.018;
 
-    this.slerpEuler(out, 'leftUpperArm', leftUpperPitch, 0.02, leftUpperRoll, idleWeight);
-    this.slerpEuler(out, 'rightUpperArm', rightUpperPitch, -0.02, rightUpperRoll, idleWeight);
+    this.slerpEuler(out, 'leftUpperArm', leftUpperPitch, 0.04, leftUpperRoll, idleWeight);
+    this.slerpEuler(out, 'rightUpperArm', rightUpperPitch, -0.04, rightUpperRoll, idleWeight);
 
-    // 小臂芦苇微晃 (Forearm Reed Sway - 相位滞后的大臂弹性惯性随动)
-    const leftElbowReed = 0.045 + Math.sin(breathCycle - 0.85) * 0.014 + Math.sin(swaySlow - 1.1) * 0.008;
-    const rightElbowReed = 0.045 + Math.sin(breathCycle - 0.95) * 0.014 - Math.sin(swaySlow - 1.1) * 0.008;
-    const leftLowerPitch = Math.sin(breathCycle - 1.0) * 0.010;
-    const rightLowerPitch = Math.sin(breathCycle - 1.1) * 0.010;
+    const freeArmL = 0.06 * Math.max(0, this.currentWeightShift);
+    const freeArmR = 0.06 * Math.max(0, -this.currentWeightShift);
+    const leftElbowReed = 0.16 + freeArmL + Math.sin(breathCycle - 0.85) * 0.028 + Math.sin(swaySlow - 1.1) * 0.016;
+    const rightElbowReed = 0.16 + freeArmR + Math.sin(breathCycle - 0.95) * 0.028 - Math.sin(swaySlow - 1.1) * 0.016;
+    const leftLowerPitch = Math.sin(breathCycle - 1.0) * 0.022;
+    const rightLowerPitch = Math.sin(breathCycle - 1.1) * 0.022;
 
-    this.slerpEuler(out, 'leftLowerArm', leftLowerPitch, 0.03, leftElbowReed, idleWeight);
-    this.slerpEuler(out, 'rightLowerArm', rightLowerPitch, -0.03, -rightElbowReed, idleWeight);
+    this.slerpEuler(out, 'leftLowerArm', leftLowerPitch, 0.05, leftElbowReed, idleWeight);
+    this.slerpEuler(out, 'rightLowerArm', rightLowerPitch, -0.05, -rightElbowReed, idleWeight);
 
-    // 手腕轻柔悬垂随动 (Wrist Hang & Float)
-    const leftHandPitch = 0.035 + Math.sin(breathCycle - 1.35) * 0.012;
-    const rightHandPitch = 0.035 + Math.sin(breathCycle - 1.45) * 0.012;
-    const leftHandRoll = Math.sin(swaySlow - 1.5) * 0.008;
-    const rightHandRoll = -Math.sin(swaySlow - 1.5) * 0.008;
+    const leftHandPitch = 0.055 + Math.sin(breathCycle - 1.35) * 0.025;
+    const rightHandPitch = 0.055 + Math.sin(breathCycle - 1.45) * 0.025;
+    const leftHandRoll = Math.sin(swaySlow - 1.5) * 0.018;
+    const rightHandRoll = -Math.sin(swaySlow - 1.5) * 0.018;
 
     this.slerpEuler(out, 'leftHand', leftHandPitch, 0, leftHandRoll, idleWeight);
     this.slerpEuler(out, 'rightHand', rightHandPitch, 0, rightHandRoll, idleWeight);
@@ -533,7 +538,7 @@ export class NaturalIdleSystem {
     this.slerpEuler(out, 'head', neckPitch * 0.5, 0, 0, idleWeight);
 
     // ── 十指解剖学自然放松 + 随呼吸小角度动态舒展 (Breath-coupled Organic Cascading Unfurling) ──
-    const fingerWeight = idleWeight * actionFade;
+    const fingerWeight = idleWeight;
     this.applyFingerPose(out, 'left', time, breathCycle, fingerWeight);
     this.applyFingerPose(out, 'right', time, breathCycle, fingerWeight);
   }

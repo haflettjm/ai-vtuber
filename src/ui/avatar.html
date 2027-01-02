@@ -102,8 +102,12 @@ button[aria-pressed=true] { background:#4a3126; color:#ffd5b6 }
 .slider-row output { font:12px/1 ui-monospace,monospace; color:var(--accent); min-width:4.5ch; text-align:right }
 .slider-row input[type=range] { grid-column:1/-1; width:100%; accent-color:var(--accent); margin:0; cursor:pointer }
 .avatar-grid { grid-template-columns:repeat(3,minmax(0,1fr)) }
-.wardrobe-tabs { grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:10px }
-.wardrobe-tabs button { min-height:28px; font-size:12px; padding:4px }
+.wardrobe-tabs { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:10px }
+.wardrobe-tabs button { min-height:28px; font-size:12px; padding:4px 8px; flex:1 0 auto }
+.loco-groups { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:10px }
+.loco-groups button { min-height:28px; font-size:12px; padding:4px 8px; flex:1 0 auto }
+#gogo-poses { grid-template-columns:repeat(2,minmax(0,1fr)) }
+#gogo-poses button { min-height:30px; font-size:12px; padding:5px 6px }
 .wardrobe-group { margin-bottom:10px }
 .wardrobe-group > span { display:block; font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.08em; margin-bottom:5px }
 .wardrobe-pills { display:flex; flex-wrap:wrap; gap:5px }
@@ -138,6 +142,7 @@ button[aria-pressed=true] { background:#4a3126; color:#ffd5b6 }
       <button type="button" id="tab-outfit" role="tab" aria-controls="panel-outfit" aria-selected="true"><span class="glyph" aria-hidden="true">◇</span>Outfit</button>
       <button type="button" id="tab-scene" role="tab" aria-controls="panel-scene" aria-selected="false" tabindex="-1"><span class="glyph" aria-hidden="true">▣</span>Stage</button>
       <button type="button" id="tab-moves" role="tab" aria-controls="panel-moves" aria-selected="false" tabindex="-1"><span class="glyph" aria-hidden="true">▷</span>Moves</button>
+      <button type="button" id="tab-loco" role="tab" aria-controls="panel-loco" aria-selected="false" tabindex="-1"><span class="glyph" aria-hidden="true">◎</span>Loco</button>
       <button type="button" id="tab-chat" role="tab" aria-controls="panel-chat" aria-selected="false" tabindex="-1" hidden><span class="glyph" aria-hidden="true">⋯</span>Chat</button>
     </div>
     <output id="status" aria-live="polite">Loading</output>
@@ -200,6 +205,21 @@ button[aria-pressed=true] { background:#4a3126; color:#ffd5b6 }
         <label class="slider-row"><span>Idle sway</span><output id="val-sway">1.00x</output><input id="tune-sway" type="range" min="0" max="1.8" step="0.05" value="1"></label>
       </div>
       <small id="telemetry-line" class="readout" style="display:block;margin-top:8px">Waiting for timings</small>
+    </section></details>
+  </div>
+  <div id="panel-loco" role="tabpanel" aria-labelledby="tab-loco" hidden>
+    <details class="control-group" open><summary>GoGo Loco</summary><section>
+      <div class="row" style="margin-bottom:10px;gap:6px">
+        <button id="gogo-stop" type="button" style="flex:1">Stand Up / Reset</button>
+        <button id="gogo-lock" type="button" aria-pressed="false" style="flex:1">Lock Pose</button>
+      </div>
+      <div class="sliders" style="margin-bottom:10px">
+        <label class="slider-row"><span>Height</span><output id="val-gogo-height">0.00m</output><input id="gogo-height" type="range" min="-1.0" max="1.0" step="0.02" value="0"></label>
+        <label class="slider-row"><span>Speed</span><output id="val-gogo-speed">1.00x</output><input id="gogo-speed" type="range" min="0.0" max="2.0" step="0.05" value="1"></label>
+      </div>
+      <div id="gogo-groups" class="loco-groups"></div>
+      <div id="gogo-poses" class="grid"></div>
+      <small id="gogo-state" class="readout" style="display:block;margin-top:8px">No pose active</small>
     </section></details>
   </div>
   <div id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" hidden>

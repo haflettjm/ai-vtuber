@@ -1551,6 +1551,46 @@ function applyHueShift(meshNames, slotFilter, hueNorm) {
     }
   }
 }
+function evalFitWhen(rule, values) {
+  if (typeof rule.when === 'string' && rule.when.trim()) {
+    return rule.when.split('&&').every(part => {
+      const m = part.trim().match(/^([a-zA-Z0-9_]+)\s*==\s*['"]?([^'"]+)['"]?$/);
+      if (!m) return false;
+      const actual = values[m[1]];
+      if (m[2] === 'true') return actual === true;
+      if (m[2] === 'false') return actual === false;
+      return String(actual ?? '') === m[2];
+    });
+  }
+  return values[rule.when_key] === rule.equals;
+}
+function applyMaterialColor(meshName, slotIdx, rgb, tint = null) {
+  const objs = sceneMeshes.get(normMesh(meshName));
+  if (!objs) return;
+  for (const root of objs) {
+    const slots = getMeshMaterialSlots(root);
+    const mat = slots[slotIdx]?.mat;
+    if (!mat || !mat.color) continue;
+    if (rgb && rgb.length >= 3) mat.color.setRGB(rgb[0], rgb[1], rgb[2]);
+    else if (tint && tint.length >= 3) mat.color.setRGB(tint[0], tint[1], tint[2]);
+    mat.needsUpdate = true;
+  }
+}
+function applyWetness(meshNames, isWet) {
+  for (const mName of meshNames) {
+    const objs = sceneMeshes.get(normMesh(mName));
+    if (!objs) continue;
+    for (const root of objs) {
+      for (const { mat } of getMeshMaterialSlots(root)) {
+        if (!mat) continue;
+        const base = baselineMaterials.get(mat.uuid);
+        if ('roughness' in mat) mat.roughness = isWet ? 0.22 : (base?.roughness ?? 0.72);
+        if ('metalness' in mat) mat.metalness = isWet ? 0.08 : (base?.metalness ?? 0.0);
+        mat.needsUpdate = true;
+      }
+    }
+  }
+}
 function applyWardrobe(manifest, values) {
   if (!vrm || !manifest) return;
   const visSet = new Set((manifest.always_visible || []).map(normMesh));
@@ -1565,18 +1605,34 @@ function applyWardrobe(manifest, values) {
       for (const m of ctrl.meshes) visSet.add(normMesh(m));
     }
   }
+  for (const rule of (manifest.fit_rules || [])) {
+    if (evalFitWhen(rule, values) && Array.isArray(rule.hide_meshes)) {
+      for (const m of rule.hide_meshes) visSet.delete(normMesh(m));
+    }
+  }
   for (const mName of (manifest.all_meshes || [])) {
     const key = normMesh(mName);
     const objs = sceneMeshes.get(key);
     if (!objs) continue;
     const visible = visSet.has(key);
-    for (const obj of objs) obj.visible = visible;
+    for (const obj of objs) {
+      obj.visible = visible;
+      obj.traverse(c => {
+        if (c.isMesh) {
+          c.visible = visible;
+          for (const m of [c.material].flat()) if (m) m.visible = true;
+        }
+      });
+    }
   }
 
   // Reset managed blendshapes before applying rules & sliders
   const managedSk = new Set();
   for (const rule of (manifest.fit_rules || [])) {
     for (const sk of Object.keys(rule.blendshapes || {})) managedSk.add(sk);
+    for (const [mName, map] of Object.entries(rule.mesh_blendshapes || {})) {
+      for (const sk of Object.keys(map || {})) setMeshShapeKey(mName, sk, 0);
+    }
   }
   for (const ctrl of allControls) {
     if (ctrl.blendshape) managedSk.add(ctrl.blendshape);
@@ -1586,33 +1642,67 @@ function applyWardrobe(manifest, values) {
   for (const sk of managedSk) setAllShapeKey(sk, 0);
 
   for (const rule of (manifest.fit_rules || [])) {
-    if (values[rule.when_key] === rule.equals) {
+    if (evalFitWhen(rule, values)) {
       for (const [sk, w] of Object.entries(rule.blendshapes || {})) setAllShapeKey(sk, w);
+      for (const [mName, map] of Object.entries(rule.mesh_blendshapes || {})) {
+        for (const [sk, w] of Object.entries(map || {})) setMeshShapeKey(mName, sk, w);
+      }
     }
   }
+  const flatChest = values.flat_chest === true;
+  const wetMeshes = new Set();
+  const baseTexQueue = [];
+  const overlayTexQueue = [];
   for (const ctrl of allControls) {
     const val = values[ctrl.key];
-    if (ctrl.type === 'toggle' && val === true && ctrl.blendshapes) {
-      for (const [sk, w] of Object.entries(ctrl.blendshapes)) setAllShapeKey(sk, w);
+    if (ctrl.type === 'toggle') {
+      if (val === true && ctrl.blendshapes) {
+        for (const [sk, w] of Object.entries(ctrl.blendshapes)) setAllShapeKey(sk, w);
+      }
+      if (val === true && ctrl.textures) {
+        for (const t of ctrl.textures) if (t?.file) overlayTexQueue.push(t);
+      }
+      if (val === true && ctrl.wet_meshes) {
+        for (const m of ctrl.wet_meshes) wetMeshes.add(m);
+      }
     } else if (ctrl.type === 'slider') {
       const num = Number(val ?? 0);
       if (ctrl.blendshape) setAllShapeKey(ctrl.blendshape, num);
       if (ctrl.bipolar && ctrl.bipolar.length === 2) {
         const [negSk, posSk] = ctrl.bipolar;
-        setAllShapeKey(negSk, clamp((.5 - num) * 2, 0, 1));
-        setAllShapeKey(posSk, clamp((num - .5) * 2, 0, 1));
+        if (flatChest && ctrl.key === 'chest_size') {
+          setAllShapeKey(negSk, 0);
+          setAllShapeKey(posSk, 0);
+        } else {
+          setAllShapeKey(negSk, clamp((.5 - num) * 2, 0, 1));
+          setAllShapeKey(posSk, clamp((num - .5) * 2, 0, 1));
+        }
       }
       if (ctrl.hue_meshes) applyHueShift(ctrl.hue_meshes, ctrl.hue_slots || null, num);
     } else if (ctrl.type === 'select') {
       const opt = (ctrl.options || []).find(o => o.id === val);
       if (opt?.textures) {
-        for (const t of opt.textures) {
-          if (!t?.file) continue;
-          applyMaterialTexture(t.mesh, t.slot, `/avatar/assets/${encodeURIComponent(manifest.id)}/textures/${encodeURIComponent(t.file)}`);
-        }
+        for (const t of opt.textures) if (t?.file) baseTexQueue.push(t);
+      }
+      if (opt?.colors) {
+        for (const c of opt.colors) applyMaterialColor(c.mesh, c.slot, c.color);
+      }
+      if (opt?.tint && opt.textures?.[0]) {
+        applyMaterialColor(opt.textures[0].mesh, opt.textures[0].slot, null, opt.tint);
       }
     }
   }
+  for (const t of baseTexQueue) {
+    applyMaterialTexture(t.mesh, t.slot, `/avatar/assets/${encodeURIComponent(manifest.id)}/textures/${encodeURIComponent(t.file)}`);
+  }
+  for (const t of overlayTexQueue) {
+    applyMaterialTexture(t.mesh, t.slot, `/avatar/assets/${encodeURIComponent(manifest.id)}/textures/${encodeURIComponent(t.file)}`);
+  }
+  const allWetTargets = new Set();
+  for (const ctrl of allControls) {
+    if (ctrl.wet_meshes) for (const m of ctrl.wet_meshes) allWetTargets.add(m);
+  }
+  for (const m of allWetTargets) applyWetness([m], wetMeshes.has(m));
 
   earIdleOn = values.ear_idle !== false;
   tailIdleOn = values.tail_idle !== false;
@@ -1735,8 +1825,18 @@ function renderWardrobeUI({ force = false } = {}) {
     b.textContent = pr.label;
     b.onclick = () => {
       const oscList = [];
+      const closetCtrls = currentManifest.categories?.closet || [];
+      const nextValues = {};
+      for (const c of closetCtrls) {
+        if (c.type === 'toggle') nextValues[c.key] = false;
+        else if (c.type === 'select') {
+          const opts = c.options || [];
+          nextValues[c.key] = opts.some(o => o.id === 'none') ? 'none' : (opts[0]?.id ?? '');
+        }
+      }
+      Object.assign(nextValues, pr.values || {});
       const allCtrls = Object.values(currentManifest.categories || {}).flat();
-      for (const [k, v] of Object.entries(pr.values || {})) {
+      for (const [k, v] of Object.entries(nextValues)) {
         const c = allCtrls.find(x => x.key === k);
         if (c?.osc_param) {
           if (c.osc_type === 'bool') oscList.push({ param: c.osc_param, kind: 'bool', value: Boolean(v) });
@@ -1746,14 +1846,22 @@ function renderWardrobeUI({ force = false } = {}) {
           }
         }
       }
-      pushWardrobeUpdate(pr.values || {}, oscList);
+      pushWardrobeUpdate(nextValues, oscList);
     };
     presetsBox.append(b);
   }
 
   const tabsBox = $('wardrobe-tabs');
   tabsBox.textContent = '';
-  for (const [tabId, label] of [['closet', 'Closet'], ['body', 'Body'], ['colors', 'Colors'], ['vrchat', 'VRChat']]) {
+  const defaultTabs = [['closet', 'Closet'], ['body', 'Body'], ['colors', 'Colors'], ['vrchat', 'VRChat']];
+  const labelMap = currentManifest.category_labels || null;
+  const tabPairs = labelMap
+    ? Object.entries(labelMap).filter(([id]) => (currentManifest.categories?.[id] || []).length > 0)
+    : defaultTabs;
+  if (!tabPairs.some(([id]) => id === activeWardrobeTab) && tabPairs.length) {
+    activeWardrobeTab = tabPairs[0][0];
+  }
+  for (const [tabId, label] of tabPairs) {
     const b = document.createElement('button');
     b.textContent = label;
     b.setAttribute('aria-pressed', tabId === activeWardrobeTab);
@@ -1829,6 +1937,27 @@ function renderWardrobeUI({ force = false } = {}) {
       inp.onblur = () => queueMicrotask(() => renderWardrobeUI());
       row.append(sp, out, inp);
       controlsBox.append(row);
+    } else if (ctrl.type === 'sfx' && Array.isArray(ctrl.buttons)) {
+      const grp = document.createElement('div');
+      grp.className = 'wardrobe-group';
+      const title = document.createElement('span');
+      title.textContent = ctrl.label;
+      const pills = document.createElement('div');
+      pills.className = 'wardrobe-pills';
+      for (const sfx of ctrl.buttons) {
+        const btn = document.createElement('button');
+        btn.textContent = sfx.label;
+        btn.onclick = () => {
+          if (live) {
+            steer({ do: { sps_sfx: sfx.id } });
+          } else if (currentAvatarId && sfx.file) {
+            new Audio(`/avatar/assets/${encodeURIComponent(currentAvatarId)}/sfx/${encodeURIComponent(sfx.file)}`).play().catch(() => {});
+          }
+        };
+        pills.append(btn);
+      }
+      grp.append(title, pills);
+      controlsBox.append(grp);
     }
   }
   if (toggles.length) {
@@ -1948,16 +2077,87 @@ function install(model, name) {
     const low = (s || '').toLowerCase();
     return low.includes('tail') && !low.includes('pigtail') && !low.includes('ponytail');
   };
+  const seenPbrMats = new Set();
+  const resolveOwner = obj => {
+    const p = obj.parent;
+    if (p && !p.isScene && !p.isBone && p.type === 'Group' && p.name && (p.children?.length >= 2 || obj.name.startsWith(p.name + '_')) && p.children.every(c => c.isMesh)) {
+      return normMesh(p.name);
+    }
+    return normMesh(obj.name);
+  };
+  const garmentLayer = owner => {
+    if (!owner || owner === 'body' || owner.startsWith('body_')) return { tier: 0, offset: false, factor: 0, units: 0 };
+    if (/^5_(?:socks|thigh_highs|stockings)\b/.test(owner)) return { tier: 1, offset: true, factor: 0, units: -1 };
+    if (/^(?:1_(?:bra|frilly_bra)|2_(?:panties|smol_pantie|frilly_panties|panties_spiked)|8_hotdog)\b/.test(owner)) return { tier: 2, offset: true, factor: 0, units: -2 };
+    if (/^5_(?:garters|leg_garters|leg_cable|leg_hearts)\b/.test(owner)) return { tier: 3, offset: true, factor: 0, units: -4 };
+    if (/^(?:1_(?:crop_top|tube_top|crop_sweater|sweater|baggy_top)|2_shorts)\b/.test(owner)) return { tier: 4, offset: true, factor: 0, units: -6 };
+    if (/^3_|^5_(?:corset_string|arm_cable|glove|paw_hands|choker|collar|back_bow)\b/.test(owner)) return { tier: 5, offset: true, factor: 0, units: -8 };
+    if (/^6_/.test(owner)) return { tier: 6, offset: true, factor: 0, units: -10 };
+    if (/^9_dorm_bed\b/.test(owner)) return { tier: 0, offset: false, factor: 0, units: 0 };
+    if (/^(?:4_|7_|5_(?:headphones|maid_cap|head_bow|eyepatch|sleeping_mask|glasses))/.test(owner)) return { tier: 7, offset: false, factor: 0, units: 0 };
+    return { tier: 4, offset: true, factor: 0, units: -6 };
+  };
   vrm.scene.traverse(obj => {
-    const isPrimChild = obj.isMesh && obj.parent?.name && !obj.parent.isScene && obj.name.startsWith(obj.parent.name + '_');
+    const p = obj.parent;
+    const isPrimChild = Boolean(obj.isMesh && p?.name && !p.isScene && !p.isBone && p.type === 'Group' && (p.children?.length >= 2 || obj.name.startsWith(p.name + '_')) && p.children.every(c => c.isMesh));
     if (obj.name && !isPrimChild) {
       const k = normMesh(obj.name);
       if (!sceneMeshes.has(k)) sceneMeshes.set(k, []);
       sceneMeshes.get(k).push(obj);
     }
     if (obj.isMesh) {
-      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const mat of mats) {
+      const owner = resolveOwner(obj);
+      const layer = garmentLayer(owner);
+      const isArr = Array.isArray(obj.material);
+      const rawMats = isArr ? obj.material : [obj.material];
+      let meshOrder = layer.tier;
+      let matChanged = false;
+      const nextMats = rawMats.map(origMat => {
+        if (!origMat || origMat.isMToonMaterial) return origMat;
+        let mat = origMat;
+        if (seenPbrMats.has(origMat) && typeof origMat.clone === 'function') {
+          mat = origMat.clone();
+          mat.map = origMat.map || null;
+          mat.normalMap = origMat.normalMap || null;
+          mat.roughnessMap = origMat.roughnessMap || null;
+          mat.metalnessMap = origMat.metalnessMap || null;
+          mat.emissiveMap = origMat.emissiveMap || null;
+          matChanged = true;
+        }
+        seenPbrMats.add(mat);
+        if (mat !== origMat) seenPbrMats.add(origMat);
+        const matName = String(mat.name || '');
+        if (/^emote/i.test(matName) || /^5_shadow\b/.test(owner)) {
+          mat.transparent = true;
+          mat.depthWrite = false;
+          mat.polygonOffset = true;
+          mat.polygonOffsetFactor = 0;
+          mat.polygonOffsetUnits = -4;
+          if (!isArr) meshOrder = 15;
+          mat.needsUpdate = true;
+        } else if ((typeof mat.opacity === 'number' && mat.opacity < 0.95) || /^clear\b|lens/i.test(matName)) {
+          mat.transparent = true;
+          mat.depthWrite = false;
+          if (!isArr) meshOrder = 16;
+          mat.needsUpdate = true;
+        } else {
+          if (mat.transparent) {
+            mat.transparent = false;
+            mat.depthWrite = true;
+            mat.depthTest = true;
+            mat.alphaTest = mat.map ? (/fur|bigcatset|tail|bunny/i.test(matName) ? 0.22 : 0.42) : 0;
+            mat.needsUpdate = true;
+          }
+          mat.polygonOffset = layer.offset;
+          mat.polygonOffsetFactor = layer.factor;
+          mat.polygonOffsetUnits = layer.units;
+        }
+        return mat;
+      });
+      if (isArr) { if (matChanged) obj.material = nextMats; }
+      else if (nextMats[0] !== obj.material) obj.material = nextMats[0];
+      if (nextMats.some(m => m && !m.isMToonMaterial)) obj.renderOrder = meshOrder;
+      for (const mat of nextMats) {
         if (mat && !baselineMaterials.has(mat.uuid)) {
           baselineMaterials.set(mat.uuid, {
             map: mat.map || null,
@@ -1996,6 +2196,39 @@ function install(model, name) {
       arkitBindings.set(name, v => setRawMorph(name, v));
     } else if (meshMorphs.has(pascal)) {
       arkitBindings.set(name, v => setRawMorph(pascal, v));
+    }
+  }
+  if (vrm.springBoneManager) {
+    const mgr = vrm.springBoneManager;
+    const SpringJoint = [...mgr.joints][0]?.constructor;
+    if (SpringJoint) {
+      for (const j of [...mgr.joints]) {
+        if (/^boob_(?:root|[lr])$/i.test(j.bone?.name ?? '')) {
+          j.reset?.();
+          mgr.deleteJoint(j);
+        }
+      }
+      vrm.scene.updateMatrixWorld(true);
+      const taken = new Set([...mgr.joints].map(j => j.bone));
+      const addLeaf = (bone, offsetY, cfg) => {
+        if (!bone || taken.has(bone)) return;
+        const name = `${bone.name}_tail`;
+        let tail = bone.children.find(c => c.name === name);
+        if (!tail) { tail = new THREE.Object3D(); tail.name = name; bone.add(tail); }
+        tail.position.set(0, offsetY, 0);
+        tail.updateMatrixWorld(true);
+        const joint = new SpringJoint(bone, tail, { ...cfg, gravityDir: new THREE.Vector3(0, -1, 0) });
+        joint.center = null;
+        mgr.addJoint(joint);
+        joint.setInitState();
+        taken.add(bone);
+      };
+      vrm.scene.traverse(bone => {
+        if (!bone.isBone) return;
+        if (/^(?:boob|breast)[_.]?[lr]$/i.test(bone.name)) addLeaf(bone, 0.075, { stiffness: 1.35, dragForce: 0.62, gravityPower: 0.02, hitRadius: 0.025 });
+        else if (/^(?:butt|glute)[_.]?[lr]$/i.test(bone.name) || /^j_sec_[lr]_butt/i.test(bone.name)) addLeaf(bone, 0.078, { stiffness: 0.88, dragForce: 0.38, gravityPower: 0.04, hitRadius: 0.02 });
+        else if (/^thigh[\s_]*jiggle[_.]?[lr]$/i.test(bone.name)) addLeaf(bone, 0.09, { stiffness: 1.45, dragForce: 0.58, gravityPower: 0.02, hitRadius: 0.015 });
+      });
     }
   }
   const hasVroidFcl = meshMorphs.has('Fcl_BRW_Angry') && meshMorphs.has('Fcl_MTH_A') && meshMorphs.has('Fcl_EYE_Close_L');
@@ -2258,6 +2491,125 @@ function makeMoves() {
   void refresh();
   setInterval(() => { if (!document.hidden) void refresh(); }, 1000);
 }
+let syncGogoUI = null;
+async function initGogoLoco() {
+  const groupsBox = $('gogo-groups');
+  const posesBox = $('gogo-poses');
+  const stateEl = $('gogo-state');
+  const lockBtn = $('gogo-lock');
+  const stopBtn = $('gogo-stop');
+  const hInput = $('gogo-height');
+  const hOut = $('val-gogo-height');
+  const sInput = $('gogo-speed');
+  const sOut = $('val-gogo-speed');
+  if (!groupsBox || !posesBox) return;
+
+  let catalog = { groups: [], poses: [] };
+  try {
+    const res = await fetch('/avatar/gogo', { cache: 'no-store' });
+    if (res.ok) catalog = await res.json();
+  } catch {}
+  let activeGroup = catalog.groups?.[0]?.id || 'sit';
+  let activePose = stageLook?.gogo_pose && stageLook.gogo_pose !== 'none' ? stageLook.gogo_pose : '';
+  let locked = Boolean(stageLook?.gogo_stationary);
+  let hTimer = 0;
+  let sTimer = 0;
+
+  const renderPoses = () => {
+    groupsBox.textContent = '';
+    for (const g of (catalog.groups || [])) {
+      const b = document.createElement('button');
+      b.textContent = g.label;
+      b.setAttribute('aria-pressed', g.id === activeGroup);
+      b.onclick = () => { activeGroup = g.id; renderPoses(); };
+      groupsBox.append(b);
+    }
+    posesBox.textContent = '';
+    const filtered = (catalog.poses || []).filter(p => p.group === activeGroup);
+    if (!filtered.length) {
+      stateEl.textContent = catalog.poses?.length ? 'No poses in this group' : 'Run build-gogo-loco.py to export GoGo Loco poses';
+      return;
+    }
+    for (const p of filtered) {
+      const b = document.createElement('button');
+      b.textContent = p.label;
+      b.setAttribute('aria-pressed', p.id === activePose);
+      b.onclick = () => {
+        if (activePose === p.id) {
+          activePose = '';
+          steer({ set: { gogo_pose: 'none' }, do: { gogo_stop: true } });
+        } else {
+          activePose = p.id;
+          steer({ set: { gogo_pose: p.id } });
+        }
+        renderPoses();
+      };
+      posesBox.append(b);
+    }
+    if (activePose) {
+      const found = (catalog.poses || []).find(p => p.id === activePose);
+      stateEl.textContent = `Pose: ${found?.label || activePose}`;
+    } else {
+      stateEl.textContent = 'No pose active';
+    }
+  };
+  syncGogoUI = next => {
+    if (!next || typeof next !== 'object') return;
+    if ('gogo_pose' in next) {
+      activePose = next.gogo_pose && next.gogo_pose !== 'none' ? next.gogo_pose : '';
+    }
+    if (typeof next.gogo_stationary === 'boolean') {
+      locked = next.gogo_stationary;
+      if (lockBtn) lockBtn.setAttribute('aria-pressed', String(locked));
+    }
+    if (typeof next.gogo_height === 'number' && hInput && hOut && document.activeElement !== hInput) {
+      hInput.value = String(next.gogo_height);
+      hOut.textContent = `${next.gogo_height.toFixed(2)}m`;
+    }
+    if (typeof next.gogo_speed === 'number' && sInput && sOut && document.activeElement !== sInput) {
+      sInput.value = String(next.gogo_speed);
+      sOut.textContent = `${next.gogo_speed.toFixed(2)}x`;
+    }
+    renderPoses();
+  };
+  if (stopBtn) stopBtn.onclick = () => {
+    activePose = '';
+    steer({ set: { gogo_pose: 'none' }, do: { gogo_stop: true } });
+    renderPoses();
+  };
+  if (lockBtn) {
+    lockBtn.setAttribute('aria-pressed', String(locked));
+    lockBtn.onclick = () => {
+      locked = !locked;
+      lockBtn.setAttribute('aria-pressed', String(locked));
+      steer({ set: { gogo_stationary: locked } });
+    };
+  }
+  if (hInput && hOut) {
+    hInput.oninput = () => {
+      const v = parseFloat(hInput.value);
+      hOut.textContent = `${v.toFixed(2)}m`;
+      if (!hTimer) hTimer = setTimeout(() => { hTimer = 0; steer({ set: { gogo_height: parseFloat(hInput.value) } }); }, 90);
+    };
+    hInput.onchange = () => {
+      if (hTimer) { clearTimeout(hTimer); hTimer = 0; }
+      steer({ set: { gogo_height: parseFloat(hInput.value) } });
+    };
+  }
+  if (sInput && sOut) {
+    sInput.oninput = () => {
+      const v = parseFloat(sInput.value);
+      sOut.textContent = `${v.toFixed(2)}x`;
+      if (!sTimer) sTimer = setTimeout(() => { sTimer = 0; steer({ set: { gogo_speed: parseFloat(sInput.value) } }); }, 90);
+    };
+    sInput.onchange = () => {
+      if (sTimer) { clearTimeout(sTimer); sTimer = 0; }
+      steer({ set: { gogo_speed: parseFloat(sInput.value) } });
+    };
+  }
+  syncGogoUI(stageLook);
+  renderPoses();
+}
 async function openStage() {
   canvas.hidden = $('source-sec').hidden = true;
   $('empty').lastChild.textContent = '';
@@ -2349,6 +2701,7 @@ async function openStage() {
     for (const key of ['gaze', 'turn']) $(`look-${key}`).setAttribute('aria-pressed', look[key]);
     $('times-row').hidden = look.scene !== 'beach3d';
     $('bow-lighting').hidden = look.scene !== 'bowroom';
+    syncGogoUI?.(look);
   };
   showLook({});
   refreshLook = async () => {
@@ -2363,6 +2716,7 @@ async function openStage() {
     } catch { /* The stage can send the current settings when it reconnects. */ }
   };
   void refreshLook();
+  void initGogoLoco();
   makeMoves();
   let on = false, refused = '';
   const call = async () => {

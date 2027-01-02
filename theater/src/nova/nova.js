@@ -161,6 +161,53 @@ function adoptOldBody() {
   }
 }
 function shareLook() { setLook({ id: currentAvatarId, manifest: currentManifest, values: currentValues }); }
+function evalFitWhen(rule, values) {
+  if (typeof rule.when === 'string' && rule.when.trim()) {
+    return rule.when.split('&&').every(part => {
+      const m = part.trim().match(/^([a-zA-Z0-9_]+)\s*==\s*['"]?([^'"]+)['"]?$/);
+      if (!m) return false;
+      const actual = values[m[1]];
+      if (m[2] === 'true') return actual === true;
+      if (m[2] === 'false') return actual === false;
+      return String(actual ?? '') === m[2];
+    });
+  }
+  return values[rule.when_key] === rule.equals;
+}
+function applyMaterialColor(meshName, slotIdx, rgb, tint = null) {
+  const objs = sceneMeshes.get(normMesh(meshName));
+  if (!objs) return;
+  for (const root of objs) {
+    const slots = getMeshMaterialSlots(root);
+    const mat = slots[slotIdx]?.mat;
+    if (!mat || !mat.color) continue;
+    if (rgb && rgb.length >= 3) {
+      mat.color.setRGB(rgb[0], rgb[1], rgb[2]);
+    } else if (tint && tint.length >= 3) {
+      mat.color.setRGB(tint[0], tint[1], tint[2]);
+    }
+    mat.needsUpdate = true;
+  }
+}
+function applyWetness(meshNames, isWet) {
+  for (const mName of meshNames) {
+    const objs = sceneMeshes.get(normMesh(mName));
+    if (!objs) continue;
+    for (const root of objs) {
+      for (const { mat } of getMeshMaterialSlots(root)) {
+        if (!mat) continue;
+        const base = baselineMaterials.get(mat.uuid);
+        if ('roughness' in mat) {
+          mat.roughness = isWet ? 0.22 : (base?.roughness ?? 0.72);
+        }
+        if ('metalness' in mat) {
+          mat.metalness = isWet ? 0.08 : (base?.metalness ?? 0.0);
+        }
+        mat.needsUpdate = true;
+      }
+    }
+  }
+}
 function applyWardrobe(manifest, values) {
   if (vrm) applyBody();
   if (!vrm || !manifest) return;
@@ -176,18 +223,34 @@ function applyWardrobe(manifest, values) {
       for (const m of ctrl.meshes) visSet.add(normMesh(m));
     }
   }
+  for (const rule of (manifest.fit_rules || [])) {
+    if (evalFitWhen(rule, values) && Array.isArray(rule.hide_meshes)) {
+      for (const m of rule.hide_meshes) visSet.delete(normMesh(m));
+    }
+  }
   for (const mName of (manifest.all_meshes || [])) {
     const key = normMesh(mName);
     const objs = sceneMeshes.get(key);
     if (!objs) continue;
     const visible = visSet.has(key);
-    for (const obj of objs) obj.visible = visible;
+    for (const obj of objs) {
+      obj.visible = visible;
+      obj.traverse(c => {
+        if (c.isMesh) {
+          c.visible = visible;
+          for (const m of [c.material].flat()) if (m) m.visible = true;
+        }
+      });
+    }
   }
 
   // Reset managed blendshapes before applying rules & sliders
   const managedSk = new Set();
   for (const rule of (manifest.fit_rules || [])) {
     for (const sk of Object.keys(rule.blendshapes || {})) managedSk.add(sk);
+    for (const [mName, map] of Object.entries(rule.mesh_blendshapes || {})) {
+      for (const sk of Object.keys(map || {})) setMeshShapeKey(mName, sk, 0);
+    }
   }
   for (const ctrl of allControls) {
     if (ctrl.blendshape) managedSk.add(ctrl.blendshape);
@@ -197,21 +260,42 @@ function applyWardrobe(manifest, values) {
   for (const sk of managedSk) setAllShapeKey(sk, 0);
 
   for (const rule of (manifest.fit_rules || [])) {
-    if (values[rule.when_key] === rule.equals) {
+    if (evalFitWhen(rule, values)) {
       for (const [sk, w] of Object.entries(rule.blendshapes || {})) setAllShapeKey(sk, w);
+      for (const [mName, map] of Object.entries(rule.mesh_blendshapes || {})) {
+        for (const [sk, w] of Object.entries(map || {})) setMeshShapeKey(mName, sk, w);
+      }
     }
   }
+  const flatChest = values.flat_chest === true;
+  const wetMeshes = new Set();
+  const baseSkinTexQueue = [];
+  const overlayTexQueue = [];
+
   for (const ctrl of allControls) {
     const val = values[ctrl.key];
-    if (ctrl.type === 'toggle' && val === true && ctrl.blendshapes) {
-      for (const [sk, w] of Object.entries(ctrl.blendshapes)) setAllShapeKey(sk, w);
+    if (ctrl.type === 'toggle') {
+      if (val === true && ctrl.blendshapes) {
+        for (const [sk, w] of Object.entries(ctrl.blendshapes)) setAllShapeKey(sk, w);
+      }
+      if (val === true && ctrl.textures) {
+        for (const t of ctrl.textures) if (t?.file) overlayTexQueue.push(t);
+      }
+      if (val === true && ctrl.wet_meshes) {
+        for (const m of ctrl.wet_meshes) wetMeshes.add(m);
+      }
     } else if (ctrl.type === 'slider') {
       const num = Number(val ?? 0);
       if (ctrl.blendshape) setAllShapeKey(ctrl.blendshape, num);
       if (ctrl.bipolar && ctrl.bipolar.length === 2) {
         const [negSk, posSk] = ctrl.bipolar;
-        setAllShapeKey(negSk, clamp((.5 - num) * 2, 0, 1));
-        setAllShapeKey(posSk, clamp((num - .5) * 2, 0, 1));
+        if (flatChest && ctrl.key === 'chest_size') {
+          setAllShapeKey(negSk, 0);
+          setAllShapeKey(posSk, 0);
+        } else {
+          setAllShapeKey(negSk, clamp((.5 - num) * 2, 0, 1));
+          setAllShapeKey(posSk, clamp((num - .5) * 2, 0, 1));
+        }
       }
       if (ctrl.hue_meshes) applyHueShift(ctrl.hue_meshes, ctrl.hue_slots || null, num);
     } else if (ctrl.type === 'select') {
@@ -219,11 +303,30 @@ function applyWardrobe(manifest, values) {
       if (opt?.textures) {
         for (const t of opt.textures) {
           if (!t?.file) continue;
-          applyMaterialTexture(t.mesh, t.slot, `/avatar/assets/${encodeURIComponent(manifest.id)}/textures/${encodeURIComponent(t.file)}`);
+          baseSkinTexQueue.push(t);
         }
+      }
+      if (opt?.colors) {
+        for (const c of opt.colors) applyMaterialColor(c.mesh, c.slot, c.color);
+      }
+      if (opt?.tint && opt.textures?.[0]) {
+        applyMaterialColor(opt.textures[0].mesh, opt.textures[0].slot, null, opt.tint);
       }
     }
   }
+  // Apply base textures first, then decal overlays deterministically
+  for (const t of baseSkinTexQueue) {
+    applyMaterialTexture(t.mesh, t.slot, `/avatar/assets/${encodeURIComponent(manifest.id)}/textures/${encodeURIComponent(t.file)}`);
+  }
+  for (const t of overlayTexQueue) {
+    applyMaterialTexture(t.mesh, t.slot, `/avatar/assets/${encodeURIComponent(manifest.id)}/textures/${encodeURIComponent(t.file)}`);
+  }
+  // Reset wet roughness on any mesh controlled by wet_meshes when turned off
+  const allWetTargets = new Set();
+  for (const ctrl of allControls) {
+    if (ctrl.wet_meshes) for (const m of ctrl.wet_meshes) allWetTargets.add(m);
+  }
+  for (const m of allWetTargets) applyWetness([m], wetMeshes.has(m));
 
   vrchatFaceOverride = typeof values.vrchat_face === 'string' ? values.vrchat_face : 'auto';
 }
@@ -236,11 +339,12 @@ function install(model) {
   const push = (map, key, value) => { if (!map.has(key)) map.set(key, []); map.get(key).push(value); };
   for (const e of vrm.expressionManager?.expressions ?? []) e.overrideMouth = 'none';
   vrm.scene.traverse(obj => {
-    const part = obj.isMesh && obj.parent?.name && !obj.parent.isScene && obj.name.startsWith(obj.parent.name + '_');
+    const p = obj.parent;
+    const part = Boolean(obj.isMesh && p?.name && !p.isScene && !p.isBone && p.type === 'Group' && (p.children?.length >= 2 || obj.name.startsWith(p.name + '_')) && p.children.every(c => c.isMesh));
     if (obj.name && !part) push(sceneMeshes, normMesh(obj.name), obj);
     if (!obj.isMesh) return;
     for (const mat of [obj.material].flat())
-      if (mat && !baselineMaterials.has(mat.uuid)) baselineMaterials.set(mat.uuid, { map: mat.map || null, color: mat.color?.clone() ?? null });
+      if (mat && !baselineMaterials.has(mat.uuid)) baselineMaterials.set(mat.uuid, { map: mat.map || null, color: mat.color?.clone() ?? null, roughness: mat.roughness ?? 0.72, metalness: mat.metalness ?? 0.0 });
     if (!obj.morphTargetDictionary || !obj.morphTargetInfluences) return;
     const owner = normMesh(part ? obj.parent.name : obj.name);
     if (!meshShapeKeys.has(owner)) meshShapeKeys.set(owner, new Map());
@@ -258,7 +362,101 @@ function install(model) {
   }
   faces = new FaceLayer(vrm);
   dangle(vrm);
+  vrmEngine.applySpringBoneTuning?.(vrm);
+  vrmEngine.settleSpringBones?.(vrm);
   applyWardrobe(currentManifest, currentValues);
+  // Measure actual bind standing hip height so Sky/Nillie (~0.72m) never report a false 20cm crouch.
+  {
+    const h = vrm.humanoid;
+    const nHips = h?.getNormalizedBoneNode?.('hips');
+    const nLFoot = h?.getNormalizedBoneNode?.('leftFoot');
+    const nRFoot = h?.getNormalizedBoneNode?.('rightFoot');
+    if (nHips && nLFoot && nRFoot) {
+      vrm.scene.updateMatrixWorld(true);
+      const hp = new THREE.Vector3(), lf = new THREE.Vector3(), rf = new THREE.Vector3();
+      nHips.getWorldPosition(hp); nLFoot.getWorldPosition(lf); nRFoot.getWorldPosition(rf);
+      const measured = hp.y - Math.min(lf.y, rf.y);
+      if (Number.isFinite(measured) && measured > 0.35 && measured < 1.3) bindStandHipY = measured;
+    }
+  }
+  extraMorphSprings.clear();
+  for (const name of meshMorphs.keys()) {
+    if (/^(?:Mouth|Eye|Eyes|Brow|Tongue|Emote)\s-\s|^Fcl_/i.test(name)) {
+      extraMorphSprings.set(name, { x: 0, v: 0 });
+    }
+  }
+}
+
+let bindStandHipY = 0.72;
+const extraMorphSprings = new Map();
+let activeFaceRecipe = null;
+let faceRecipeUntil = 0;
+
+// Built-in artist morph + ARKit fallback recipes so both Sky/Nillie and VRoid/ARKit rigs stay expressive.
+const FACE_RECIPE_PARTS = {
+  smile: { artist: { 'Mouth - Smile': 1.5, mouthSmileLeft: 0.75, mouthSmileRight: 0.75 }, arkit: { mouthSmileLeft: 0.85, mouthSmileRight: 0.85 }, zone: 'mouth' },
+  grin: { artist: { 'Mouth - Smile Wide': 1.45, mouthSmileLeft: 0.8, mouthSmileRight: 0.8, jawOpen: 0.16 }, arkit: { mouthSmileLeft: 1, mouthSmileRight: 1, jawOpen: 0.2 }, zone: 'mouth' },
+  smirk: { artist: { 'Mouth - Smirk': 1.5, mouthSmileLeft: 0.82, mouthLeft: 0.35 }, arkit: { mouthSmileLeft: 0.85, mouthSmileRight: 0.15, mouthLeft: 0.35 }, zone: 'mouth' },
+  lipbite: { artist: { 'Mouth - Lipbite': 1.35 }, arkit: { mouthRollLower: 0.85, mouthSmileLeft: 0.35, mouthSmileRight: 0.2 }, zone: 'mouth' },
+  pout: { artist: { 'Mouth - Frown': 1.2, 'Mouth - Pucker': 0.55 }, arkit: { mouthPucker: 0.65, mouthFrownLeft: 0.65, mouthFrownRight: 0.65 }, zone: 'mouth' },
+  kiss: { artist: { 'Mouth - Pucker': 1.35 }, arkit: { mouthPucker: 0.95, mouthFunnel: 0.35 }, zone: 'mouth' },
+  tongue: { artist: { 'Tongue - Out': 1.15, 'Mouth - Smile Wide': 0.7, jawOpen: 0.22 }, arkit: { tongueOut: 0.95, jawOpen: 0.3 }, zone: 'mouth' },
+  cat_mouth: { artist: { 'Mouth - ▲': 1.3 }, arkit: { mouthSmileLeft: 0.5, mouthSmileRight: 0.5, mouthPucker: 0.35 }, zone: 'mouth' },
+  disgust: { artist: { 'Mouth - Disgust': 1.3, noseSneerLeft: 0.5, noseSneerRight: 0.5 }, arkit: { noseSneerLeft: 0.85, noseSneerRight: 0.85, mouthFrownLeft: 0.55, mouthFrownRight: 0.55 }, zone: 'mouth' },
+  worry_mouth: { artist: { 'Mouth - Worry': 1.25 }, arkit: { mouthFrownLeft: 0.6, mouthFrownRight: 0.6, mouthPressLeft: 0.35, mouthPressRight: 0.35 }, zone: 'mouth' },
+  frown: { artist: { 'Mouth - Frown 2': 1.3 }, arkit: { mouthFrownLeft: 0.8, mouthFrownRight: 0.8 }, zone: 'mouth' },
+  gasp: { artist: { Oh: 0.8, jawOpen: 0.42 }, arkit: { jawOpen: 0.55, mouthFunnel: 0.6 }, zone: 'mouth' },
+  relax_mouth: { artist: { 'Mouth - Relax': 1.0 }, arkit: { mouthSmileLeft: 0.3, mouthSmileRight: 0.3 }, zone: 'mouth' },
+  wink: { artist: { 'Eye - Blink Happy L': 1.0 }, arkit: { eyeBlinkLeft: 1.0, cheekSquintLeft: 0.5 }, zone: 'eyes' },
+  wink_r: { artist: { 'Eye - Blink Happy R': 1.0 }, arkit: { eyeBlinkRight: 1.0, cheekSquintRight: 0.5 }, zone: 'eyes' },
+  bedroom_eyes: { artist: { 'Eye - Blink Sleepy L': 0.58, 'Eye - Blink Sleepy R': 0.58 }, arkit: { eyeSquintLeft: 0.62, eyeSquintRight: 0.62, eyeBlinkLeft: 0.32, eyeBlinkRight: 0.32 }, zone: 'eyes' },
+  happy_eyes: { artist: { 'Eye - Blink Happy L': 0.52, 'Eye - Blink Happy R': 0.52 }, arkit: { cheekSquintLeft: 0.72, cheekSquintRight: 0.72, eyeSquintLeft: 0.55, eyeSquintRight: 0.55 }, zone: 'eyes' },
+  wide_eyes: { artist: { 'Eye - Surprise': 1.35 }, arkit: { eyeWideLeft: 0.9, eyeWideRight: 0.9 }, zone: 'eyes' },
+  sad_eyes: { artist: { 'Eye - Sad': 1.1 }, arkit: { eyeSquintLeft: 0.25, eyeSquintRight: 0.25, eyeLookDownLeft: 0.35, eyeLookDownRight: 0.35 }, zone: 'eyes' },
+  squint: { artist: { eyeSquintLeft: 0.72, eyeSquintRight: 0.72 }, arkit: { eyeSquintLeft: 0.72, eyeSquintRight: 0.72 }, zone: 'eyes' },
+  shut: { artist: { 'Eye - Blink Happy L': 1.0, 'Eye - Blink Happy R': 1.0 }, arkit: { eyeBlinkLeft: 1.0, eyeBlinkRight: 1.0 }, zone: 'eyes' },
+  eyeroll: { artist: { 'Eye - Blink Sleepy L': 0.38, 'Eye - Blink Sleepy R': 0.38, eyeLookUpLeft: 0.95, eyeLookUpRight: 0.95 }, arkit: { eyeLookUpLeft: 0.95, eyeLookUpRight: 0.95, eyeSquintLeft: 0.4, eyeSquintRight: 0.4 }, zone: 'eyes' },
+  raise_brow: { artist: { 'Brow - Think': 1.45 }, arkit: { browOuterUpRight: 0.85, browInnerUp: 0.45 }, zone: 'brow' },
+  angry_brow: { artist: { 'Brow - Anger': 1.35 }, arkit: { browDownLeft: 0.9, browDownRight: 0.9 }, zone: 'brow' },
+  sad_brow: { artist: { 'Brow - Sad': 1.2 }, arkit: { browInnerUp: 0.9 }, zone: 'brow' },
+  worry_brow: { artist: { 'Brow - Worry': 1.25 }, arkit: { browInnerUp: 0.75, browDownLeft: 0.25, browDownRight: 0.25 }, zone: 'brow' },
+  serious_brow: { artist: { 'Brow - Serious': 1.2 }, arkit: { browDownLeft: 0.55, browDownRight: 0.55 }, zone: 'brow' },
+  happy_brow: { artist: { 'Brow - Happy': 1.25 }, arkit: { browInnerUp: 0.42, browOuterUpLeft: 0.32, browOuterUpRight: 0.32 }, zone: 'brow' },
+  surprise_brow: { artist: { 'Brow - Surprise': 1.35 }, arkit: { browInnerUp: 0.9, browOuterUpLeft: 0.9, browOuterUpRight: 0.9 }, zone: 'brow' },
+  blush: { artist: { 'Emote - Blush': 1.0 }, arkit: { cheekSquintLeft: 0.38, cheekSquintRight: 0.38 }, zone: 'emote' },
+  tears: { artist: { 'Emote - Tears': 1.0 }, arkit: {}, zone: 'emote' },
+  angry_mark: { artist: { 'Emote - Angry': 1.0 }, arkit: {}, zone: 'emote' },
+  sweat: { artist: { 'Emote - Sweat': 1.0 }, arkit: {}, zone: 'emote' },
+};
+
+const ARTIST_MOOD_RECIPES = {
+  happy: { 'Mouth - Smile': 1.15, 'Eye - Blink Happy L': 0.24, 'Eye - Blink Happy R': 0.24, 'Brow - Happy': 0.9 },
+  excited: { 'Mouth - Smile Wide': 1.25, 'Eye - Surprise': 0.55, 'Brow - Surprise': 0.75 },
+  teasing: { 'Mouth - Smirk': 1.3, 'Eye - Blink Sleepy L': 0.32, 'Eye - Blink Sleepy R': 0.16, 'Brow - Think': 1.2 },
+  sad: { 'Mouth - Frown 2': 1.0, 'Eye - Sad': 0.95, 'Brow - Sad': 1.05 },
+  annoyed: { 'Mouth - Frown': 0.9, 'Brow - Serious': 1.0, 'Eye - Blink Sleepy L': 0.26, 'Eye - Blink Sleepy R': 0.26 },
+  angry: { 'Mouth - Frown': 1.2, 'Brow - Anger': 1.25, 'Eye - Blink Sleepy L': 0.2, 'Eye - Blink Sleepy R': 0.2 },
+  surprised: { 'Eye - Surprise': 1.25, 'Brow - Surprise': 1.25, Oh: 0.4 },
+  shy: { 'Mouth - Smile': 0.75, 'Brow - Worry': 0.9, 'Emote - Blush': 0.8 },
+  calm: { 'Mouth - Relax': 0.72, 'Brow - Happy': 0.35 },
+};
+
+export function applyFaceRecipe(recipeStr, holdMs = 5200) {
+  const parts = String(recipeStr || '').toLowerCase().split(/[+,]/).map(s => s.trim()).filter(Boolean).slice(0, 6);
+  const parsed = [];
+  for (const tok of parts) {
+    const [rawName, rawW] = tok.split(':').map(s => s.trim());
+    const name = rawName.replace(/[-\s]+/g, '_');
+    const w = rawW !== undefined && Number.isFinite(Number(rawW)) ? clamp(Number(rawW), 0.2, 1.6) : 1.0;
+    if (name in FACE_RECIPE_PARTS) parsed.push({ name, w });
+    else if (name in feel) expression(name, { explicit: true });
+  }
+  if (!parsed.length) return false;
+  activeFaceRecipe = parsed;
+  faceRecipeUntil = performance.now() + holdMs;
+  faceUntil = Math.max(faceUntil, faceRecipeUntil);
+  stageTel.faceActiveSet.add(`recipe:${parsed.map(p => p.name).join('+')}`);
+  return true;
 }
 
 // Face
@@ -317,17 +515,19 @@ function expression(name, opts = {}) {
 function moveFace(dt) {
   const now = performance.now();
   faceClock += Math.min(dt, 0.05);
-  if (!speaking && now > faceUntil) emotion = 'neutral';
+  const lingering = !speaking && now > faceUntil;
+  if (activeFaceRecipe && now > faceRecipeUntil) activeFaceRecipe = null;
   const goal = feel[emotion] ?? {};
-  for (const k in affect) affect[k] = glide(affectSpring[k], goal[k] ?? 0, 8.0, dt);
-  for (const k in look) look[k] = glide(lookSpring[k], k === 'laugh' ? (head.laugh > 0 ? 1 : 0) : (goal[k] ?? 0), 8.0, dt);
+  const moodScale = lingering ? 0.55 : 1.0;
+  for (const k in affect) affect[k] = glide(affectSpring[k], (goal[k] ?? 0) * moodScale, 8.0, dt);
+  for (const k in look) look[k] = glide(lookSpring[k], k === 'laugh' ? (head.laugh > 0 ? 1 : 0) : ((goal[k] ?? 0) * moodScale), 8.0, dt);
 
   const faceAge = now - faceAt;
   const liveTarget = speaking && faceAge < 480 ? (faceAge < 300 ? 1 : 1 - (faceAge - 300) / 180) : 0;
   liveEnvelope = damp(liveEnvelope, liveTarget, liveTarget > liveEnvelope ? 22 : 9, dt);
 
   const player = vrmEngine.motionPipeline.universalMotion;
-  faces.update(dt, looks.list, player.getLastUrl() === looks.url ? player.getPlayback()?.time ?? null : null, speaking, bindings.size >= 24);
+  faces?.update(dt, looks?.list ?? null, player.getLastUrl() === (looks?.url ?? '') ? player.getPlayback()?.time ?? null : null, speaking, bindings.size >= 24);
   let neuroProsodyMax = 0;
   for (let i = 0; i < 52; i++) {
     const scale = NEURO_SCALE[i];
@@ -454,9 +654,54 @@ function moveFace(dt) {
     else if (faceOv === 'peace') { bump('eyeBlinkLeft', .95); bump('mouthSmileLeft', .65 * openDuck); bump('mouthSmileRight', .65 * openDuck); }
     else if (faceOv === 'rock') { bump('browDownLeft', .9); bump('browDownRight', .9); bump('mouthFrownLeft', .65 * openDuck); bump('mouthFrownRight', .65 * openDuck); }
     else if (faceOv === 'gun') { bump('browInnerUp', .85); bump('mouthFrownLeft', .72 * openDuck); bump('mouthFrownRight', .72 * openDuck); }
+    else if (faceOv === 'thumbs_up') { bump('mouthSmileLeft', .95 * openDuck); bump('mouthSmileRight', .95 * openDuck); bump('jawOpen', .18); bump('cheekSquintLeft', .55 * blinkDuck); bump('cheekSquintRight', .55 * blinkDuck); }
 
     const moveOv = Math.max(faces.over.mouth, faces.over.eyes, faces.over.brow);
     if (moveOv > stageTel.faceMoveOverride) stageTel.faceMoveOverride = moveOv;
+
+    // Layer composable custom/built-in facial recipe tokens on top of base mood.
+    const recipeArtist = {};
+    if (activeFaceRecipe) {
+      for (const { name, w } of activeFaceRecipe) {
+        const spec = FACE_RECIPE_PARTS[name];
+        if (!spec) continue;
+        for (const [k, v] of Object.entries(spec.arkit)) bump(k, v * w * (spec.zone === 'mouth' ? openDuck : 1));
+        for (const [k, v] of Object.entries(spec.artist)) {
+          if (ARKIT_IDX[k] !== undefined) bump(k, v * w * (spec.zone === 'mouth' ? openDuck : 1));
+          else recipeArtist[k] = Math.max(recipeArtist[k] ?? 0, v * w);
+        }
+      }
+    }
+
+    // Drive Sky/Nillie hand-sculpted artist morphs directly alongside ARKit-52.
+    const hasArtistRig = extraMorphSprings.has('Mouth - Smirk');
+    if (hasArtistRig) {
+      const artistGoal = {};
+      const baseMood = ARTIST_MOOD_RECIPES[emotion];
+      if (baseMood) {
+        for (const [k, v] of Object.entries(baseMood)) {
+          artistGoal[k] = Math.max(artistGoal[k] ?? 0, v * moodScale);
+        }
+      }
+      for (const [k, v] of Object.entries(recipeArtist)) {
+        artistGoal[k] = Math.max(artistGoal[k] ?? 0, v);
+      }
+      if (rawBlink > 0.02) {
+        artistGoal['Eye - Blink L'] = Math.max(artistGoal['Eye - Blink L'] ?? 0, rawBlink);
+        artistGoal['Eye - Blink R'] = Math.max(artistGoal['Eye - Blink R'] ?? 0, rawBlink);
+      }
+      for (const [name, sp] of extraMorphSprings) {
+        const list = meshMorphs.get(name);
+        if (!list) continue;
+        let g = artistGoal[name] ?? 0;
+        if (/^Mouth\s-|^Oh$/i.test(name)) g *= openDuck;
+        else if (/^Eye\s-\sBlink\s(?:Happy|Sleepy)/i.test(name)) g *= blinkDuck;
+        const val = clamp(glide(sp, g, /Blink/i.test(name) ? 24 : 11, Math.min(dt, 0.05)), 0, 1.6);
+        if (val > 0.04) stageTel.faceActiveSet.add(name);
+        for (const { influences, index } of list) influences[index] = val;
+      }
+    }
+
     let smileMax = 0, browMax = 0;
     for (let i = 0; i < 52; i++) {
       const n = ARKIT_52[i];
@@ -531,7 +776,7 @@ const alias = {
   angry_jump: 'tantrum', stomp: 'tantrum',
   show_off: 'showcase', show_full_body: 'showcase', full_body: 'showcase', outfit: 'showcase',
   twirl: 'showcase', spin: 'showcase', turn_around: 'showcase',
-  groove: 'dance', boogie: 'dance', shimmy: 'dance', vibe: 'dance', bop: 'dance', bounce: 'dance', twerk: 'dance', sway: 'dance',
+  groove: 'dance', boogie: 'dance', shimmy: 'dance', vibe: 'dance', bop: 'dance', bounce: 'dance', twerk: 'dance',
   salsa: 'rumba', latin: 'rumba', body_roll: 'belly_dance', hip_roll: 'belly_dance', whine: 'belly_dance',
   belly_wave: 'belly_dance', bellydance: 'belly_dance',
   pose: 'model_pose', catwalk: 'model_pose', curtsy: 'bow', flex: 'victory',
@@ -607,7 +852,7 @@ function runNextComboStep() {
   if (next.kind === 'learned') return perform(next.move, { fromCombo: true, auto: next.auto });
   if (next.kind === 'head') {
     headUntil = performance.now() + HEAD_COOLDOWN_MS;
-    head[next.name] = span[next.name];
+    if (head[next.name] <= span[next.name] * 0.15) head[next.name] = span[next.name];
     if (next.name === 'laugh') faceUntil = performance.now() + 2400;
     if (comboQueue.length > 0) comboTimer = setTimeout(runNextComboStep, Math.round(span[next.name] * 850));
     return;
@@ -626,24 +871,35 @@ function resolveComboStep(raw, auto) {
 }
 function performCombo(parts, opts = {}) {
   const isAuto = Boolean(opts.auto);
+  const now = performance.now();
+  const clipBusy = now < Math.max(ownUntil, gestureUntil) || Boolean(vrmEngine.motionPipeline?.universalMotion?.isActive?.());
+  if (isAuto && (activeGogoPose || clipBusy || comboQueue.length > 0 || hasExplicitReplyEmote || now < buildingMoveUntil)) return;
   const steps = parts.slice(0, 4).map(p => resolveComboStep(p, isAuto)).filter(Boolean);
   if (!steps.length) return;
   if (!isAuto) clearCombo();
   for (const step of steps) {
     if (comboQueue.length < 4) comboQueue.push(step);
   }
-  const wait = Math.max(ownUntil, gestureUntil) - 450 - performance.now();
+  const wait = Math.max(ownUntil, gestureUntil) - 450 - now;
   if (wait <= 0) runNextComboStep();
   else if (!comboTimer) comboTimer = setTimeout(runNextComboStep, wait);
 }
 function scheduleExplicitFromReply(lines, cues = []) {
   clearReplyCues();
-  const parseCueText = (rawText, delayMs = 0) => {
+  const alreadySpokenMs = speaking && spokeSince > 0 ? Math.max(0, performance.now() - spokeSince) : 0;
+  const parseCueText = (rawText, rawDelayMs = 0) => {
+    const netDelayMs = rawDelayMs - alreadySpokenMs;
+    const skipLateLocal = alreadySpokenMs > 400 && netDelayMs < -350;
+    const delayMs = Math.max(0, netDelayMs);
     const inner = String(rawText || '').trim().replace(/^\{|\}$/g, '').trim().toLowerCase();
     if (!inner || inner === 'pause' || inner === 'beat') return;
     let rawCue = '';
     if (inner.includes(':')) {
       const [k, v] = inner.split(':', 2).map(s => s.trim());
+      if (k === 'face' || k === 'emotion') {
+        if (!skipLateLocal) replyTimers.push(setTimeout(() => applyFaceRecipe(v, 5200), delayMs));
+        return;
+      }
       if (k === 'gesture' || k === 'emote') rawCue = v;
       else return;
     } else {
@@ -664,7 +920,7 @@ function scheduleExplicitFromReply(lines, cues = []) {
       const mapped = alias[p] ?? p;
       if (mapped !== p) addExplicitCue(mapped);
     }
-    if (localOnlyParts.length) {
+    if (localOnlyParts.length && !skipLateLocal) {
       const localCue = localOnlyParts.join(' + ');
       replyTimers.push(setTimeout(() => gesture(localCue, 0, { auto: false }), delayMs));
     }
@@ -707,10 +963,15 @@ function gesture(raw, tries = 0, opts = {}) {
   if (name in head) {
     if (opts.auto && now < headUntil) return;
     headUntil = now + HEAD_COOLDOWN_MS;
-    head[name] = span[name];
+    if (head[name] <= span[name] * 0.15) head[name] = span[name];
     stageTel.gesturesInWindow.add(name);
     if (name === 'laugh') faceUntil = now + 2200;
     return;
+  }
+  if (activeGogoPose) {
+    if (opts.auto) return;
+    activeGogoPose = '';
+    syncBodyTurn();
   }
   const own = learned.get(clean) ?? learned.get(name);
   const found = own ? null : (lookupClipIds(clean) ?? lookupClipIds(name));
@@ -719,18 +980,20 @@ function gesture(raw, tries = 0, opts = {}) {
   if ((found || own) && wait > 0 && tries < 12) return void setTimeout(() => gesture(raw, tries + 1, opts), wait);
   if (own) return perform(own, { auto: Boolean(opts.auto) && Boolean(own.auto) });
   if (!found) return;
-  const isFiller = Boolean(opts.auto) && FILLER_CLIPS.has(name);
+  const isAuto = Boolean(opts.auto);
+  const clipBusy = now < Math.max(ownUntil, gestureUntil) || Boolean(vrmEngine.motionPipeline?.universalMotion?.isActive?.());
   if (found.key === lastPlayedKey && now - lastPlayedAt < 1600) return;
-  if (now < Math.max(ownUntil, gestureUntil)) {
-    if (isFiller) return;
+  if (isAuto) {
+    if (clipBusy || comboQueue.length > 0 || hasExplicitReplyEmote || now < buildingMoveUntil) return;
+    if (now < nextAutoClipAt) return;
+    nextAutoClipAt = now + CLIP_COOLDOWN_MS;
+  } else if (clipBusy) {
     if (comboQueue.length < 3) {
       comboQueue.push({ kind: 'clip', name: found.key, clipId: found.list[Math.floor(Math.random() * found.list.length)] });
       if (!comboTimer) comboTimer = setTimeout(runNextComboStep, Math.max(100, Math.max(ownUntil, gestureUntil) - 450 - now));
     }
     return;
   }
-  if (isFiller && now < nextAutoClipAt) return;
-  if (isFiller) nextAutoClipAt = now + CLIP_COOLDOWN_MS;
   playScriptedClip(found.list[Math.floor(Math.random() * found.list.length)], found.key);
 }
 // Moves made from a description. Nova keeps the files; this is her list of them.
@@ -744,6 +1007,7 @@ function learn(moves) {
   // must not pile up here. The one that plays now goes with the next list.
   const player = vrmEngine.motionPipeline.universalMotion, keep = new Set([...learned.values()].map(fileOf));
   if (player.getLastUrl()) keep.add(player.getLastUrl());
+  if (activeGogoPose) keep.add(`${MOVES}${encodeURIComponent(activeGogoPose)}.vrma`);
   player.release(motionAssetManager.forget(MOVES, keep));
 }
 async function catchUp() {
@@ -751,8 +1015,86 @@ async function catchUp() {
   learn(moves);
   if (job?.step === 'building') await buildMove(job, vrm);
 }
+// GoGo Loco persistent pose state & Wholesome SPS SFX audio playback
+let activeGogoPose = '';
+let gogoHeight = 0;
+let gogoHeightCur = 0;
+let gogoSpeed = 1.0;
+let gogoStationary = false;
+let userTurnEnabled = true;
+let hotdogClock = 0;
+
+function syncBodyTurn() {
+  vrmEngine.setEnableBodyTurn(Boolean(userTurnEnabled && !activeGogoPose && !gogoStationary));
+}
+function applyGogoPose(poseId) {
+  if (!poseId || poseId === 'none') {
+    stopGogoPose();
+    return;
+  }
+  activeGogoPose = poseId;
+  activeClipId = poseId;
+  activeMoveName = '';
+  clearCombo();
+  syncBodyTurn();
+  const url = `${MOVES}${encodeURIComponent(poseId)}.vrma`;
+  const speed = clamp(gogoSpeed, 0.0, 2.5);
+  const disableGaze = /^gogo_(lay|prone|all_fours|float|sit_layback|sit_back)/.test(poseId);
+  vrmEngine.playMotion(url, {
+    loop: true,
+    fadeDuration: 0.45,
+    timeScale: speed,
+    enableFootIK: false,
+    preserveHipsY: true,
+    lockHipsXZ: gogoStationary,
+    disableGaze,
+  }).catch(e => console.warn('gogo pose', poseId, e));
+}
+function stopGogoPose() {
+  if (!activeGogoPose) return;
+  activeGogoPose = '';
+  activeClipId = '';
+  syncBodyTurn();
+  vrmEngine.stopMotion?.(0.45);
+}
+function playSpsSfx(sfxId) {
+  if (!sfxId || !currentAvatarId || currentValues.sps_sfx_enabled === false) return;
+  const url = `/avatar/assets/${encodeURIComponent(currentAvatarId)}/sfx/${encodeURIComponent(sfxId)}.wav`;
+  const audio = new Audio(url);
+  audio.volume = 0.85;
+  audio.play().catch(e => console.warn('sps_sfx', sfxId, e));
+}
+let hotdogWasAnimating = false;
+function animateHotdog(dt) {
+  const throb = currentValues.hotdog_throb === true;
+  const climax = currentValues.hotdog_climax === true;
+  const active = currentValues.hotdog && meshShapeKeys.has('8_hotdog') && (throb || climax);
+  if (!active) {
+    if (hotdogWasAnimating) {
+      for (const sk of ['HeadThrob', 'ShaftPulse', 'Twitch', 'Ball Cumming 1', 'Balls Cumming 2']) {
+        setMeshShapeKey('8 HOTDOG', sk, 0);
+      }
+      hotdogWasAnimating = false;
+    }
+    return;
+  }
+  hotdogWasAnimating = true;
+  hotdogClock += Math.min(dt, 0.05);
+  const pulse = climax
+    ? 0.45 + 0.55 * Math.pow(Math.max(0, Math.sin(hotdogClock * 6.5)), 2)
+    : 0.25 + 0.25 * Math.sin(hotdogClock * 2.8);
+  const shaftPulse = climax
+    ? 0.35 + 0.65 * Math.pow(Math.max(0, Math.sin(hotdogClock * 6.5 - 0.8)), 2)
+    : 0.20 + 0.20 * Math.sin(hotdogClock * 2.8 - 0.6);
+  const twitch = Math.pow(Math.max(0, Math.sin(hotdogClock * 3.1)), 14) * (climax ? 1.0 : 0.6);
+  setMeshShapeKey('8 HOTDOG', 'HeadThrob', pulse);
+  setMeshShapeKey('8 HOTDOG', 'ShaftPulse', shaftPulse);
+  setMeshShapeKey('8 HOTDOG', 'Twitch', twitch);
+  setMeshShapeKey('8 HOTDOG', 'Ball Cumming 1', climax ? pulse : 0);
+  setMeshShapeKey('8 HOTDOG', 'Balls Cumming 2', climax ? shaftPulse : 0);
+}
 // Her voice starts and ends in the middle of a move or stock gesture, so let it finish unless interrupted.
-vrmEngine.chatDirector.keepMotion = () => performance.now() < Math.max(ownUntil, gestureUntil);
+vrmEngine.chatDirector.keepMotion = () => Boolean(activeGogoPose) || performance.now() < Math.max(ownUntil, gestureUntil) || Boolean(vrmEngine.motionPipeline?.universalMotion?.isActive?.());
 /** Tells Nova whether the move that played reached its end, once for each time it plays. */
 function ended(finished) {
   if (!onStage) return;
@@ -765,6 +1107,11 @@ function ended(finished) {
 }
 function perform(move, opts = {}) {
   const isAuto = opts.auto ?? Boolean(move.auto);
+  if (activeGogoPose) {
+    if (isAuto) return;
+    activeGogoPose = '';
+    syncBodyTurn();
+  }
   const now = performance.now(), left = ownUntil - 550 - now;
   if (!opts.fromCombo) {
     if (!isAuto) {
@@ -831,15 +1178,23 @@ function add(bone, x, y, z) {
   const node = vrm.humanoid?.getNormalizedBoneNode(bone);
   if (node) node.quaternion.multiply(turn.setFromEuler(angle.set(x, y, z)));
 }
+const headCur = { headX: 0, headY: 0, headZ: 0, neckX: 0, neckY: 0, chestX: 0, shUp: 0 };
 function moveHead(dt) {
   const at = {};
   for (const k in head) { head[k] = Math.max(0, head[k] - dt); const u = 1 - head[k] / span[k]; at[k] = head[k] ? { u, e: Math.sin(Math.PI * u) } : { u: 0, e: 0 }; }
   const wave = (k, n) => Math.sin(at[k].u * Math.PI * 2 * n) * at[k].e;
-  add('head', .24 * Math.abs(wave('nod', 1)) + .05 * wave('laugh', 5) - .1 * at.laugh.e + .16 * at.sigh.e - .12 * at.gasp.e - .04 * at.scoff.e, .3 * wave('shake', 2) + .24 * at.scoff.e, .1 * at.shrug.e + .12 * at.scoff.e);
-  add('neck', .1 * Math.abs(wave('nod', 1)) + .06 * at.sigh.e - .06 * at.gasp.e, .12 * wave('shake', 2) + .08 * at.scoff.e, 0);
-  add('upperChest', .035 * wave('laugh', 5) + .07 * at.sigh.e - .05 * at.gasp.e, 0, 0);
-  const up = .32 * at.shrug.e + .04 * Math.abs(wave('laugh', 5));
-  add('leftShoulder', 0, 0, up); add('rightShoulder', 0, 0, -up);
+  const k = 1 - Math.exp(-16 * Math.min(Math.max(dt, 0), 0.05));
+  headCur.headX += (.24 * Math.abs(wave('nod', 1)) + .05 * wave('laugh', 5) - .1 * at.laugh.e + .16 * at.sigh.e - .12 * at.gasp.e - .04 * at.scoff.e - headCur.headX) * k;
+  headCur.headY += (.3 * wave('shake', 2) + .24 * at.scoff.e - headCur.headY) * k;
+  headCur.headZ += (.1 * at.shrug.e + .12 * at.scoff.e - headCur.headZ) * k;
+  headCur.neckX += (.1 * Math.abs(wave('nod', 1)) + .06 * at.sigh.e - .06 * at.gasp.e - headCur.neckX) * k;
+  headCur.neckY += (.12 * wave('shake', 2) + .08 * at.scoff.e - headCur.neckY) * k;
+  headCur.chestX += (.035 * wave('laugh', 5) + .07 * at.sigh.e - .05 * at.gasp.e - headCur.chestX) * k;
+  headCur.shUp += (.32 * at.shrug.e + .04 * Math.abs(wave('laugh', 5)) - headCur.shUp) * k;
+  add('head', headCur.headX, headCur.headY, headCur.headZ);
+  add('neck', headCur.neckX, headCur.neckY, 0);
+  add('upperChest', headCur.chestX, 0, 0);
+  add('leftShoulder', 0, 0, headCur.shUp); add('rightShoulder', 0, 0, -headCur.shUp);
 }
 
 // Voice. The sound arrives here as it downloads, ahead of the speakers; the body then follows the speakers' clock.
@@ -855,7 +1210,7 @@ function voice(m) {
     if (line?.id !== m.id) {
       stopLine(false);
       line = { id: m.id, queue: new AsyncChunkQueue(), moving: 0, timer: 0 };
-      vrmEngine.speakAudio({ sampleRate: m.rate, chunks: line.queue }, { motion: true, lipsync: false, audible: false, hostClock: true, onAudibleStart: () => { stats.started = performance.now(); if (line) line.moving = stats.started; } })
+      vrmEngine.speakAudio({ sampleRate: m.rate, chunks: line.queue }, { motion: !activeGogoPose, lipsync: false, audible: false, hostClock: true, onAudibleStart: () => { stats.started = performance.now(); if (line) line.moving = stats.started; } })
         .catch(e => console.warn('voice', e));
       stats.lines++; stats.first = performance.now();
     }
@@ -891,12 +1246,13 @@ function state(name) {
   turnPhase = name;
   if (name === 'thinking') thinkingSince = performance.now();
   clearTimeout(stateTimer);
-  if (speaking) return;
+  if (speaking || activeGogoPose) return;
+  const isClipActive = () => Math.max(ownUntil, gestureUntil) - performance.now() > 0 || Boolean(vrmEngine.motionPipeline?.universalMotion?.isActive?.());
   if (name === 'listening' || name === 'thinking') {
     const attempt = () => {
-      if (speaking || turnPhase !== name) return;
+      if (speaking || activeGogoPose || turnPhase !== name) return;
       const busyLeft = Math.max(ownUntil, gestureUntil) - performance.now();
-      if (busyLeft > 0) {
+      if (busyLeft > 0 || vrmEngine.motionPipeline?.universalMotion?.isActive?.()) {
         stateTimer = setTimeout(attempt, Math.min(1200, Math.max(150, busyLeft + 60)));
         return;
       }
@@ -907,9 +1263,9 @@ function state(name) {
   }
   if (name === 'idle') {
     const busyLeft = Math.max(ownUntil, gestureUntil) - performance.now();
-    if (busyLeft > 0) {
+    if (busyLeft > 0 || isClipActive()) {
       stateTimer = setTimeout(() => {
-        if (!speaking && turnPhase === 'idle') vrmEngine.setTurnState('idle');
+        if (!speaking && !activeGogoPose && turnPhase === 'idle') vrmEngine.setTurnState('idle');
       }, Math.min(2500, Math.max(120, busyLeft + 60)));
       return;
     }
@@ -918,8 +1274,16 @@ function state(name) {
 }
 let endTimer = 0, laterMood = null;
 let talkMotionTimer = 0, talkClipIdx = 0;
-const TALK_FALLBACK_CLIPS = ['narrate', 'present', 'encourage'];
-function scheduleTalkMotionCheck(delayMs = 420) {
+const TALK_FALLBACK_BY_MOOD = {
+  teasing: ['shh', 'narrate', 'dimple', 'present'],
+  shy: ['fidget', 'narrate', 'encourage'],
+  happy: ['encourage', 'present', 'wave', 'narrate'],
+  excited: ['cheer', 'present', 'encourage', 'big_wave'],
+  annoyed: ['impatient', 'narrate', 'pout'],
+  angry: ['impatient', 'present', 'narrate'],
+  calm: ['narrate', 'present', 'encourage', 'look_around'],
+};
+function scheduleTalkMotionCheck(delayMs = 1600) {
   clearTimeout(talkMotionTimer);
   talkMotionTimer = setTimeout(() => {
     if (!speaking) return;
@@ -928,11 +1292,12 @@ function scheduleTalkMotionCheck(delayMs = 420) {
     const motionObj = vrmEngine.motionPipeline?.universalMotion;
     const clipBusy = now < Math.max(ownUntil, gestureUntil) || Boolean(motionObj?.isActive?.() ?? motionObj?.isPlaying?.());
     const emageBusy = Boolean(vrmEngine.motionPipeline?.emage?.isPlaying?.());
-    if (!pendingExplicit && !clipBusy && !emageBusy) {
-      const pick = TALK_FALLBACK_CLIPS[talkClipIdx++ % TALK_FALLBACK_CLIPS.length];
+    if (!pendingExplicit && !clipBusy && !emageBusy && !activeGogoPose && now - lastPlayedAt >= 5500) {
+      const pool = TALK_FALLBACK_BY_MOOD[emotion] ?? TALK_FALLBACK_BY_MOOD.calm;
+      const pick = pool[talkClipIdx++ % pool.length];
       gesture(pick, 0, { auto: true });
     }
-    if (speaking) scheduleTalkMotionCheck(2600);
+    if (speaking) scheduleTalkMotionCheck(3800);
   }, delayMs);
 }
 // In the full app her words also show in the bubble, so a muted voice does not look like no answer.
@@ -967,7 +1332,7 @@ function receive({ type, data, wall }) {
       spokeSince = performance.now();
       clearTimeout(endTimer);
       speaking = true;
-      if (!data?.filler) scheduleTalkMotionCheck(420);
+      if (!data?.filler) scheduleTalkMotionCheck(1600);
       break;
     case 'speech_viseme': {
       if (Date.now() / 1000 - wall > .95) { stageTel.visemesDroppedStale++; break; }
@@ -1006,8 +1371,10 @@ function receive({ type, data, wall }) {
       clearReplyCues();
       clearTimeout(stateTimer);
       stopLine(true);
-      vrmEngine.stopMotion?.(.65);
-      state('idle');
+      if (!activeGogoPose) {
+        vrmEngine.stopMotion?.(.65);
+        state('idle');
+      }
       break;
     case 'session_end':
       speaking = false;
@@ -1020,12 +1387,14 @@ function receive({ type, data, wall }) {
       gestureUntil = 0;
       activeClipId = '';
       activeMoveName = '';
-      looks = null;
+      looks = { list: null, url: '' };
       faceUntil = 0;
       ended(false);
       stopLine(true);
-      vrmEngine.stopMotion?.(.28);
-      state('idle');
+      if (!activeGogoPose) {
+        vrmEngine.stopMotion?.(.28);
+        state('idle');
+      }
       break;
     case 'avatar_state': {
       if (data.allowed !== true || !data.cmd) break;
@@ -1035,7 +1404,8 @@ function receive({ type, data, wall }) {
         const mapped = alias[rawName] ?? rawName;
         const explicit = takeExplicitCue(rawName) || (mapped !== rawName && takeExplicitCue(mapped));
         if (!explicit && hasExplicitReplyEmote && (FILLER_CLIPS.has(mapped) || mapped in head)) break;
-        gesture(rawName, 0, { auto: !explicit });
+        const wordSynced = speaking && performance.now() >= ownUntil;
+        gesture(rawName, 0, { auto: !explicit && !wordSynced });
       }
       break;
     }
@@ -1071,7 +1441,10 @@ async function wear(c, { initial = false, firstOpen = false } = {}) {
   avatarLoad = request;
   const url = c.active_id ? `/avatar/model.vrm?id=${encodeURIComponent(c.active_id)}` : '/avatar/model.vrm';
   try {
-    if (await vrmEngine.swapOutfit(url, 'custom.vrm')) loadedAvatarId = c.active_id;
+    if (await vrmEngine.swapOutfit(url, 'custom.vrm')) {
+      loadedAvatarId = c.active_id;
+      if (activeGogoPose) applyGogoPose(activeGogoPose);
+    }
   } finally {
     if (avatarLoad === request) avatarLoad = null;
   }
@@ -1116,7 +1489,8 @@ function setBodyFacingDeg(deg) {
   if (!Number.isFinite(numeric)) return;
   const clamped = Math.max(-180, Math.min(180, numeric));
   currentFacingDeg = clamped;
-  vrmEngine.setEnableBodyTurn(true);
+  userTurnEnabled = true;
+  syncBodyTurn();
   if (vrmEngine.motionPipeline) {
     vrmEngine.motionPipeline.targetYawOffset = (clamped * Math.PI) / 180;
   }
@@ -1179,7 +1553,10 @@ function control({ set = {}, do: act = {} }, first) {
   setBowRoomLights(set);
   if ('wind' in set) vrmEngine.setStoryWind(set.wind);
   if ('gaze' in set) vrmEngine.setEnableGaze(set.gaze);
-  if ('turn' in set) vrmEngine.setEnableBodyTurn(set.turn);
+  if ('turn' in set) {
+    userTurnEnabled = Boolean(set.turn);
+    syncBodyTurn();
+  }
   if (typeof set.turn_deg === 'number' && typeof act.turn_deg !== 'number' && (first || performance.now() - lastLocalTurnPushAt >= 900)) {
     setBodyFacingDeg(set.turn_deg);
   }
@@ -1216,8 +1593,26 @@ function control({ set = {}, do: act = {} }, first) {
   }
   if (typeof act.turn_deg === 'number') setBodyFacingDeg(act.turn_deg);
   if (act.cam) runStreamerCamera(act.cam);
+  if (act.face) applyFaceRecipe(act.face, 5200);
   if (act.expression) expression(act.expression, { explicit: true });
   if (act.gesture) gesture(act.gesture, 0, { auto: false });
+  if (typeof set.gogo_height === 'number') {
+    gogoHeight = clamp(set.gogo_height, -1.5, 1.5);
+  }
+  if (typeof set.gogo_speed === 'number') {
+    gogoSpeed = clamp(set.gogo_speed, 0.0, 2.5);
+    if (activeGogoPose) vrmEngine.setMotionTimeScale?.(gogoSpeed);
+  }
+  if (typeof set.gogo_stationary === 'boolean') {
+    gogoStationary = set.gogo_stationary;
+    syncBodyTurn();
+  }
+  if ('gogo_pose' in set) {
+    if (set.gogo_pose && set.gogo_pose !== 'none') applyGogoPose(set.gogo_pose);
+    else stopGogoPose();
+  }
+  if (act.gogo_stop) stopGogoPose();
+  if (act.sps_sfx) playSpsSfx(act.sps_sfx);
   if (learned.has(act.clip)) perform(learned.get(act.clip), { auto: false });
   else if (act.clip) playScriptedClip(act.clip, act.clip);
 }
@@ -1402,7 +1797,7 @@ function sampleBodyPosture(model) {
   nHips.getWorldQuaternion(qHips);
   nHead.getWorldQuaternion(qHead);
 
-  const restHipY = h.normalizedRestPose?.hips?.position?.[1] || 0.92;
+  const restHipY = bindStandHipY || h.normalizedRestPose?.hips?.position?.[1] || 0.72;
   const floorY = Math.min(pLFoot.y, pRFoot.y);
   const crouchCm = Math.round((restHipY - (pHips.y - floorY)) * 100);
   const stance = crouchCm > 26
@@ -1596,7 +1991,7 @@ function recordStageTelemetry(model, dt) {
         stageTel.worstBone = name;
       }
       if (vel > stageTel.peakVelDegS) stageTel.peakVelDegS = vel;
-      if (stepDeg > 7.5 && dt < 0.04) stageTel.snapCount++;
+      if (stepDeg > 7.5 && vel > 450 && dt < 0.05) stageTel.snapCount++;
       qPrev.copy(qNow);
     } else {
       telPrevQ.set(name, qNow.clone());
@@ -1749,6 +2144,7 @@ function recordStageTelemetry(model, dt) {
 
 export async function startNova() {
   if (!clipsOnly) vrmEngine.pauseOnHidden = false;
+  vrmEngine.setEnableIdleFlavor?.(false);
   listenForStudioVisibility();
   if (isNovaDesktop()) {
     window.addEventListener('resize', () => standInWindow());
@@ -1763,29 +2159,37 @@ export async function startNova() {
     if (model !== vrm) install(model);
     clearVrmPresetsForArkit();
     moveHead(dt);
+    gogoHeightCur = damp(gogoHeightCur, activeGogoPose ? gogoHeight : 0, 14, dt);
+    if (Math.abs(gogoHeightCur) > 1e-4 && model?.scene) {
+      model.scene.position.y += gogoHeightCur;
+    }
   };
   vrmEngine.novaAfterUpdate = (model, dt) => {
     if (model !== vrm) install(model);
+    animateHotdog(dt);
     moveFace(dt);
     recordStageTelemetry(model, dt);
   };
   if (clipsOnly) return showClips();
   const snapCanvas = document.createElement('canvas');
-  Object.assign(snapCanvas, { width: 640, height: 360 });
+  Object.assign(snapCanvas, { width: 512, height: 288 });
   const snapCtx = snapCanvas.getContext('2d', { alpha: false });
   let snapshotBusy = false;
+  let lastIdleFlavorMs = performance.now();
+  const IDLE_FLAVOR_CLIPS = ['sway', 'look_around', 'stretch'];
+  let idleFlavorIdx = 0;
   const uploadSnapshot = () => {
     if (snapshotBusy) return;
     const srcCanvas = vrmEngine.getCanvas?.();
     if (!srcCanvas || !snapCtx) return;
     snapshotBusy = true;
     try {
-      const grad = snapCtx.createRadialGradient(320, 160, 30, 320, 180, 380);
+      const grad = snapCtx.createRadialGradient(256, 128, 24, 256, 144, 304);
       grad.addColorStop(0, '#2a3342');
       grad.addColorStop(1, '#12151b');
       snapCtx.fillStyle = grad;
-      snapCtx.fillRect(0, 0, 640, 360);
-      snapCtx.drawImage(srcCanvas, 0, 0, 640, 360);
+      snapCtx.fillRect(0, 0, 512, 288);
+      snapCtx.drawImage(srcCanvas, 0, 0, 512, 288);
       snapCanvas.toBlob(blob => {
         if (!blob) { snapshotBusy = false; return; }
         const reader = new FileReader();
@@ -1797,17 +2201,20 @@ export async function startNova() {
             headers: { 'content-type': 'application/json', 'x-vtuber': '1' },
             body: JSON.stringify({
               data_url,
-              width: 640,
-              height: 360,
+              width: 512,
+              height: 288,
               scene: sceneManager.getCurrentSceneId?.() || '',
               facing_deg: currentFacingDeg,
               camera_shot: currentCameraShot,
+              phase: speaking ? 'speaking' : turnPhase,
+              emotion: emotion || 'neutral',
+              active_clip: activeMoveName || activeClipId || '',
             }),
           }).catch(() => {}).finally(() => { snapshotBusy = false; });
         };
         reader.onerror = () => { snapshotBusy = false; };
         reader.readAsDataURL(blob);
-      }, 'image/jpeg', 0.76);
+      }, 'image/jpeg', 0.68);
     } catch {
       snapshotBusy = false;
     }
@@ -1820,11 +2227,16 @@ export async function startNova() {
       initialLook = false;
     }
     if (film) film(ms);
-    const autoDue = !speaking && turnPhase === 'idle' && ms - lastAutoSnapshotMs > 12000;
-    if (vrmEngine.currentVRM && (wantSnapshot || autoDue)) {
+    const streamDue = ms - lastAutoSnapshotMs >= 100;
+    if (vrmEngine.currentVRM && (wantSnapshot || streamDue)) {
       wantSnapshot = false;
       lastAutoSnapshotMs = ms;
       uploadSnapshot();
+    }
+    if (!speaking && turnPhase === 'idle' && !activeGogoPose && !gogoStationary && comboQueue.length === 0 && !vrmEngine.motionPipeline?.universalMotion?.isActive?.() && vrmEngine.currentVRM && ms - Math.max(ownUntil, gestureUntil, lastPlayedAt) > 12000 && ms - lastIdleFlavorMs > 26000) {
+      lastIdleFlavorMs = ms;
+      const pick = IDLE_FLAVOR_CLIPS[idleFlavorIdx++ % IDLE_FLAVOR_CLIPS.length];
+      gesture(pick, 0, { auto: true });
     }
   };
   // All Nova pages share one set of live connections.
@@ -1848,8 +2260,8 @@ export async function startNova() {
     buildingMoveUntil = performance.now() + 6500;
     const started = performance.now();
     const attempt = () => {
-      if ((turnPhase === 'listening' || speaking) && performance.now() - started < 1200) {
-        setTimeout(attempt, 250);
+      if (turnPhase === 'listening' && performance.now() - started < 250) {
+        setTimeout(attempt, 120);
         return;
       }
       const run = () => buildMove(job, vrm).catch(e => console.warn('new move', e)).finally(() => { buildingMoveUntil = 0; });
@@ -1878,7 +2290,7 @@ export async function startNova() {
     else if (m.t === 'snapshot') wantSnapshot = true;
     else if (m.t === 'moves') learn(m.moves);
     else if (m.t === 'build') {
-      if (isCameraStream) setTimeout(() => scheduleBuildMove(m), 1500);
+      if (isCameraStream) setTimeout(() => scheduleBuildMove(m), 400);
       else scheduleBuildMove(m);
     }
     else voice(m);
@@ -1934,5 +2346,5 @@ export async function startNova() {
   const look = await fetch('/avatar/stage', { cache: 'no-store' }).then(r => r.json()).catch(() => ({}));
   const settle = setInterval(() => { if (vrmEngine.currentVRM) { clearInterval(settle); control({ set: look }, true); } }, 200);
   vrmEngine.onOutfitChange(() => { bodyNow = ''; if (vrm) applyBody(); });
-  window.nova = { receive, voice, stats, gesture, expression, vrmEngine, makeMove, visible: () => (currentManifest?.all_meshes ?? []).filter(n => sceneMeshes.get(normMesh(n))?.some(x => x.visible)), get face() { return bindings.size; } };
+  window.nova = { receive, voice, stats, gesture, expression, faceRecipe: applyFaceRecipe, vrmEngine, makeMove, visible: () => (currentManifest?.all_meshes ?? []).filter(n => sceneMeshes.get(normMesh(n))?.some(x => x.visible)), get face() { return bindings.size; } };
 }

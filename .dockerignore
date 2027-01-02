@@ -21,6 +21,7 @@ assets/*
 !assets/animations
 assets/animations/*
 !assets/animations/*.vrma
+!assets/animations/*.json
 !stage
 !stage/**
 !mcp

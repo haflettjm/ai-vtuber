@@ -18,6 +18,7 @@ models/
 # Build artifacts
 /target
 target/
+/node_modules/
 
 # Secrets and local environment
 .env

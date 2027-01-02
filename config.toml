@@ -315,8 +315,8 @@ timeout_s = 45
 
 [[brains]]
 key = "openscale-deepseek-fast"
-label = "OpenScale DeepSeek V4.1 Flash (low speaker + medium thinker)"
-note = "OpenScale plan model: low-thinking script writer/vision paired with medium-thinking long-term brain."
+label = "OpenScale DeepSeek V4.1 Flash (fast speaker + medium thinker)"
+note = "OpenScale plan model: non-reasoning script writer/vision paired with medium-thinking long-term brain."
 thinks = true
 thinker_model = "deepseek/deepseek-v4.1-flash"
 thinker_effort = "medium"
@@ -325,15 +325,15 @@ base_url = "https://api.openscale.so/v1"
 model = "deepseek/deepseek-v4.1-flash"
 api_key_env = "OPENSCALE_API_KEY"
 vision = "on"
-reasoning_effort = "low"
+reasoning_effort = "off"
 temperature = 0.88
 max_tokens = 1200
 timeout_s = 35
 
 [[brains]]
 key = "openscale-deepseek-high"
-label = "OpenScale DeepSeek V4.1 Flash (low speaker + high thinker)"
-note = "OpenScale plan model: low-thinking script writer/vision paired with high-thinking long-term brain."
+label = "OpenScale DeepSeek V4.1 Flash (fast speaker + high thinker)"
+note = "OpenScale plan model: non-reasoning script writer/vision paired with high-thinking long-term brain."
 thinks = true
 thinker_model = "deepseek/deepseek-v4.1-flash"
 thinker_effort = "high"
@@ -342,7 +342,7 @@ base_url = "https://api.openscale.so/v1"
 model = "deepseek/deepseek-v4.1-flash"
 api_key_env = "OPENSCALE_API_KEY"
 vision = "on"
-reasoning_effort = "low"
+reasoning_effort = "off"
 temperature = 0.88
 max_tokens = 1200
 timeout_s = 35

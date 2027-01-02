@@ -182,11 +182,28 @@ export class MotionPipeline {
     const fadeDur = Math.max(0.26, options.fadeDuration ?? SOURCE_FADE_DURATION);
     const mask = options.mask ?? 'all';
 
+    // Start the new clip and sample frame 0 into actionPose before computing the adaptive crossfade diff.
+    const handle = this.universalMotion.play(clip, options);
+    this.universalMotion.update(0);
+    this.actionPose.sampleFromVRM(vrm);
+    const animatedIndices = this.universalMotion.getAnimatedBoneIndices();
+    if (animatedIndices && animatedIndices.size > 0) {
+      for (let i = 0; i < PIPELINE_BONES.length; i++) {
+        if (!animatedIndices.has(i)) {
+          this.actionPose.quaternions[i]!.copy(this.basePose.quaternions[i]!);
+        }
+      }
+      if (!this.universalMotion.hasHipsPositionTrack()) {
+        this.actionPose.hipsPosition.copy(this.basePose.hipsPosition);
+      }
+    }
+    this.finalPose.commitToVRM(vrm);
+
     // 启动管线平滑流转到通用动作源 (forceTransition=true 保证连续播放动作时必触发 Quintic 补帧)
     this.setMotionSource('motion', fadeDur, lookAtOffsets, mask, true);
+    this.waitingForActionSample = false;
 
-    // 启动底层动画动作播放
-    return this.universalMotion.play(clip, options);
+    return handle;
   }
 
   /**
@@ -342,7 +359,7 @@ export class MotionPipeline {
     const targetVrm = vrm ?? this.boundVrm;
     switch (state) {
       case 'thinking': {
-        if (preserveMotion && this.universalMotion.isPlaying()) {
+        if (preserveMotion && this.universalMotion.isActive()) {
           break;
         }
         const motionId = selectMotionFromGroup('thinking');
@@ -358,7 +375,7 @@ export class MotionPipeline {
             makeClipSeamless(clip, catalogItem.fadeDuration);
             motionAssetManager.setClip(motionId, clip);
             motionAssetManager.setClip(catalogItem.url, clip);
-            if (this.currentTurnState === 'thinking' && this.activeSource === 'idle' && this.idle.traits.thinkSway) {
+            if (this.currentTurnState === 'thinking' && this.activeSource === 'idle' && this.idle.traits.thinkSway && !this.universalMotion.isActive()) {
               const fadeDur = catalogItem.fadeDuration ?? 0.65;
               const mask = (catalogItem.mask as 'all' | 'upperBody') ?? 'all';
               void this.playMotion(targetVrm, clip, { ...catalogItem, fadeDuration: fadeDur, mask });
@@ -376,7 +393,7 @@ export class MotionPipeline {
         break;
       }
       case 'listening': {
-        if (preserveMotion && this.universalMotion.isPlaying()) {
+        if (preserveMotion && this.universalMotion.isActive()) {
           break;
         }
         const motionId = selectMotionFromGroup('listening');
@@ -391,7 +408,7 @@ export class MotionPipeline {
             makeClipSeamless(clip, catalogItem.fadeDuration);
             motionAssetManager.setClip(motionId, clip);
             motionAssetManager.setClip(catalogItem.url, clip);
-            if (this.currentTurnState === 'listening') {
+            if (this.currentTurnState === 'listening' && !this.universalMotion.isActive()) {
               const fadeDur = catalogItem.fadeDuration ?? 0.75;
               const mask = catalogItem.mask ?? 'all';
               void this.playMotion(targetVrm, clip, { ...catalogItem, fadeDuration: fadeDur, mask });
@@ -408,7 +425,7 @@ export class MotionPipeline {
         if (this.vrma.isPlaying()) {
           this.vrma.stop();
         }
-        if (this.universalMotion.isPlaying()) {
+        if (this.universalMotion.isActive()) {
           if (!preserveMotion) {
             this.universalMotion.stop(SOURCE_FADE_DURATION);
           }
@@ -679,12 +696,17 @@ export class MotionPipeline {
       this.waitingForActionSample = false;
       this.sampledThisFrame = true;
       if (isFadingOut && !this.isCrossfading) {
-        this.setMotionSource('idle', this.crossfadeDuration, lookAtOffsets);
+        const nextSource: PipelineMotionSource = (this.emage.isPlaying() && !this.emage.isHostHeld()) ? 'emage' : 'idle';
+        this.setMotionSource(nextSource, this.crossfadeDuration, lookAtOffsets);
       } else if (justEnded && this.activeSource === 'motion') {
-        this.setMotionSource('idle', SOURCE_FADE_DURATION, lookAtOffsets);
+        const nextSource: PipelineMotionSource = (this.emage.isPlaying() && !this.emage.isHostHeld()) ? 'emage' : 'idle';
+        this.setMotionSource(nextSource, SOURCE_FADE_DURATION, lookAtOffsets);
       }
     } else {
-      if (this.universalMotion.isActive()) this.universalMotion.update(delta);
+      if (this.universalMotion.isActive()) {
+        this.universalMotion.update(delta);
+        this.finalPose.commitToVRM(vrm);
+      }
       if (writer === 'emage') {
         const wrote = this.emage.update(delta);
         if (wrote) {

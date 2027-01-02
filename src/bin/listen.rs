@@ -444,11 +444,10 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
         .and_then(|talks| {
             let thinker = brains.client_for(BrainRole::Thinker, |b| thinker_cfg(cfg, &b.llm, b.thinks, &b.thinker_model, &b.thinker_effort))?;
             let summarizer = brains.client_for(BrainRole::Thinker, |b| {
-                let local = vtuber::llm::is_local_url(&b.llm.base_url);
                 LlmConfig {
-                    reasoning_effort: if local { "off".into() } else { "low".into() },
-                    reasoning_budget_tokens: if local { b.llm.reasoning_budget_tokens.or(Some(0)) } else { b.llm.reasoning_budget_tokens },
-                    max_tokens: 2000,
+                    reasoning_effort: "off".into(),
+                    reasoning_budget_tokens: Some(0),
+                    max_tokens: 4096,
                     timeout_s: b.llm.timeout_s.max(45),
                     slot_id: Some(1),
                     ..b.llm.clone()

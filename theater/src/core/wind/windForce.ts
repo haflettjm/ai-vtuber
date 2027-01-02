@@ -304,7 +304,7 @@ export class WindForceController {
       bone.getWorldPosition(this._jointWorldPos);
       const dist = this._jointWorldPos.distanceTo(this._mouseWorldPos);
 
-      const isBust = /bust/i.test(bone.name);
+      const isBust = /^(?!.*(?:root|wire)).*(?:bust|boob|breast)/i.test(bone.name);
       const isLowerClothing = !isBust && (/skirt|coat|ribbon|acc|belt|tie|flap|_02|_03/i.test(bone.name) || joint.colliderGroups.length === 0);
 
       let jointForceScale = 1.0;

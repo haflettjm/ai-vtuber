@@ -781,7 +781,9 @@ export class ChatDirector {
     this.player = player;
     this.emage = emage;
     this.useMotionCurrent = useMotion;
-    this.setTurnState('thinking');
+    if (!hostClock) {
+      this.setTurnState('thinking');
+    }
     // hostClock 跳过了 playThinking (原来在那里记下 currentVRM): 这里记下, stop 时 hardStop 才能把嘴 ('aa') 合上
     this.currentVRM = vrm;
     this.lipsyncDisabled = opts.lipsync === false;

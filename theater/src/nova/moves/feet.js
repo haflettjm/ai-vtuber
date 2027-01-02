@@ -35,7 +35,7 @@ function spot(side, leg, base, rest) {
   return { x: base.x + x * c + z * s, z: base.z - x * s + z * c, yaw: base.yaw + SIDES[side] * yaw };
 }
 // The front of the foot stays: she turns on it without a step.
-const same = (a, b) => Math.hypot(a.x - b.x, a.z - b.z) < .02 && Math.abs(a.yaw - b.yaw) < 45;
+const same = (a, b) => Math.hypot(a.x - b.x, a.z - b.z) < .02 && Math.abs(a.yaw - b.yaw) < 24;
 
 /**
  * The steps between stances. A stance is { yaw, x, z, left, right, weight, up }: which way she faces, her place

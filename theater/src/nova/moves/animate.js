@@ -15,7 +15,7 @@ const TEMPO = { slow: 1.24, easy: 1.0, quick: .8 }, LONGEST = 24;
 // Fingers: bend in degrees of [index, middle, ring, little].
 const HANDS = {
   relaxed: [11, 15, 20, 25], soft: [18, 24, 30, 36], open: [3, 3, 4, 6], spread: [1, 1, 2, 3],
-  fist: [84, 86, 88, 88], point: [2, 82, 86, 88], peace: [2, 3, 84, 86],
+  fist: [84, 86, 88, 88], point: [8, 82, 86, 88], peace: [7, 8, 84, 86],
   heart: [46, 78, 84, 86], pinch: [42, 22, 26, 30], thumbsup: [82, 85, 87, 88], tucked: [28, 33, 38, 44],
 };
 // Knuckle splay (spread/close) in degrees of [index, middle, ring, little].
@@ -283,7 +283,7 @@ export function animate(spec, rig = null) {
     const t = Math.min(f / FPS, duration), get = (name, i = '') => c[name + i][f], back = (name, seconds) => c[name][Math.max(0, f - Math.round(seconds * FPS))];
     const edge = smoothstep(t, 0, .5) * smoothstep(duration - t, .1, .7);
     // Nobody stands still: breath and a slow drift keep a held pose alive.
-    const breath = Math.sin(t * 1.7) * edge, drift = Math.sin(t * 1.05 + 1) * edge;
+    const breath = Math.sin(t * 1.7) * edge * 1.45, drift = Math.sin(t * 1.05 + 1) * edge * 1.35;
     let air = 0, dip = 0, tuck = 0;
     for (const j of jumps) {
       const u = (t - j.t) / j.half;

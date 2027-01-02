@@ -10,6 +10,7 @@ import {
 } from '@/config';
 import { MAT_SATURATION_KEY } from '@/lib/constants';
 import { isMobile } from '@/lib/platform';
+import { applyPbrGarmentOrder } from './pbrGarmentOrder';
 
 export type MaterialSaturationSettings = MaterialSaturationConfig;
 export type MaterialSaturationPresetKey = keyof typeof APP_CONFIG.saturation.presets;
@@ -765,6 +766,7 @@ uniform float uMatSaturation;
     this.detectedParts = newDetectedParts;
     this.applySaturations();
     this.applyPartsVisibility();
+    applyPbrGarmentOrder(vrm.scene);
   }
 
   /**

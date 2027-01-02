@@ -23,13 +23,25 @@ AVATARS_ROOT = REPO_ROOT / "assets" / "avatars"
 
 PACKAGES = {
     "nillie": {
-        "pkg": pathlib.Path.home() / "Downloads" / "NILLIE NSFW v2 by urgrandma.unitypackage",
+        "pkg": (
+            pathlib.Path.home() / "Downloads" / "NILLIE NSFW v2 by urgrandma.unitypackage"
+            if (pathlib.Path.home() / "Downloads" / "NILLIE NSFW v2 by urgrandma.unitypackage").exists()
+            else pathlib.Path.home() / "Downloads" / "Nova.unitypackage"
+        ),
         "name": "Nillie (urgrandma)",
         "creator": "urgrandma",
         "vrm_file": "Nillie.vrm",
         "fbx_path": "Assets/NILLIE/NILLIE.fbx",
         "scene_path": "Assets/nillie.unity",
-        "extract_prefixes": ("Assets/NILLIE/", "Assets/! Cosmos Stuff/", "Assets/nillie.unity", "Assets/Scarlett Hotdog Dick V4/"),
+        "extract_prefixes": (
+            "Assets/NILLIE/",
+            "Assets/! Cosmos Stuff/",
+            "Assets/nillie.unity",
+            "Assets/Scarlett Hotdog Dick V4/",
+            "Assets/!Wholesome/",
+            "Assets/!Dismay Custom/Penetration Contact System/",
+            "Assets/Dorm Bed/",
+        ),
     },
     "sky": {
         "pkg": pathlib.Path.home() / "Downloads" / "Sky NSFW PC by corpsegore update 9-15-26.unitypackage",
@@ -38,7 +50,14 @@ PACKAGES = {
         "vrm_file": "Sky.vrm",
         "fbx_path": "Assets/sky/SKY.fbx",
         "scene_path": "Assets/SKY.unity",
-        "extract_prefixes": ("Assets/sky/", "Assets/! Cosmos Stuff/", "Assets/SKY.unity"),
+        "extract_prefixes": (
+            "Assets/sky/",
+            "Assets/! Cosmos Stuff/",
+            "Assets/SKY.unity",
+            "Assets/GoGo/GoLoco/Animations/Clips/",
+            "Assets/GoGo/GoLoco/MainMenu/",
+            "Assets/!Wholesome/",
+        ),
     },
 }
 
@@ -102,9 +121,21 @@ UNITY_TO_VRM_BONE = {
 
 
 def stream_extract(pkg: pathlib.Path, out_dir: pathlib.Path, prefixes: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
-    """Single-pass sequential extraction of relevant assets + global GUID index."""
+    """Single-pass sequential extraction of relevant assets + global GUID index.
+    Supports incremental prefix expansion via _extracted/.prefixes_v2.json.
+    """
     ext_root = out_dir / "_extracted"
-    if ext_root.exists() and any(p.suffix.lower() == ".fbx" for p in ext_root.rglob("*")):
+    marker = ext_root / ".prefixes_v2.json"
+    wanted = list(prefixes)
+    have_fbx = ext_root.exists() and any(p.suffix.lower() == ".fbx" for p in ext_root.rglob("*"))
+    prev_prefixes: set[str] = set()
+    if marker.exists():
+        try:
+            prev_prefixes = set(json.loads(marker.read_text(encoding="utf-8")))
+        except Exception:
+            prev_prefixes = set()
+
+    if have_fbx and set(wanted).issubset(prev_prefixes):
         guid_to_path: dict[str, str] = {}
         for meta in ext_root.rglob("*.meta"):
             m = re.search(r"guid:\s*([0-9a-f]{32})", meta.read_text(encoding="utf-8", errors="replace"))
@@ -112,12 +143,15 @@ def stream_extract(pkg: pathlib.Path, out_dir: pathlib.Path, prefixes: tuple[str
                 guid_to_path[m.group(1)] = str(meta.relative_to(ext_root))[:-5]
         path_to_guid = {p: g for g, p in guid_to_path.items()}
         return guid_to_path, path_to_guid
+
+    missing_prefixes = tuple(p for p in wanted if p not in prev_prefixes) if have_fbx else prefixes
+    print(f"  extracting prefixes: {missing_prefixes}")
     ext_root.mkdir(parents=True, exist_ok=True)
     guid_to_path: dict[str, str] = {}
     pending_blobs: dict[str, dict[str, bytes]] = {}
 
     def should_keep(asset_path: str) -> bool:
-        return any(asset_path.startswith(pref) for pref in prefixes)
+        return any(asset_path.startswith(pref) for pref in missing_prefixes)
 
     def flush_entry(g: str) -> None:
         p = guid_to_path.get(g)
@@ -153,8 +187,85 @@ def stream_extract(pkg: pathlib.Path, out_dir: pathlib.Path, prefixes: tuple[str
                 pending_blobs.setdefault(g, {})[kind] = data
                 flush_entry(g)
 
+    marker.write_text(json.dumps(sorted(prev_prefixes | set(wanted)), indent=2) + "\n", encoding="utf-8")
+    # Rebuild complete index across previously and newly extracted meta files
+    for meta in ext_root.rglob("*.meta"):
+        m = re.search(r"guid:\s*([0-9a-f]{32})", meta.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            guid_to_path[m.group(1)] = str(meta.relative_to(ext_root))[:-5]
     path_to_guid = {p: g for g, p in guid_to_path.items()}
     return guid_to_path, path_to_guid
+
+
+def extract_sps_sfx(ext_root: pathlib.Path, out_dir: pathlib.Path) -> list[dict[str, str]]:
+    """Copy Wholesome SPS 3.0.1 .wav clips into assets/avatars/<id>/sfx/ and return UI descriptors."""
+    sfx_dir = out_dir / "sfx"
+    sfx_root = ext_root / "Assets" / "!Wholesome"
+    if not sfx_root.exists():
+        return []
+    targets = {
+        "in.wav": ("in.wav", "in", "In"),
+        "out.wav": ("out.wav", "out", "Out"),
+        "fingering3-out.wav": ("fingering.wav", "fingering", "Fingering"),
+        "wetfuck2-clap.wav": ("clap1.wav", "clap1", "Clap 1"),
+        "wetfuck4-clap.wav": ("clap2.wav", "clap2", "Clap 2"),
+        "wetfuck5-clap.wav": ("clap3.wav", "clap3", "Clap 3"),
+    }
+    found: dict[str, pathlib.Path] = {}
+    for p in sorted(sfx_root.rglob("*.wav")):
+        low = p.name.lower()
+        if low not in targets:
+            continue
+        prev = found.get(low)
+        if prev is None or ("3.0.1" in str(p) and "3.0.1" not in str(prev)):
+            found[low] = p
+    if not found:
+        return []
+    sfx_dir.mkdir(parents=True, exist_ok=True)
+    buttons: list[dict[str, str]] = []
+    for src_name, (dst_name, btn_id, label) in targets.items():
+        src = found.get(src_name)
+        if not src:
+            continue
+        dst = sfx_dir / dst_name
+        if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+            dst.write_bytes(src.read_bytes())
+        buttons.append({"id": btn_id, "label": label, "file": dst_name})
+    return buttons
+
+
+def bake_decal_skin_texture(
+    ext_root: pathlib.Path,
+    tex_out_dir: pathlib.Path,
+    base_rel: str | None,
+    decal_rel: str | None,
+    alpha: float = 0.85,
+) -> str | None:
+    """Alpha-composite a decal overlay (freckles, sweat, tattoos, blush) onto a base skin texture."""
+    if not base_rel or not (ext_root / base_rel).exists():
+        return None
+    if not decal_rel or not (ext_root / decal_rel).exists():
+        return bake_texture(ext_root, tex_out_dir, base_rel, None)
+    key = f"decal|{base_rel}|{decal_rel}|{alpha:.2f}"
+    h = hashlib.sha1(key.encode()).hexdigest()[:12]
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", pathlib.Path(decal_rel).stem)[:28]
+    out_name = f"decal_{safe}_{h}.png"
+    out_path = tex_out_dir / out_name
+    if out_path.exists():
+        return out_name
+    base = Image.open(ext_root / base_rel).convert("RGBA")
+    dec = Image.open(ext_root / decal_rel).convert("RGBA")
+    if dec.size != base.size:
+        dec = dec.resize(base.size, Image.Resampling.BILINEAR)
+    if alpha < 0.999:
+        r, g, b, a = dec.split()
+        a = a.point(lambda v: int(v * alpha))
+        dec = Image.merge("RGBA", (r, g, b, a))
+    comp = Image.alpha_composite(base, dec)
+    if max(comp.size) > 2048:
+        comp.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+    comp.save(out_path, "PNG", optimize=True)
+    return out_name
 
 
 def parse_unity_material(mat_path: pathlib.Path, guid_to_path: dict[str, str]) -> dict[str, Any]:
@@ -272,7 +383,14 @@ def parse_fbx_human_bones(fbx_meta: pathlib.Path) -> dict[str, str]:
     return out
 
 
-def build_nillie_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, guid_to_path: dict[str, str], has_hotdog: bool) -> dict[str, Any]:
+def build_nillie_manifest(
+    ext_root: pathlib.Path,
+    tex_out_dir: pathlib.Path,
+    guid_to_path: dict[str, str],
+    has_hotdog: bool,
+    has_bed: bool = False,
+    sfx_buttons: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
     def mat_tex(mat_rel: str) -> str | None:
         mp = ext_root / mat_rel
         if not mp.exists():
@@ -356,6 +474,50 @@ def build_nillie_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, gui
         ] if t.get("file")]},
     ]
 
+    lashes_opts = []
+    for i, (lbl, mrel) in enumerate([
+        ("Classic", "Assets/NILLIE/skin/Eye Lashes 1.mat"),
+        ("Full", "Assets/NILLIE/skin/Eye Lashes 2.mat"),
+        ("Wispy", "Assets/NILLIE/skin/Eye Lashes 3.mat"),
+    ]):
+        tf = mat_tex(mrel)
+        if tf:
+            lashes_opts.append({"id": lbl.lower(), "label": lbl, "osc_value": i, "textures": [{"mesh": "Body", "slot": 2, "file": tf}]})
+
+    sclera_opts = [
+        {"id": "white", "label": "White", "osc_value": 0, "colors": [{"mesh": "Body", "slot": 7, "color": [1.0, 1.0, 1.0]}]},
+        {"id": "black", "label": "Black", "osc_value": 1, "colors": [{"mesh": "Body", "slot": 7, "color": [0.06, 0.06, 0.08]}]},
+    ]
+
+    tattoo_tex = bake_decal_skin_texture(
+        ext_root,
+        tex_out_dir,
+        "Assets/NILLIE/skin/body/Base Color1.png",
+        "Assets/NILLIE/skin/body/Vicious_Vampy_Tats-10.png",
+        alpha=0.85,
+    )
+    blush_tex = bake_decal_skin_texture(
+        ext_root,
+        tex_out_dir,
+        "Assets/NILLIE/skin/body/Base Color1.png",
+        "Assets/NILLIE/skin/body/Blush 1 - Egirl  & Fantasy.png",
+        alpha=0.7,
+    )
+
+    hotdog_skin_opts = []
+    if has_hotdog:
+        for i, (lbl, trel) in enumerate([
+            ("Light", "Assets/Scarlett Hotdog Dick V4/Dependencies/Textures/Scarlett PP New Textures/Scarlett Hotdog PP Light New.png"),
+            ("Tanned", "Assets/Scarlett Hotdog Dick V4/Dependencies/Textures/Old Textures for Edits/Scarlett Hotdog PP Tanned New.png"),
+            ("Dark", "Assets/Scarlett Hotdog Dick V4/Dependencies/Textures/Scarlett PP New Textures/Scarlett Hotdog PP Light New.png"),
+        ]):
+            tf = tex_direct(trel)
+            if tf:
+                opt: dict[str, Any] = {"id": lbl.lower(), "label": lbl, "osc_value": i, "textures": [{"mesh": "8 HOTDOG", "slot": 0, "file": tf}]}
+                if lbl == "Dark":
+                    opt["tint"] = [0.48, 0.34, 0.28]
+                hotdog_skin_opts.append(opt)
+
     all_meshes = [
         "1 BAGGY TOP", "1 FRILLY BRA", "1 TUBE TOP",
         "2 FRILLY PANTIES", "2 PANTIES SPIKED", "2 SHORTS",
@@ -368,8 +530,10 @@ def build_nillie_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, gui
     ]
     if has_hotdog:
         all_meshes.append("8 HOTDOG")
+    if has_bed:
+        all_meshes.append("9 DORM BED")
 
-    defaults = {
+    defaults: dict[str, Any] = {
         "hair": "straight_pigtails",
         "top": "baggy",
         "outerwear": "jacket",
@@ -386,13 +550,33 @@ def build_nillie_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, gui
         "maid_cap": False,
         "paw_hands": False,
         "sleep_mask": False,
+        "face_shadow": False,
         "cat_ears": True,
         "cat_tail": True,
         "hotdog": False,
+        "hotdog_skin": "light",
+        "hotdog_size": 0.5,
+        "hotdog_girth": 0.0,
+        "hotdog_tip": 0.0,
+        "hotdog_balls": 0.0,
+        "hotdog_stroke": 0.0,
+        "hotdog_show_pussy": False,
+        "hotdog_wet": False,
+        "hotdog_throb": False,
+        "hotdog_climax": False,
+        "pcs_enabled": False,
+        "sps_sfx_enabled": True,
+        "dorm_bed": False,
+        "dorm_bed_color": "pink",
         "skin_tone": "fair",
+        "body_tattoos": False,
+        "body_blush": False,
+        "skin_wet": False,
         "hair_color": "ash",
         "clothes_color": "black",
         "eye_color": "hetero",
+        "lashes": "wispy",
+        "sclera": "white",
         "chest_size": 0.5,
         "flat_chest": False,
         "chubby": 0.0,
@@ -406,8 +590,148 @@ def build_nillie_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, gui
         "ear_idle": True,
         "tail_idle": True,
         "auto_blinks": True,
+        "gestures_toggle": True,
+        "ft_eye_sync": True,
         "vrchat_face": "auto",
     }
+
+    categories: dict[str, Any] = {
+        "closet": [
+            {"key": "top", "label": "Top", "type": "select", "osc_param": "Togs/Tops", "osc_type": "int", "options": [
+                {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
+                {"id": "baggy", "label": "Baggy Top", "osc_value": 1, "meshes": ["1 BAGGY TOP"]},
+                {"id": "tube", "label": "Tube Top", "osc_value": 2, "meshes": ["1 TUBE TOP"]},
+                {"id": "frilly_bra", "label": "Frilly Bra", "osc_value": 3, "meshes": ["1 FRILLY BRA"]},
+            ]},
+            {"key": "outerwear", "label": "Outerwear", "type": "select", "osc_param": "Togs/Outerwear", "osc_type": "int", "options": [
+                {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
+                {"id": "jacket", "label": "Jacket", "osc_value": 1, "meshes": ["3 JACKET"]},
+                {"id": "sleeves", "label": "Sleeves", "osc_value": 2, "meshes": ["3 SLEEVES"]},
+                {"id": "long_sleeves", "label": "Long Sleeves", "osc_value": 3, "meshes": ["3 LONG SLEEVES"]},
+                {"id": "turtle_neck", "label": "Turtle Neck", "osc_value": 4, "meshes": ["3 TURTLE NECK"]},
+            ]},
+            {"key": "bottom_undies", "label": "Underwear", "type": "select", "osc_param": "Togs/Bottoms", "osc_type": "int", "options": [
+                {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
+                {"id": "frilly_panties", "label": "Frilly Panties", "osc_value": 1, "meshes": ["2 FRILLY PANTIES"]},
+                {"id": "spiked_panties", "label": "Spiked Panties", "osc_value": 2, "meshes": ["2 PANTIES SPIKED"]},
+            ]},
+            {"key": "shorts", "label": "Shorts", "type": "toggle", "osc_param": "Togs/Bottoms/Shorts", "osc_type": "bool", "meshes": ["2 SHORTS"]},
+            {"key": "shoes", "label": "Shoes", "type": "select", "osc_param": "Togs/Shoes", "osc_type": "int", "options": [
+                {"id": "none", "label": "Barefoot", "osc_value": 0, "meshes": []},
+                {"id": "heels", "label": "Heels", "osc_value": 1, "meshes": ["6 HEELS"]},
+                {"id": "paw_slippers", "label": "Paw Slippers", "osc_value": 2, "meshes": ["6 PAW SLIPPERS"]},
+            ]},
+            {"key": "stockings", "label": "Stockings", "type": "toggle", "osc_param": "Togs/Shoes/Stockings", "osc_type": "bool", "meshes": ["5 STOCKINGS"]},
+            {"key": "leg_garters", "label": "Leg Garters", "type": "toggle", "osc_param": "Togs/Accs/Leg Garters", "osc_type": "bool", "meshes": ["5 LEG GARTERS"]},
+            {"key": "choker", "label": "Choker", "type": "toggle", "osc_param": "Togs/Accs/Choker", "osc_type": "bool", "meshes": ["5 CHOKER"]},
+            {"key": "collar", "label": "Collar", "type": "toggle", "osc_param": "Togs/Accs/Collar", "osc_type": "bool", "meshes": ["5 COLLAR"]},
+            {"key": "glasses", "label": "Glasses", "type": "toggle", "osc_param": "Togs/Accs/Glasses", "osc_type": "bool", "meshes": ["5 GLASSES THICK"]},
+            {"key": "eyepatch", "label": "Eyepatch", "type": "toggle", "osc_param": "Togs/Accs/Eyepatch", "osc_type": "bool", "meshes": ["5 EYEPATCH"]},
+            {"key": "headbow", "label": "Headbow", "type": "toggle", "osc_param": "Togs/Accs/Headbow", "osc_type": "bool", "meshes": ["5 HEAD BOW"]},
+            {"key": "maid_cap", "label": "Maid Cap", "type": "toggle", "osc_param": "Togs/Accs/Maid Cap", "osc_type": "bool", "meshes": ["5 MAID CAP"]},
+            {"key": "paw_hands", "label": "Paw Hands", "type": "toggle", "osc_param": "Togs/Accs/Paw Hands", "osc_type": "bool", "meshes": ["5 PAW HANDS"]},
+            {"key": "sleep_mask", "label": "Sleep Mask", "type": "toggle", "osc_param": "Togs/Accs/Sleep Mask", "osc_type": "bool", "meshes": ["5 SLEEPING MASK"]},
+            {"key": "face_shadow", "label": "Face Shadow", "type": "toggle", "osc_param": "Togs/Accs/Shadow", "osc_type": "bool", "meshes": ["5 SHADOW"]},
+        ],
+        "body": [
+            {"key": "hair", "label": "Hairstyle", "type": "select", "osc_param": "Togs/Hair", "osc_type": "int", "options": [
+                {"id": "straight_pigtails", "label": "Straight Pigtails", "osc_value": 0, "meshes": ["4 STRAIGHT PIGTAILS", "4 STRAIGHT PIGTAILS S"]},
+                {"id": "coil_pigtails", "label": "Coil Pigtails", "osc_value": 1, "meshes": ["4 COIL PIGTAILS", "4 COIL PIGTAILS S"]},
+                {"id": "long", "label": "Long Hair", "osc_value": 2, "meshes": ["4 LONG HAIR", "4 LONG HAIR S"]},
+                {"id": "short", "label": "Short Hair", "osc_value": 3, "meshes": ["4 SHORT HAIR", "4 SHORT HAIR S"]},
+            ]},
+            {"key": "cat_ears", "label": "Cat Ears", "type": "toggle", "osc_param": "Togs/Species/Ears", "osc_type": "bool", "meshes": ["7 CAT EARS"]},
+            {"key": "cat_tail", "label": "Cat Tail", "type": "toggle", "osc_param": "Togs/Species/Tail", "osc_type": "bool", "meshes": ["7 CAT TAIL"]},
+            {"key": "flat_chest", "label": "Flat Chest", "type": "toggle", "osc_param": "Extras/Chest/Flat", "osc_type": "bool", "blendshapes": {"FLAT CHEST": 1.0}},
+            {"key": "chest_size", "label": "Chest Size", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "Extras/Chest/Slider", "osc_type": "float", "bipolar": ["Boobs -", "Boobs+"]},
+            {"key": "chubby", "label": "Chubby", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "Extras/Chest/Chubby", "osc_type": "float", "blendshape": "chubby"},
+            {"key": "butt_size", "label": "Butt Size", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "bipolar": ["Butt -", "Butt +"]},
+            {"key": "thighs", "label": "Thighs +", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Thigh +"},
+            {"key": "soft_tummy", "label": "Soft Tummy", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Soft Tummy"},
+            {"key": "elf_ears", "label": "Elf Ears", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Ears - Elf 1"},
+        ],
+        "colors": [
+            {"key": "skin_tone", "label": "Skin Tone", "type": "select", "osc_param": "Mats/Body/Skin/Tone", "osc_type": "int", "options": skin_opts},
+            {"key": "hair_color", "label": "Hair Color", "type": "select", "osc_param": "Mats/Body/Hair/Prime/Color", "osc_type": "int", "options": hair_opts},
+            {"key": "hair_hue", "label": "Hair Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Body/Hair/Prime/Hue", "osc_type": "float", "hue_meshes": hair_meshes},
+            {"key": "eye_color", "label": "Eye Color", "type": "select", "osc_param": "Mats/Body/Eyes/Left/Color", "osc_type": "int", "options": eye_opts},
+            {"key": "eye_hue", "label": "Eye Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Body/Eyes/Left/Hue", "osc_type": "float", "hue_meshes": ["Body"], "hue_slots": [3, 4]},
+            {"key": "lashes", "label": "Lashes", "type": "select", "osc_param": "Mats/Body/Eyes/Lashes/Color", "osc_type": "int", "options": lashes_opts},
+            {"key": "sclera", "label": "Sclera", "type": "select", "osc_param": "Mats/Body/Eyes/Sclera", "osc_type": "int", "options": sclera_opts},
+            {"key": "clothes_color", "label": "Clothes Color", "type": "select", "osc_param": "Mats/Clothes/Main 2", "osc_type": "int", "options": cloth_opts},
+            {"key": "clothes_hue", "label": "Clothes Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Clothes/Hue", "osc_type": "float", "hue_meshes": ["1 BAGGY TOP", "1 TUBE TOP", "1 FRILLY BRA", "2 SHORTS", "2 FRILLY PANTIES", "3 JACKET", "5 STOCKINGS", "6 HEELS"]},
+            {"key": "body_tattoos", "label": "Tattoos", "type": "toggle", "osc_param": "Mats/Body/Skin/Tats", "osc_type": "bool", "textures": ([{"mesh": "Body", "slot": 5, "file": tattoo_tex}] if tattoo_tex else [])},
+            {"key": "body_blush", "label": "Body Blush", "type": "toggle", "osc_param": "Mats/Body/Skin/Blush", "osc_type": "bool", "textures": ([{"mesh": "Body", "slot": 5, "file": blush_tex}] if blush_tex else [])},
+            {"key": "skin_wet", "label": "Wet Skin", "type": "toggle", "osc_param": "Mats/Body/Skin/Wet", "osc_type": "bool", "wet_meshes": ["Body"]},
+        ],
+        "sps": [
+            {"key": "pcs_enabled", "label": "Dismay PCS", "type": "toggle", "osc_param": "PCS/Enable", "osc_type": "bool"},
+            {"key": "sps_sfx_enabled", "label": "Wholesome SFX", "type": "toggle", "osc_param": "Wholesome/SFX", "osc_type": "bool"},
+        ] + (
+            [
+                {"key": "hotdog", "label": "Hotdog V4", "type": "toggle", "osc_param": "ScarlettHotdog/Enable", "osc_type": "bool", "meshes": ["8 HOTDOG"]},
+                {"key": "hotdog_skin", "label": "PP Skin", "type": "select", "osc_param": "ScarlettHotdog/Skin", "osc_type": "int", "options": hotdog_skin_opts},
+                {"key": "hotdog_size", "label": "PP Size", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "ScarlettHotdog/Size", "osc_type": "float", "blendshape": "Bigger Shaft"},
+                {"key": "hotdog_girth", "label": "PP Girth", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "ScarlettHotdog/Girth", "osc_type": "float", "blendshape": "Shaft Rounder"},
+                {"key": "hotdog_tip", "label": "Bigger Tip", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "ScarlettHotdog/Tip", "osc_type": "float", "blendshape": "Tip Bigger"},
+                {"key": "hotdog_balls", "label": "Bigger Balls", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "ScarlettHotdog/Balls", "osc_type": "float", "blendshape": "BallsBig"},
+                {"key": "hotdog_stroke", "label": "Stroke", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "ScarlettHotdog/Stroke", "osc_type": "float", "blendshape": "Stroke"},
+                {"key": "hotdog_show_pussy", "label": "Show Pussy", "type": "toggle", "osc_param": "ScarlettHotdog/ShowPussy", "osc_type": "bool", "blendshapes": {"Show Pussy": 1.0}},
+                {"key": "hotdog_wet", "label": "Wetness", "type": "toggle", "osc_param": "ScarlettHotdog/Wet", "osc_type": "bool", "wet_meshes": ["8 HOTDOG"]},
+                {"key": "hotdog_throb", "label": "Throb Anim", "type": "toggle", "osc_param": "ScarlettHotdog/Throb", "osc_type": "bool"},
+                {"key": "hotdog_climax", "label": "Climax Pulse", "type": "toggle", "osc_param": "ScarlettHotdog/Climax", "osc_type": "bool"},
+            ] if has_hotdog else []
+        ) + (
+            [{"key": "sfx_buttons", "label": "SPS SFX", "type": "sfx", "buttons": sfx_buttons}]
+            if sfx_buttons else []
+        ),
+        "props": (
+            [
+                {"key": "dorm_bed", "label": "Dorm Bed", "type": "toggle", "osc_param": "Props/DormBed", "osc_type": "bool", "meshes": ["9 DORM BED"]},
+                {"key": "dorm_bed_color", "label": "Bed Color", "type": "select", "osc_param": "Props/DormBed/Color", "osc_type": "int", "options": [
+                    {"id": lbl.lower(), "label": lbl, "osc_value": i, "textures": [t for t in [
+                        {"mesh": "9 DORM BED", "slot": 0, "file": tex_direct(f"Assets/Dorm Bed/Materials/Textures/{bed_tex}")},
+                        {"mesh": "9 DORM BED", "slot": 1, "file": tex_direct(f"Assets/Dorm Bed/Materials/Textures/{em_tex}")},
+                    ] if t.get("file")]}
+                    for i, (lbl, bed_tex, em_tex) in enumerate([
+                        ("Pink", "All Pink.jpg", "Pink Emission.jpg"),
+                        ("Cherry", "Cherry Bed.jpg", "Cherry Emission.jpg"),
+                        ("Purple", "Purple Bed.jpg", "Purple Emission.jpg"),
+                        ("Green", "Green Dorm Bed.jpg", "Green Emission.jpg"),
+                        ("Orange", "Orange Bed.jpg", "Orange Emission.jpg"),
+                        ("Paw", "Paw Pattern.jpg", "Paw Emission.jpg"),
+                    ])
+                ]},
+            ] if has_bed else []
+        ),
+        "vrchat": [
+            {"key": "ear_idle", "label": "Ear Idle", "type": "toggle", "osc_param": "Extras/Idles/Ears", "osc_type": "bool"},
+            {"key": "tail_idle", "label": "Tail Idle", "type": "toggle", "osc_param": "Extras/Idles/Tail", "osc_type": "bool"},
+            {"key": "auto_blinks", "label": "Auto Blinks", "type": "toggle", "osc_param": "Extras/Idles/Blinks", "osc_type": "bool"},
+            {"key": "gestures_toggle", "label": "Hand Gestures", "type": "toggle", "osc_param": "Extras/Gestures", "osc_type": "bool"},
+            {"key": "ft_eye_sync", "label": "FT Eye Sync", "type": "toggle", "osc_param": "Extras/FTEyeSync", "osc_type": "bool"},
+            {"key": "vrchat_face", "label": "Hand Gesture Face", "type": "select", "osc_param": "GestureLeft", "osc_type": "int", "options": [
+                {"id": "auto", "label": "Auto (AI)", "osc_value": 0},
+                {"id": "fist", "label": "Fist (Smirk)", "osc_value": 1},
+                {"id": "open", "label": "Open (Happy)", "osc_value": 2},
+                {"id": "point", "label": "Point (Surprise)", "osc_value": 3},
+                {"id": "peace", "label": "Peace (Wink)", "osc_value": 4},
+                {"id": "rock", "label": "Rock (Angry)", "osc_value": 5},
+                {"id": "gun", "label": "Gun (Sad)", "osc_value": 6},
+                {"id": "thumbs_up", "label": "Thumbs Up (Grin)", "osc_value": 7},
+            ]},
+        ],
+    }
+
+    category_labels = {
+        "closet": "Closet",
+        "body": "Body",
+        "colors": "Colors",
+        "sps": "SPS / SFX",
+        "vrchat": "VRChat",
+    }
+    if has_bed:
+        category_labels["props"] = "Props"
 
     return {
         "id": "nillie",
@@ -419,16 +743,18 @@ def build_nillie_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, gui
         "ear_bones": ["Ear_L", "Ear_R", "CatEar_L", "CatEar_R", "Ear1_L", "Ear1_R"],
         "tail_bones": ["Tail", "Tail_1", "Tail_2", "Tail_3", "Tail_4", "Tail1", "Tail2", "Tail3", "Tail4"],
         "fit_rules": [
+            {"when_key": "stockings", "equals": True, "blendshapes": {"STOCKINGS": 1.0, "_Shrink_Calves": 1.0}, "mesh_blendshapes": {"5 LEG GARTERS": {"5 STOCKINGS under": 1.0}}},
             {"when_key": "shoes", "equals": "none", "blendshapes": {"Flat Foot": 1.0, "flat foot": 1.0}},
-            {"when_key": "shoes", "equals": "paw_slippers", "blendshapes": {"Flat Foot": 1.0, "flat foot": 1.0}},
-            {"when_key": "stockings", "equals": True, "blendshapes": {"STOCKINGS": 1.0, "5 STOCKINGS under": 1.0}},
-            {"when_key": "shorts", "equals": True, "blendshapes": {"2 SHORTS": 1.0}},
+            {"when_key": "shoes", "equals": "paw_slippers", "blendshapes": {"Flat Foot": 1.0, "flat foot": 1.0, "_Shrink_Feet": 0.85}},
+            {"when_key": "shoes", "equals": "heels", "blendshapes": {"Flat Foot": 0.0, "flat foot": 0.0, "BOOTS": 0.5, "_Shrink_Feet": 0.85}},
+            {"when_key": "shorts", "equals": True, "blendshapes": {"2 SHORTS": 1.0, "_Shrink_Pelvis": 0.85}},
             {"when_key": "leg_garters", "equals": True, "blendshapes": {"5 LEG GARTERS": 1.0}},
-            {"when_key": "outerwear", "equals": "jacket", "blendshapes": {"3 JACKET": 1.0, "JACKET": 1.0}},
-            {"when_key": "outerwear", "equals": "turtle_neck", "blendshapes": {"3 TURTLE NECK": 1.0}},
-            {"when_key": "outerwear", "equals": "long_sleeves", "blendshapes": {"3 LONG SLEEVES": 1.0}},
-            {"when_key": "top", "equals": "baggy", "blendshapes": {"1 BAGGY TOP": 1.0}},
-            {"when_key": "top", "equals": "tube", "blendshapes": {"1 TUBE TOP": 1.0}},
+            {"when_key": "outerwear", "equals": "jacket", "blendshapes": {"3 JACKET": 1.0, "JACKET": 1.0, "_Shrink_UpperArms": 0.8}},
+            {"when_key": "outerwear", "equals": "turtle_neck", "blendshapes": {"3 TURTLE NECK": 1.0, "_Shrink_Torso": 0.7}, "mesh_blendshapes": {"5 PAW HANDS": {"no fur": 1.0}}},
+            {"when_key": "outerwear", "equals": "long_sleeves", "blendshapes": {"3 LONG SLEEVES": 1.0, "_Shrink_Forearms": 0.8}, "mesh_blendshapes": {"5 PAW HANDS": {"no fur": 1.0}}},
+            {"when_key": "top", "equals": "baggy", "blendshapes": {"1 BAGGY TOP": 1.0, "_Shrink_Torso": 0.7}, "hide_meshes": ["3 SLEEVES", "3 LONG SLEEVES"]},
+            {"when": "top == 'baggy' && outerwear == 'jacket'", "mesh_blendshapes": {"3 JACKET": {"1 BAGGY TOP": 1.0}}},
+            {"when_key": "top", "equals": "tube", "blendshapes": {"1 TUBE TOP": 1.0, "_Shrink_Torso": 0.5}},
             {"when_key": "top", "equals": "frilly_bra", "blendshapes": {"1 FRILLY BRA": 1.0}},
             {"when_key": "paw_hands", "equals": True, "blendshapes": {"CAT PAWS": 1.0}},
             {"when_key": "maid_cap", "equals": True, "blendshapes": {"Maid Cap": 1.0}},
@@ -441,88 +767,17 @@ def build_nillie_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, gui
             {"id": "bare", "label": "Bare / NSFW", "values": {"top": "none", "outerwear": "none", "bottom_undies": "none", "shorts": False, "shoes": "none", "stockings": False, "leg_garters": False, "paw_hands": False, "choker": False, "collar": False}},
         ],
         "defaults": defaults,
-        "categories": {
-            "closet": [
-                {"key": "top", "label": "Top", "type": "select", "osc_param": "Togs/Tops", "osc_type": "int", "options": [
-                    {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
-                    {"id": "baggy", "label": "Baggy Top", "osc_value": 1, "meshes": ["1 BAGGY TOP"]},
-                    {"id": "tube", "label": "Tube Top", "osc_value": 2, "meshes": ["1 TUBE TOP"]},
-                    {"id": "frilly_bra", "label": "Frilly Bra", "osc_value": 3, "meshes": ["1 FRILLY BRA"]},
-                ]},
-                {"key": "outerwear", "label": "Outerwear", "type": "select", "osc_param": "Togs/Outerwear", "osc_type": "int", "options": [
-                    {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
-                    {"id": "jacket", "label": "Jacket", "osc_value": 1, "meshes": ["3 JACKET"]},
-                    {"id": "sleeves", "label": "Sleeves", "osc_value": 2, "meshes": ["3 SLEEVES"]},
-                    {"id": "long_sleeves", "label": "Long Sleeves", "osc_value": 3, "meshes": ["3 LONG SLEEVES"]},
-                    {"id": "turtle_neck", "label": "Turtle Neck", "osc_value": 4, "meshes": ["3 TURTLE NECK"]},
-                ]},
-                {"key": "bottom_undies", "label": "Underwear", "type": "select", "osc_param": "Togs/Bottoms", "osc_type": "int", "options": [
-                    {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
-                    {"id": "frilly_panties", "label": "Frilly Panties", "osc_value": 1, "meshes": ["2 FRILLY PANTIES"]},
-                    {"id": "spiked_panties", "label": "Spiked Panties", "osc_value": 2, "meshes": ["2 PANTIES SPIKED"]},
-                ]},
-                {"key": "shorts", "label": "Shorts", "type": "toggle", "osc_param": "Togs/Bottoms/Shorts", "osc_type": "bool", "meshes": ["2 SHORTS"]},
-                {"key": "shoes", "label": "Shoes", "type": "select", "osc_param": "Togs/Shoes", "osc_type": "int", "options": [
-                    {"id": "none", "label": "Barefoot", "osc_value": 0, "meshes": []},
-                    {"id": "heels", "label": "Heels", "osc_value": 1, "meshes": ["6 HEELS"]},
-                    {"id": "paw_slippers", "label": "Paw Slippers", "osc_value": 2, "meshes": ["6 PAW SLIPPERS"]},
-                ]},
-                {"key": "stockings", "label": "Stockings", "type": "toggle", "osc_param": "Togs/Shoes/Stockings", "osc_type": "bool", "meshes": ["5 STOCKINGS"]},
-                {"key": "leg_garters", "label": "Leg Garters", "type": "toggle", "osc_param": "Togs/Accs/Leg Garters", "osc_type": "bool", "meshes": ["5 LEG GARTERS"]},
-                {"key": "choker", "label": "Choker", "type": "toggle", "osc_param": "Togs/Accs/Choker", "osc_type": "bool", "meshes": ["5 CHOKER"]},
-                {"key": "collar", "label": "Collar", "type": "toggle", "osc_param": "Togs/Accs/Collar", "osc_type": "bool", "meshes": ["5 COLLAR"]},
-                {"key": "glasses", "label": "Glasses", "type": "toggle", "osc_param": "Togs/Accs/Glasses", "osc_type": "bool", "meshes": ["5 GLASSES THICK"]},
-                {"key": "eyepatch", "label": "Eyepatch", "type": "toggle", "osc_param": "Togs/Accs/Eyepatch", "osc_type": "bool", "meshes": ["5 EYEPATCH"]},
-                {"key": "headbow", "label": "Headbow", "type": "toggle", "osc_param": "Togs/Accs/Headbow", "osc_type": "bool", "meshes": ["5 HEAD BOW"]},
-                {"key": "maid_cap", "label": "Maid Cap", "type": "toggle", "osc_param": "Togs/Accs/Maid Cap", "osc_type": "bool", "meshes": ["5 MAID CAP"]},
-                {"key": "paw_hands", "label": "Paw Hands", "type": "toggle", "osc_param": "Togs/Accs/Paw Hands", "osc_type": "bool", "meshes": ["5 PAW HANDS"]},
-                {"key": "sleep_mask", "label": "Sleep Mask", "type": "toggle", "osc_param": "Togs/Accs/Sleep Mask", "osc_type": "bool", "meshes": ["5 SLEEPING MASK"]},
-            ],
-            "body": [
-                {"key": "hair", "label": "Hairstyle", "type": "select", "osc_param": "Togs/Hair", "osc_type": "int", "options": [
-                    {"id": "straight_pigtails", "label": "Straight Pigtails", "osc_value": 0, "meshes": ["4 STRAIGHT PIGTAILS", "4 STRAIGHT PIGTAILS S"]},
-                    {"id": "coil_pigtails", "label": "Coil Pigtails", "osc_value": 1, "meshes": ["4 COIL PIGTAILS", "4 COIL PIGTAILS S"]},
-                    {"id": "long", "label": "Long Hair", "osc_value": 2, "meshes": ["4 LONG HAIR", "4 LONG HAIR S"]},
-                    {"id": "short", "label": "Short Hair", "osc_value": 3, "meshes": ["4 SHORT HAIR", "4 SHORT HAIR S"]},
-                ]},
-                {"key": "cat_ears", "label": "Cat Ears", "type": "toggle", "osc_param": "Togs/Species/Ears", "osc_type": "bool", "meshes": ["7 CAT EARS"]},
-                {"key": "cat_tail", "label": "Cat Tail", "type": "toggle", "osc_param": "Togs/Species/Tail", "osc_type": "bool", "meshes": ["7 CAT TAIL"]},
-                {"key": "flat_chest", "label": "Flat Chest", "type": "toggle", "osc_param": "Extras/Chest/Flat", "osc_type": "bool", "blendshapes": {"FLAT CHEST": 1.0}},
-                {"key": "chest_size", "label": "Chest Size", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "Extras/Chest/Slider", "osc_type": "float", "bipolar": ["Boobs -", "Boobs+"]},
-                {"key": "chubby", "label": "Chubby", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "Extras/Chest/Chubby", "osc_type": "float", "blendshape": "chubby"},
-                {"key": "butt_size", "label": "Butt Size", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "bipolar": ["Butt -", "Butt +"]},
-                {"key": "thighs", "label": "Thighs +", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Thigh +"},
-                {"key": "soft_tummy", "label": "Soft Tummy", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Soft Tummy"},
-                {"key": "elf_ears", "label": "Elf Ears", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Ears - Elf 1"},
-            ] + ([{"key": "hotdog", "label": "Hotdog PP", "type": "toggle", "osc_param": "ScarlettHotdog/Enable", "osc_type": "bool", "meshes": ["8 HOTDOG"]}] if has_hotdog else []),
-            "colors": [
-                {"key": "skin_tone", "label": "Skin Tone", "type": "select", "osc_param": "Mats/Body/Skin/Tone", "osc_type": "int", "options": skin_opts},
-                {"key": "hair_color", "label": "Hair Color", "type": "select", "osc_param": "Mats/Body/Hair/Prime/Color", "osc_type": "int", "options": hair_opts},
-                {"key": "hair_hue", "label": "Hair Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Body/Hair/Prime/Hue", "osc_type": "float", "hue_meshes": hair_meshes},
-                {"key": "eye_color", "label": "Eye Color", "type": "select", "osc_param": "Mats/Body/Eyes/Left/Color", "osc_type": "int", "options": eye_opts},
-                {"key": "eye_hue", "label": "Eye Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Body/Eyes/Left/Hue", "osc_type": "float", "hue_meshes": ["Body"], "hue_slots": [3, 4]},
-                {"key": "clothes_color", "label": "Clothes Color", "type": "select", "osc_param": "Mats/Clothes/Main 2", "osc_type": "int", "options": cloth_opts},
-                {"key": "clothes_hue", "label": "Clothes Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Clothes/Hue", "osc_type": "float", "hue_meshes": ["1 BAGGY TOP", "1 TUBE TOP", "1 FRILLY BRA", "2 SHORTS", "2 FRILLY PANTIES", "3 JACKET", "5 STOCKINGS", "6 HEELS"]},
-            ],
-            "vrchat": [
-                {"key": "ear_idle", "label": "Ear Idle", "type": "toggle", "osc_param": "Extras/Idles/Ears", "osc_type": "bool"},
-                {"key": "tail_idle", "label": "Tail Idle", "type": "toggle", "osc_param": "Extras/Idles/Tail", "osc_type": "bool"},
-                {"key": "auto_blinks", "label": "Auto Blinks", "type": "toggle", "osc_param": "Extras/Idles/Blinks", "osc_type": "bool"},
-                {"key": "vrchat_face", "label": "Hand Gesture Face", "type": "select", "osc_param": "GestureLeft", "osc_type": "int", "options": [
-                    {"id": "auto", "label": "Auto (AI)", "osc_value": 0},
-                    {"id": "fist", "label": "Fist (Smirk)", "osc_value": 1},
-                    {"id": "open", "label": "Open (Happy)", "osc_value": 2},
-                    {"id": "point", "label": "Point (Surprise)", "osc_value": 3},
-                    {"id": "peace", "label": "Peace (Wink)", "osc_value": 4},
-                    {"id": "rock", "label": "Rock (Angry)", "osc_value": 5},
-                    {"id": "gun", "label": "Gun (Sad)", "osc_value": 6},
-                ]},
-            ],
-        },
+        "category_labels": category_labels,
+        "categories": categories,
     }
 
 
-def build_sky_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, guid_to_path: dict[str, str]) -> dict[str, Any]:
+def build_sky_manifest(
+    ext_root: pathlib.Path,
+    tex_out_dir: pathlib.Path,
+    guid_to_path: dict[str, str],
+    sfx_buttons: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
     def mat_tex(mat_rel: str) -> str | None:
         mp = ext_root / mat_rel
         if not mp.exists():
@@ -562,7 +817,9 @@ def build_sky_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, guid_t
         ("Ash", "Assets/sky/Hair Colors/Black/5.mat"),
         ("Lilac", "Assets/sky/Hair Colors/Black/7.mat"),
         ("Pink", "Assets/sky/Hair Colors/Black/9.mat"),
+        ("Rose", "Assets/sky/Hair Colors/Black/11.mat"),
         ("Blue", "Assets/sky/Hair Colors/Black/13.mat"),
+        ("Ice", "Assets/sky/Hair Colors/Black/15.mat"),
     ]):
         tf = mat_tex(mrel)
         if tf:
@@ -572,6 +829,12 @@ def build_sky_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, guid_t
                 "osc_value": i,
                 "textures": [{"mesh": m, "slot": 0, "file": tf} for m in hair_meshes],
             })
+
+    cloth_colorways = [
+        {"id": "blue", "label": "Baby Blue", "osc_value": 0, "colors": [{"mesh": m, "slot": 0, "color": [0.78, 0.88, 1.0]} for m in ["1 CROP SWEATER", "1 SWEATER", "1 CROP TOP", "1 BRA", "2 SHORTS", "2 PANTIES", "5 THIGH HIGHS", "6 BOOTS"]]},
+        {"id": "black", "label": "Black", "osc_value": 1, "colors": [{"mesh": m, "slot": 0, "color": [0.22, 0.22, 0.25]} for m in ["1 CROP SWEATER", "1 SWEATER", "1 CROP TOP", "1 BRA", "2 SHORTS", "2 PANTIES", "5 THIGH HIGHS", "6 BOOTS"]]},
+        {"id": "white", "label": "White", "osc_value": 2, "colors": [{"mesh": m, "slot": 0, "color": [0.96, 0.96, 0.98]} for m in ["1 CROP SWEATER", "1 SWEATER", "1 CROP TOP", "1 BRA", "2 SHORTS", "2 PANTIES", "5 THIGH HIGHS", "6 BOOTS"]]},
+    ]
 
     ear_opts = [
         {"id": "blue", "label": "Baby Blue", "osc_value": 0, "textures": [
@@ -583,6 +846,14 @@ def build_sky_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, guid_t
             for m in ["7 EARS", "7 EARS BACKTURNED", "7 EARS DOWNTURNED", "7 TAIL"]
         ]},
     ]
+
+    freckles_tex = bake_decal_skin_texture(
+        ext_root,
+        tex_out_dir,
+        "Assets/sky/skin/body/Base Color1.png",
+        "Assets/sky/skin/body/Freckles - 100% Intensity.png",
+        alpha=0.8,
+    )
 
     all_meshes = [
         "1 BRA", "1 CROP SWEATER", "1 CROP TOP", "1 SWEATER",
@@ -616,7 +887,10 @@ def build_sky_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, guid_t
         "leg_cable": False,
         "leg_hearts": False,
         "skin_tone": "fair",
+        "freckles": False,
+        "sweat": False,
         "hair_color": "black",
+        "clothes_color": "blue",
         "ear_color": "blue",
         "chest_size": 0.5,
         "flat_chest": False,
@@ -624,13 +898,118 @@ def build_sky_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, guid_t
         "butt_size": 0.5,
         "thighs": 0.0,
         "soft_tummy": 0.0,
+        "long_nails": 0.0,
+        "nail_color": "pink",
         "hair_hue": 0.0,
         "eye_hue": 0.0,
         "clothes_hue": 0.0,
+        "sps_sfx_enabled": True,
         "ear_idle": True,
         "tail_idle": True,
         "auto_blinks": True,
+        "gestures_toggle": True,
+        "ft_eye_sync": True,
         "vrchat_face": "auto",
+    }
+
+    categories: dict[str, Any] = {
+        "closet": [
+            {"key": "top", "label": "Top", "type": "select", "osc_param": "Togs/Tops", "osc_type": "int", "options": [
+                {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
+                {"id": "crop_sweater", "label": "Crop Sweater", "osc_value": 1, "meshes": ["1 CROP SWEATER"]},
+                {"id": "sweater", "label": "Sweater", "osc_value": 2, "meshes": ["1 SWEATER"]},
+                {"id": "crop_top", "label": "Crop Top", "osc_value": 3, "meshes": ["1 CROP TOP"]},
+                {"id": "bra", "label": "Bra", "osc_value": 4, "meshes": ["1 BRA"]},
+            ]},
+            {"key": "over_top", "label": "Over Top", "type": "toggle", "osc_param": "Togs/Tops/Over", "osc_type": "bool", "meshes": ["3 OVER TOP"]},
+            {"key": "bottom", "label": "Bottom", "type": "select", "osc_param": "Togs/Bottoms", "osc_type": "int", "options": [
+                {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
+                {"id": "shorts", "label": "Shorts", "osc_value": 1, "meshes": ["2 SHORTS", "2 PANTIES"]},
+                {"id": "panties", "label": "Panties", "osc_value": 2, "meshes": ["2 PANTIES"]},
+                {"id": "panties_smol", "label": "Smol Pantie", "osc_value": 3, "meshes": ["2 SMOL PANTIE"]},
+            ]},
+            {"key": "shoes", "label": "Shoes", "type": "select", "osc_param": "Togs/Shoes", "osc_type": "int", "options": [
+                {"id": "none", "label": "Barefoot", "osc_value": 0, "meshes": []},
+                {"id": "boots", "label": "Boots", "osc_value": 1, "meshes": ["6 BOOTS"]},
+                {"id": "heels", "label": "Heels", "osc_value": 2, "meshes": ["6 HEALS"]},
+            ]},
+            {"key": "socks", "label": "Socks", "type": "select", "osc_param": "Togs/Socks", "osc_type": "int", "options": [
+                {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
+                {"id": "socks", "label": "Socks", "osc_value": 1, "meshes": ["5 SOCKS"]},
+                {"id": "thigh_highs", "label": "Thigh Highs", "osc_value": 2, "meshes": ["5 THIGH HIGHS"]},
+            ]},
+            {"key": "choker", "label": "Choker", "type": "toggle", "osc_param": "Togs/Accs/Choker", "osc_type": "bool", "meshes": ["5 CHOKER"]},
+            {"key": "garters", "label": "Garters", "type": "toggle", "osc_param": "Togs/Accs/Garters", "osc_type": "bool", "meshes": ["5 GARTERS"]},
+            {"key": "glove", "label": "Gloves", "type": "toggle", "osc_param": "Togs/Accs/Glove", "osc_type": "bool", "meshes": ["5 GLOVE"]},
+            {"key": "glasses", "label": "Glasses", "type": "toggle", "osc_param": "Togs/Accs/Glasses", "osc_type": "bool", "meshes": ["5 GLASSES THICK"]},
+            {"key": "headphones", "label": "Headphones", "type": "toggle", "osc_param": "Togs/Accs/Headphones", "osc_type": "bool", "meshes": ["5 HEADPHONES"]},
+            {"key": "arm_cable", "label": "Arm Cable", "type": "toggle", "osc_param": "Togs/Accs/Arm Cable", "osc_type": "bool", "meshes": ["5 ARM CABLE"]},
+            {"key": "back_bow", "label": "Back Bow", "type": "toggle", "osc_param": "Togs/Accs/Back Bow", "osc_type": "bool", "meshes": ["5 BACK BOW"]},
+            {"key": "corset_string", "label": "Corset String", "type": "toggle", "osc_param": "Togs/Accs/Corset String", "osc_type": "bool", "meshes": ["5 CORSET STRING"]},
+            {"key": "leg_cable", "label": "Leg Cable", "type": "toggle", "osc_param": "Togs/Accs/Leg Cable", "osc_type": "bool", "meshes": ["5 LEG CABLE"]},
+            {"key": "leg_hearts", "label": "Leg Hearts", "type": "toggle", "osc_param": "Togs/Accs/Leg Hearts", "osc_type": "bool", "meshes": ["5 LEG HEARTS"]},
+        ],
+        "body": [
+            {"key": "hair", "label": "Hairstyle", "type": "select", "osc_param": "Togs/Hair", "osc_type": "int", "options": [
+                {"id": "long_frilly", "label": "Long Frilly", "osc_value": 0, "meshes": ["4 LONG FRILLY"]},
+                {"id": "short_pony", "label": "Short Pony", "osc_value": 1, "meshes": ["4 SHORT PONY"]},
+                {"id": "short", "label": "Short", "osc_value": 2, "meshes": ["4 SHORT "]},
+            ]},
+            {"key": "ears", "label": "Bunny Ears", "type": "select", "osc_param": "Togs/Species/Ears", "osc_type": "int", "options": [
+                {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
+                {"id": "upturned", "label": "Upturned", "osc_value": 1, "meshes": ["7 EARS"]},
+                {"id": "downturned", "label": "Downturned", "osc_value": 2, "meshes": ["7 EARS DOWNTURNED"]},
+                {"id": "backturned", "label": "Backturned", "osc_value": 3, "meshes": ["7 EARS BACKTURNED"]},
+            ]},
+            {"key": "tail", "label": "Bunny Tail", "type": "toggle", "osc_param": "Togs/Species/Tail", "osc_type": "bool", "meshes": ["7 TAIL"]},
+            {"key": "flat_chest", "label": "Flat Chest", "type": "toggle", "osc_param": "Extras/Flat Chest", "osc_type": "bool", "blendshapes": {"FLAT CHEST": 1.0}},
+            {"key": "chest_size", "label": "Chest Size", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "bipolar": ["Boobs -", "Boobs+"]},
+            {"key": "chubby", "label": "Chubby", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "Extras/Chubby", "osc_type": "float", "blendshape": "chubby"},
+            {"key": "butt_size", "label": "Butt Size", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "bipolar": ["Butt -", "Butt +"]},
+            {"key": "thighs", "label": "Thighs +", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Thigh +"},
+            {"key": "soft_tummy", "label": "Soft Tummy", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Soft Tummy"},
+            {"key": "long_nails", "label": "Long Nails", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Long Nails"},
+        ],
+        "colors": [
+            {"key": "skin_tone", "label": "Skin Tone", "type": "select", "osc_param": "Mats/Body/Skin/Tone", "osc_type": "int", "options": skin_opts},
+            {"key": "nail_color", "label": "Nail Color", "type": "select", "options": [
+                {"id": "pink", "label": "Soft Pink", "colors": [{"mesh": "Body", "slot": 5, "color": [0.96, 0.82, 0.86]}]},
+                {"id": "blue", "label": "Baby Blue", "colors": [{"mesh": "Body", "slot": 5, "color": [0.69, 0.89, 1.0]}]},
+                {"id": "white", "label": "Pearl White", "colors": [{"mesh": "Body", "slot": 5, "color": [0.96, 0.96, 0.98]}]},
+                {"id": "black", "label": "Onyx Black", "colors": [{"mesh": "Body", "slot": 5, "color": [0.12, 0.11, 0.14]}]},
+            ]},
+            {"key": "freckles", "label": "Freckles", "type": "toggle", "osc_param": "Mats/Body/Skin/Freckles", "osc_type": "bool", "textures": ([{"mesh": "Body", "slot": 4, "file": freckles_tex}] if freckles_tex else [])},
+            {"key": "sweat", "label": "Sweat / Wet", "type": "toggle", "osc_param": "Mats/Body/Skin/Sweat", "osc_type": "bool", "wet_meshes": ["Body"]},
+            {"key": "hair_color", "label": "Hair Color", "type": "select", "osc_param": "Mats/Body/Hair/Color", "osc_type": "int", "options": hair_opts},
+            {"key": "hair_hue", "label": "Hair Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Body/Hair/Hue", "osc_type": "float", "hue_meshes": hair_meshes},
+            {"key": "ear_color", "label": "Ear/Tail Color", "type": "select", "osc_param": "Mats/Body/Ear Color", "osc_type": "int", "options": ear_opts},
+            {"key": "eye_hue", "label": "Eye Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Body/Eye Color", "osc_type": "float", "hue_meshes": ["Body"], "hue_slots": [3]},
+            {"key": "clothes_color", "label": "Clothes Color", "type": "select", "osc_param": "Mats/Clothes", "osc_type": "int", "options": cloth_colorways},
+            {"key": "clothes_hue", "label": "Clothes Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Hue Shift", "osc_type": "float", "hue_meshes": ["1 CROP SWEATER", "1 SWEATER", "1 CROP TOP", "1 BRA", "2 SHORTS", "2 PANTIES", "5 THIGH HIGHS", "6 BOOTS"]},
+        ],
+        "sps": [
+            {"key": "sps_sfx_enabled", "label": "Wholesome SFX", "type": "toggle", "osc_param": "Wholesome/SFX", "osc_type": "bool"},
+        ] + (
+            [{"key": "sfx_buttons", "label": "SPS SFX", "type": "sfx", "buttons": sfx_buttons}]
+            if sfx_buttons else []
+        ),
+        "vrchat": [
+            {"key": "ear_idle", "label": "Ear Idle", "type": "toggle", "osc_param": "Idles/Ears", "osc_type": "bool"},
+            {"key": "tail_idle", "label": "Tail Idle", "type": "toggle", "osc_param": "Idles/Tail", "osc_type": "bool"},
+            {"key": "auto_blinks", "label": "Auto Blinks", "type": "toggle", "osc_param": "Extras/Idles/Blinks", "osc_type": "bool"},
+            {"key": "gestures_toggle", "label": "Hand Gestures", "type": "toggle", "osc_param": "Extras/Gestures", "osc_type": "bool"},
+            {"key": "ft_eye_sync", "label": "FT Eye Sync", "type": "toggle", "osc_param": "Extras/FTEyeSync", "osc_type": "bool"},
+            {"key": "vrchat_face", "label": "Hand Gesture Face", "type": "select", "osc_param": "GestureLeft", "osc_type": "int", "options": [
+                {"id": "auto", "label": "Auto (AI)", "osc_value": 0},
+                {"id": "fist", "label": "Fist (Smirk)", "osc_value": 1},
+                {"id": "open", "label": "Open (Happy)", "osc_value": 2},
+                {"id": "point", "label": "Point (Surprise)", "osc_value": 3},
+                {"id": "peace", "label": "Peace (Wink)", "osc_value": 4},
+                {"id": "rock", "label": "Rock (Angry)", "osc_value": 5},
+                {"id": "gun", "label": "Gun (Sad)", "osc_value": 6},
+                {"id": "thumbs_up", "label": "Thumbs Up (Grin)", "osc_value": 7},
+            ]},
+        ],
     }
 
     return {
@@ -643,10 +1022,16 @@ def build_sky_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, guid_t
         "ear_bones": ["Ear_L", "Ear_R", "BunnyEar_L", "BunnyEar_R", "Ear1_L", "Ear1_R"],
         "tail_bones": ["Tail", "Tail_1", "Tail_2", "Tail_3", "Tail1", "Tail2"],
         "fit_rules": [
-            {"when_key": "shoes", "equals": "none", "blendshapes": {"Flat Foot": 1.0}},
-            {"when_key": "shoes", "equals": "boots", "blendshapes": {"boots": 1.0, "BOOTS": 1.0}},
-            {"when_key": "socks", "equals": "thigh_highs", "blendshapes": {"STOCKINGS": 1.0}},
-            # Sky's SOCKS morph flattens the exposed lower legs above the sock cuffs.
+            {"when_key": "socks", "equals": "thigh_highs", "blendshapes": {"STOCKINGS": 1.0, "_Shrink_Calves": 0.85}},
+            {"when_key": "socks", "equals": "socks", "blendshapes": {"Flat Foot": 0.0, "_Shrink_Feet": 0.5}},
+            {"when": "shoes == 'none' && socks == 'none'", "blendshapes": {"Flat Foot": 1.0}},
+            {"when": "shoes == 'none' && socks == 'thigh_highs'", "blendshapes": {"Flat Foot": 1.0}},
+            {"when_key": "shoes", "equals": "boots", "blendshapes": {"BOOTS": 1.0, "Flat Foot": 0.0, "_Shrink_Feet": 1.0}, "mesh_blendshapes": {"5 SOCKS": {"boots": 1.0}}},
+            {"when_key": "shoes", "equals": "heels", "blendshapes": {"Flat Foot": 0.0, "_Shrink_Feet": 0.85}},
+            {"when_key": "top", "equals": "sweater", "blendshapes": {"_Shrink_Torso": 0.7, "_Shrink_UpperArms": 0.7}, "hide_meshes": ["3 OVER TOP"]},
+            {"when_key": "top", "equals": "crop_top", "blendshapes": {"_Shrink_Torso": 0.5}, "hide_meshes": ["3 OVER TOP"]},
+            {"when_key": "top", "equals": "crop_sweater", "blendshapes": {"_Shrink_Torso": 0.6, "_Shrink_UpperArms": 0.6}},
+            {"when_key": "bottom", "equals": "shorts", "blendshapes": {"_Shrink_Pelvis": 0.85, "_Shrink_Thighs": 0.5}},
         ],
         "presets": [
             {"id": "default", "label": "Default", "values": {"top": "crop_sweater", "over_top": False, "bottom": "shorts", "shoes": "boots", "socks": "thigh_highs", "choker": True, "garters": True, "glove": True}},
@@ -656,86 +1041,14 @@ def build_sky_manifest(ext_root: pathlib.Path, tex_out_dir: pathlib.Path, guid_t
             {"id": "bare", "label": "Bare / NSFW", "values": {"top": "none", "over_top": False, "bottom": "none", "shoes": "none", "socks": "none", "garters": False, "choker": False, "glove": False, "arm_cable": False, "corset_string": False}},
         ],
         "defaults": defaults,
-        "categories": {
-            "closet": [
-                {"key": "top", "label": "Top", "type": "select", "osc_param": "Togs/Tops", "osc_type": "int", "options": [
-                    {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
-                    {"id": "crop_sweater", "label": "Crop Sweater", "osc_value": 1, "meshes": ["1 CROP SWEATER"]},
-                    {"id": "sweater", "label": "Sweater", "osc_value": 2, "meshes": ["1 SWEATER"]},
-                    {"id": "crop_top", "label": "Crop Top", "osc_value": 3, "meshes": ["1 CROP TOP"]},
-                    {"id": "bra", "label": "Bra", "osc_value": 4, "meshes": ["1 BRA"]},
-                ]},
-                {"key": "over_top", "label": "Over Top", "type": "toggle", "osc_param": "Togs/Tops/Over", "osc_type": "bool", "meshes": ["3 OVER TOP"]},
-                {"key": "bottom", "label": "Bottom", "type": "select", "osc_param": "Togs/Bottoms", "osc_type": "int", "options": [
-                    {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
-                    {"id": "shorts", "label": "Shorts", "osc_value": 1, "meshes": ["2 SHORTS", "2 PANTIES"]},
-                    {"id": "panties", "label": "Panties", "osc_value": 2, "meshes": ["2 PANTIES"]},
-                    {"id": "panties_smol", "label": "Smol Pantie", "osc_value": 3, "meshes": ["2 SMOL PANTIE"]},
-                ]},
-                {"key": "shoes", "label": "Shoes", "type": "select", "osc_param": "Togs/Shoes", "osc_type": "int", "options": [
-                    {"id": "none", "label": "Barefoot", "osc_value": 0, "meshes": []},
-                    {"id": "boots", "label": "Boots", "osc_value": 1, "meshes": ["6 BOOTS"]},
-                    {"id": "heels", "label": "Heels", "osc_value": 2, "meshes": ["6 HEALS"]},
-                ]},
-                {"key": "socks", "label": "Socks", "type": "select", "osc_param": "Togs/Socks", "osc_type": "int", "options": [
-                    {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
-                    {"id": "socks", "label": "Socks", "osc_value": 1, "meshes": ["5 SOCKS"]},
-                    {"id": "thigh_highs", "label": "Thigh Highs", "osc_value": 2, "meshes": ["5 THIGH HIGHS"]},
-                ]},
-                {"key": "choker", "label": "Choker", "type": "toggle", "osc_param": "Togs/Accs/Choker", "osc_type": "bool", "meshes": ["5 CHOKER"]},
-                {"key": "garters", "label": "Garters", "type": "toggle", "osc_param": "Togs/Accs/Garters", "osc_type": "bool", "meshes": ["5 GARTERS"]},
-                {"key": "glove", "label": "Gloves", "type": "toggle", "osc_param": "Togs/Accs/Glove", "osc_type": "bool", "meshes": ["5 GLOVE"]},
-                {"key": "glasses", "label": "Glasses", "type": "toggle", "osc_param": "Togs/Accs/Glasses", "osc_type": "bool", "meshes": ["5 GLASSES THICK"]},
-                {"key": "headphones", "label": "Headphones", "type": "toggle", "osc_param": "Togs/Accs/Headphones", "osc_type": "bool", "meshes": ["5 HEADPHONES"]},
-                {"key": "arm_cable", "label": "Arm Cable", "type": "toggle", "osc_param": "Togs/Accs/Arm Cable", "osc_type": "bool", "meshes": ["5 ARM CABLE"]},
-                {"key": "back_bow", "label": "Back Bow", "type": "toggle", "osc_param": "Togs/Accs/Back Bow", "osc_type": "bool", "meshes": ["5 BACK BOW"]},
-                {"key": "corset_string", "label": "Corset String", "type": "toggle", "osc_param": "Togs/Accs/Corset String", "osc_type": "bool", "meshes": ["5 CORSET STRING"]},
-                {"key": "leg_cable", "label": "Leg Cable", "type": "toggle", "osc_param": "Togs/Accs/Leg Cable", "osc_type": "bool", "meshes": ["5 LEG CABLE"]},
-                {"key": "leg_hearts", "label": "Leg Hearts", "type": "toggle", "osc_param": "Togs/Accs/Leg Hearts", "osc_type": "bool", "meshes": ["5 LEG HEARTS"]},
-            ],
-            "body": [
-                {"key": "hair", "label": "Hairstyle", "type": "select", "osc_param": "Togs/Hair", "osc_type": "int", "options": [
-                    {"id": "long_frilly", "label": "Long Frilly", "osc_value": 0, "meshes": ["4 LONG FRILLY"]},
-                    {"id": "short_pony", "label": "Short Pony", "osc_value": 1, "meshes": ["4 SHORT PONY"]},
-                    {"id": "short", "label": "Short", "osc_value": 2, "meshes": ["4 SHORT "]},
-                ]},
-                {"key": "ears", "label": "Bunny Ears", "type": "select", "osc_param": "Togs/Species/Ears", "osc_type": "int", "options": [
-                    {"id": "none", "label": "None", "osc_value": 0, "meshes": []},
-                    {"id": "upturned", "label": "Upturned", "osc_value": 1, "meshes": ["7 EARS"]},
-                    {"id": "downturned", "label": "Downturned", "osc_value": 2, "meshes": ["7 EARS DOWNTURNED"]},
-                    {"id": "backturned", "label": "Backturned", "osc_value": 3, "meshes": ["7 EARS BACKTURNED"]},
-                ]},
-                {"key": "tail", "label": "Bunny Tail", "type": "toggle", "osc_param": "Togs/Species/Tail", "osc_type": "bool", "meshes": ["7 TAIL"]},
-                {"key": "flat_chest", "label": "Flat Chest", "type": "toggle", "osc_param": "Extras/Flat Chest", "osc_type": "bool", "blendshapes": {"FLAT CHEST": 1.0}},
-                {"key": "chest_size", "label": "Chest Size", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "bipolar": ["Boobs -", "Boobs+"]},
-                {"key": "chubby", "label": "Chubby", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "osc_param": "Extras/Chubby", "osc_type": "float", "blendshape": "chubby"},
-                {"key": "butt_size", "label": "Butt Size", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "bipolar": ["Butt -", "Butt +"]},
-                {"key": "thighs", "label": "Thighs +", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Thigh +"},
-                {"key": "soft_tummy", "label": "Soft Tummy", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "blendshape": "Soft Tummy"},
-            ],
-            "colors": [
-                {"key": "skin_tone", "label": "Skin Tone", "type": "select", "osc_param": "Mats/Body/Skin/Tone", "osc_type": "int", "options": skin_opts},
-                {"key": "hair_color", "label": "Hair Color", "type": "select", "osc_param": "Mats/Body/Hair/Color", "osc_type": "int", "options": hair_opts},
-                {"key": "hair_hue", "label": "Hair Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Body/Hair/Hue", "osc_type": "float", "hue_meshes": hair_meshes},
-                {"key": "ear_color", "label": "Ear/Tail Color", "type": "select", "osc_param": "Mats/Body/Ear Color", "osc_type": "int", "options": ear_opts},
-                {"key": "eye_hue", "label": "Eye Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Body/Eye Color", "osc_type": "float", "hue_meshes": ["Body"], "hue_slots": [3]},
-                {"key": "clothes_hue", "label": "Clothes Hue", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "osc_param": "Mats/Hue Shift", "osc_type": "float", "hue_meshes": ["1 CROP SWEATER", "1 SWEATER", "1 CROP TOP", "1 BRA", "2 SHORTS", "2 PANTIES", "5 THIGH HIGHS", "6 BOOTS"]},
-            ],
-            "vrchat": [
-                {"key": "ear_idle", "label": "Ear Idle", "type": "toggle", "osc_param": "Idles/Ears", "osc_type": "bool"},
-                {"key": "tail_idle", "label": "Tail Idle", "type": "toggle", "osc_param": "Idles/Tail", "osc_type": "bool"},
-                {"key": "auto_blinks", "label": "Auto Blinks", "type": "toggle", "osc_param": "Extras/Idles/Blinks", "osc_type": "bool"},
-                {"key": "vrchat_face", "label": "Hand Gesture Face", "type": "select", "osc_param": "GestureLeft", "osc_type": "int", "options": [
-                    {"id": "auto", "label": "Auto (AI)", "osc_value": 0},
-                    {"id": "fist", "label": "Fist (Smirk)", "osc_value": 1},
-                    {"id": "open", "label": "Open (Happy)", "osc_value": 2},
-                    {"id": "point", "label": "Point (Surprise)", "osc_value": 3},
-                    {"id": "peace", "label": "Peace (Wink)", "osc_value": 4},
-                    {"id": "rock", "label": "Rock (Angry)", "osc_value": 5},
-                    {"id": "gun", "label": "Gun (Sad)", "osc_value": 6},
-                ]},
-            ],
+        "category_labels": {
+            "closet": "Closet",
+            "body": "Body",
+            "colors": "Colors",
+            "sps": "SPS / SFX",
+            "vrchat": "VRChat",
         },
+        "categories": categories,
     }
 
 
@@ -769,6 +1082,26 @@ if eye_l_name and head_name and eye_l_name in arm.pose.bones and head_name in ar
             ch.select_set(True)
         bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
 
+# Repair disconnected thumb bone chains (e.g. Sky FBX Thumb_L sibling of Thumb 01_L) without moving rest heads/tails
+bpy.context.view_layer.objects.active = arm
+bpy.ops.object.mode_set(mode="EDIT")
+eb = arm.data.edit_bones
+for side, prefix in (("L", "left"), ("R", "right")):
+    b_meta = eb.get(f"Thumb_{side}")
+    b_prox = eb.get(f"Thumb 01_{side}")
+    b_dist = eb.get(f"Thumb 03_{side}")
+    if b_meta and b_prox and b_prox.parent != b_meta:
+        b_prox.use_connect = False
+        b_prox.parent = b_meta
+    if b_prox and b_dist and b_dist.parent != b_prox:
+        b_dist.use_connect = False
+        b_dist.parent = b_prox
+    if b_meta and b_prox and b_dist:
+        cfg["human_bones"][f"{prefix}_thumb_metacarpal"] = f"Thumb_{side}"
+        cfg["human_bones"][f"{prefix}_thumb_proximal"] = f"Thumb 01_{side}"
+        cfg["human_bones"][f"{prefix}_thumb_distal"] = f"Thumb 03_{side}"
+bpy.ops.object.mode_set(mode="OBJECT")
+
 # Optional Scarlett Hotdog attachment on Nillie
 if cfg.get("hotdog_fbx") and os.path.exists(cfg["hotdog_fbx"]):
     before = set(bpy.data.objects)
@@ -788,6 +1121,59 @@ if cfg.get("hotdog_fbx") and os.path.exists(cfg["hotdog_fbx"]):
                     o.modifiers.remove(mod)
         elif o.type == "ARMATURE":
             bpy.data.objects.remove(o, do_unlink=True)
+
+# Optional Dorm Bed prop attachment on Nillie (parented to Armature root, NOT Hips)
+if cfg.get("bed_fbx") and os.path.exists(cfg["bed_fbx"]):
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.fbx(filepath=cfg["bed_fbx"])
+    added = [o for o in bpy.data.objects if o not in before]
+    bed_meshes = [o for o in added if o.type == "MESH"]
+    if bed_meshes:
+        bpy.ops.object.select_all(action="DESELECT")
+        for bm in bed_meshes:
+            bm.select_set(True)
+        bpy.context.view_layer.objects.active = bed_meshes[0]
+        if len(bed_meshes) > 1:
+            bpy.ops.object.join()
+        bed_obj = bpy.context.view_layer.objects.active
+        bed_obj.name = "9 DORM BED"
+        bpy.ops.object.select_all(action="DESELECT")
+        bed_obj.select_set(True)
+        bpy.context.view_layer.objects.active = bed_obj
+        bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+        verts = bed_obj.data.vertices
+        if verts:
+            xs = [v.co.x for v in verts]
+            ys = [v.co.y for v in verts]
+            zs = [v.co.z for v in verts]
+            min_x, max_x = min(xs), max(xs)
+            min_y, max_y = min(ys), max(ys)
+            min_z = min(zs)
+            s = 2.05 / max(max_x - min_x, max_y - min_y, 1e-4)
+            cx = 0.5 * (min_x + max_x)
+            cy = 0.5 * (min_y + max_y)
+            for v in verts:
+                v.co.x = (v.co.x - cx) * s
+                v.co.y = (v.co.y - cy) * s + 0.15
+                v.co.z = (v.co.z - min_z) * s
+            bed_obj.data.update()
+        bed_obj.location = (0.0, 0.0, 0.0)
+        bed_obj.scale = (1.0, 1.0, 1.0)
+        bed_obj.parent = arm
+        bed_obj.parent_type = "OBJECT"
+        for mod in list(bed_obj.modifiers):
+            if mod.type == "ARMATURE":
+                bed_obj.modifiers.remove(mod)
+    for o in added:
+        if o.type == "ARMATURE" and o.name in bpy.data.objects:
+            bpy.data.objects.remove(o, do_unlink=True)
+
+# Normalize uppercase CHUBBY on 1 TUBE TOP so runtime morph lookups match
+tube = bpy.data.objects.get("1 TUBE TOP")
+if tube and tube.data.shape_keys:
+    kb = tube.data.shape_keys.key_blocks.get("CHUBBY")
+    if kb and "chubby" not in tube.data.shape_keys.key_blocks:
+        kb.name = "chubby"
 
 # Keep all meshes visible at export time so runtime wardrobe toggles work
 for o in bpy.data.objects:
@@ -857,6 +1243,168 @@ if body and body.data.shape_keys:
             body.active_shape_key_index = idx
             bpy.ops.object.shape_key_remove(all=False)
     print(f"Body shape keys kept: {len(body.data.shape_keys.key_blocks)}")
+
+# Transfer missing body-sculpt shape keys to wearable meshes via KDTree with slight outward clearance
+if body and body.data.shape_keys:
+    from mathutils import Vector
+    from mathutils.kdtree import KDTree
+
+    SCULPT_KEYS = ["Boobs+", "Boobs -", "FLAT CHEST", "chubby", "Butt +", "Butt -", "Thigh +", "Soft Tummy"]
+    SKIP_TRANSFER = {
+        "Body", "5 EYEPATCH", "5 GLASSES THICK", "5 HEAD BOW",
+        "5 MAID CAP", "5 SLEEPING MASK", "5 SHADOW", "5 HEADPHONES",
+        "5 CHOKER", "5 COLLAR", "8 HOTDOG", "9 DORM BED",
+    }
+    bkbs = body.data.shape_keys.key_blocks
+    b_basis = bkbs[0]
+    b_mw = body.matrix_world
+    b_n = len(b_basis.data)
+    kd = KDTree(b_n)
+    b_world_basis = [b_mw @ b_basis.data[i].co for i in range(b_n)]
+    for i, co in enumerate(b_world_basis):
+        kd.insert(co, i)
+    kd.balance()
+
+    sculpt_deltas = {}
+    for sk_name in SCULPT_KEYS:
+        kb = bkbs.get(sk_name)
+        if not kb:
+            continue
+        deltas = []
+        for i in range(b_n):
+            d = (b_mw @ kb.data[i].co) - b_world_basis[i]
+            deltas.append(d)
+        sculpt_deltas[sk_name] = deltas
+
+    transferred_count = 0
+    for obj in bpy.data.objects:
+        if obj.type != "MESH":
+            continue
+        if obj.name in SKIP_TRANSFER or obj.name.startswith("4 ") or obj.name.startswith("7 "):
+            continue
+        me = obj.data
+        if not me.vertices:
+            continue
+        g_mw = obj.matrix_world
+        g_mw_inv = g_mw.inverted_safe()
+        g_nmat = g_mw.to_3x3()
+        g_n = len(me.vertices)
+        nearest_idx = [kd.find(g_mw @ me.vertices[i].co)[1] for i in range(g_n)]
+        world_normals = [(g_nmat @ me.vertices[i].normal).normalized() for i in range(g_n)]
+
+        existing = set(me.shape_keys.key_blocks.keys()) if me.shape_keys else set()
+        for sk_name, b_deltas in sculpt_deltas.items():
+            if sk_name in existing:
+                continue
+            max_d = 0.0
+            for idx in nearest_idx:
+                ln = b_deltas[idx].length
+                if ln > max_d:
+                    max_d = ln
+            if max_d <= 0.0002:
+                continue
+            if not me.shape_keys:
+                obj.shape_key_add(name="Basis", from_mix=False)
+            new_kb = obj.shape_key_add(name=sk_name, from_mix=False)
+            basis_pts = me.shape_keys.key_blocks[0].data
+            for i in range(g_n):
+                d = b_deltas[nearest_idx[i]]
+                if d.length > 0.0002:
+                    w_pos = (g_mw @ basis_pts[i].co) + d + (world_normals[i] * 0.0012)
+                    new_kb.data[i].co = g_mw_inv @ w_pos
+                else:
+                    new_kb.data[i].co = basis_pts[i].co
+            transferred_count += 1
+    print(f"Transferred sculpt shape keys to wearables: {transferred_count}")
+
+    # Lift pure nail vertices +0.55 mm along outward normal so fingertip skin never pokes through nail plates
+    body_me = body.data
+    b_mw = body.matrix_world
+    b_nmat = b_mw.to_3x3()
+    b_lmat = b_mw.inverted_safe().to_3x3()
+    slot_verts = {}
+    for poly in body_me.polygons:
+        s_set = slot_verts.setdefault(poly.material_index, set())
+        for vi in poly.vertices:
+            s_set.add(vi)
+    nail_slots = set()
+    nail_verts_all = set()
+    for si, vset in slot_verts.items():
+        if 100 <= len(vset) <= 2500:
+            min_abs_x = min(abs((b_mw @ body_me.vertices[vi].co).x) for vi in vset)
+            if min_abs_x > 0.40:
+                nail_slots.add(si)
+                nail_verts_all |= vset
+    non_nail_verts = set()
+    for si, vset in slot_verts.items():
+        if si not in nail_slots:
+            non_nail_verts |= vset
+    pure_nail_verts = nail_verts_all - non_nail_verts
+    if pure_nail_verts and non_nail_verts:
+        kbs_all = body_me.shape_keys.key_blocks if body_me.shape_keys else []
+        nail_kd = KDTree(len(non_nail_verts))
+        for skin_vi in non_nail_verts:
+            nail_kd.insert(b_mw @ body_me.vertices[skin_vi].co, skin_vi)
+        nail_kd.balance()
+        for vi in pure_nail_verts:
+            skin_vi = nail_kd.find(b_mw @ body_me.vertices[vi].co)[1]
+            skin_wn = (b_nmat @ body_me.vertices[skin_vi].normal).normalized()
+            d_local = b_lmat @ (skin_wn * 0.00055)
+            body_me.vertices[vi].co = body_me.vertices[vi].co + d_local
+            for kb in kbs_all:
+                kb.data[vi].co = kb.data[vi].co + d_local
+        body_me.update()
+    print(f"Lifted pure nail vertices: {len(pure_nail_verts)} (slots={sorted(nail_slots)})")
+
+    # Add 7 procedural inward-normal _Shrink_* shape keys on Body for tight clothing joints
+    b_basis = body_me.shape_keys.key_blocks[0]
+    ys = [(b_mw @ v.co).z for v in body_me.vertices]
+    min_z, max_z = (min(ys), max(ys)) if ys else (0.0, 1.5)
+    span_z = max(0.5, max_z - min_z)
+    shrink_offset = -0.0032
+    vg_map = {vg.name.lower(): vg.index for vg in body.vertex_groups}
+
+    def vg_weight(vi, tokens):
+        w = 0.0
+        for g in body_me.vertices[vi].groups:
+            for nm, idx in vg_map.items():
+                if g.group == idx and any(t in nm for t in tokens):
+                    if g.weight > w:
+                        w = g.weight
+        return w
+
+    HAND_EXCLUDE_TOKENS = ["wrist", "hand", "thumb", "index", "middle", "ring", "little", "pinky", "finger", "head", "neck"]
+    regions = {
+        "_Shrink_Torso": (["spine", "chest", "torso"], lambda p: 1.0 if (0.56 <= p[0] <= 0.80 and abs(p[1]) < 0.16) else 0.0),
+        "_Shrink_Pelvis": (["hips", "pelvis", "butt"], lambda p: 1.0 if (0.44 <= p[0] <= 0.57 and abs(p[1]) < 0.22) else 0.0),
+        "_Shrink_UpperArms": (["upperarm", "upper_arm", "arm_l", "arm_r", "arm.l", "arm.r"], lambda p: 1.0 if (0.64 <= p[0] <= 0.82 and 0.16 <= abs(p[1]) <= 0.36) else 0.0),
+        "_Shrink_Forearms": (["lowerarm", "lower_arm", "forearm", "elbow"], lambda p: 1.0 if (0.58 <= p[0] <= 0.82 and 0.34 <= abs(p[1]) <= 0.49) else 0.0),
+        "_Shrink_Thighs": (["upperleg", "upper_leg", "thigh"], lambda p: 1.0 if (0.28 <= p[0] <= 0.47 and abs(p[1]) < 0.22) else 0.0),
+        "_Shrink_Calves": (["lowerleg", "lower_leg", "calf", "knee", "shin"], lambda p: 1.0 if (0.09 <= p[0] <= 0.30 and abs(p[1]) < 0.22) else 0.0),
+        "_Shrink_Feet": (["foot", "toe", "ankle"], lambda p: 1.0 if (p[0] <= 0.10 and abs(p[1]) < 0.22) else 0.0),
+    }
+    b_mw_inv = b_mw.inverted_safe()
+    for sk_name, (tokens, fallback) in regions.items():
+        if body_me.shape_keys.key_blocks.get(sk_name):
+            continue
+        skb = body.shape_key_add(name=sk_name, from_mix=False)
+        is_arm_shrink = sk_name in ("_Shrink_UpperArms", "_Shrink_Forearms")
+        for i in range(len(body_me.vertices)):
+            if is_arm_shrink and (i in pure_nail_verts or vg_weight(i, HAND_EXCLUDE_TOKENS) > 0.05):
+                skb.data[i].co = b_basis.data[i].co
+                continue
+            w = vg_weight(i, tokens)
+            if w <= 0.05:
+                wco = b_mw @ b_basis.data[i].co
+                rel_z = (wco.z - min_z) / span_z
+                w = fallback((rel_z, wco.x))
+            if w > 0.05:
+                wn = (b_nmat @ body_me.vertices[i].normal).normalized()
+                wco = (b_mw @ b_basis.data[i].co) + wn * (shrink_offset * min(1.0, w))
+                skb.data[i].co = b_mw_inv @ wco
+            else:
+                skb.data[i].co = b_basis.data[i].co
+    print(f"Added procedural shrink shape keys: {len(regions)}")
 
 # Apply baked textures & alpha modes per material slot
 img_cache = {}
@@ -1050,6 +1598,24 @@ def build_slot_textures(
             add_mat(m, 0, "Assets/NILLIE/Hair Colors/Black/2.mat", alpha="CLIP")
         add_mat("1 BAGGY TOP", 0, "Assets/NILLIE/clothes/comfy set/1 1.mat")
         add_mat("2 SHORTS", 0, "Assets/NILLIE/clothes/comfy set/1 1.mat")
+        # Scarlett Hotdog V4 default Light skin texture
+        hotdog_tex = bake_texture(
+            ext_root,
+            tex_out_dir,
+            "Assets/Scarlett Hotdog Dick V4/Dependencies/Textures/Scarlett PP New Textures/Scarlett Hotdog PP Light New.png",
+            None,
+        )
+        if hotdog_tex:
+            overrides["8 HOTDOG:0"] = {"file": hotdog_tex, "alpha": "OPAQUE", "color": [1.0, 1.0, 1.0, 1.0]}
+        # Dorm Bed default Pink textures (slots 0=bed, 1=emission, 2=wood)
+        for slot_idx, trel in (
+            (0, "Assets/Dorm Bed/Materials/Textures/All Pink.jpg"),
+            (1, "Assets/Dorm Bed/Materials/Textures/Pink Emission.jpg"),
+            (2, "Assets/Dorm Bed/Materials/Textures/360_F_166544573_4XQicLyGnsCvKZi2KifqFqPpu73DYLPT.jpg"),
+        ):
+            bt = bake_texture(ext_root, tex_out_dir, trel, None)
+            if bt:
+                overrides[f"9 DORM BED:{slot_idx}"] = {"file": bt, "alpha": "OPAQUE", "color": [1.0, 1.0, 1.0, 1.0]}
         # Clear glass lenses
         overrides["5 GLASSES THICK:0"] = {"file": None, "alpha": "BLEND", "color": [0.85, 0.92, 1.0, 0.22]}
     elif avatar_id == "sky":
@@ -1059,6 +1625,7 @@ def build_slot_textures(
         overrides["Body:1"] = {"file": None, "alpha": "BLEND", "color": [1.0, 1.0, 1.0, 0.0]}
         if "Body:2" not in overrides or not overrides["Body:2"].get("file"):
             overrides["Body:2"] = {"file": None, "alpha": "OPAQUE", "color": [0.05, 0.05, 0.06, 1.0]}
+        overrides["Body:5"] = {"file": None, "alpha": "OPAQUE", "color": [0.96, 0.82, 0.86, 1.0]}
 
     return overrides
 
@@ -1151,10 +1718,21 @@ def process_avatar(avatar_id: str) -> None:
     hotdog_fbx = ext_root / "Assets/Scarlett Hotdog Dick V4/Dependencies/FBX/Scarlett PP V10.fbx"
     has_hotdog = avatar_id == "nillie" and hotdog_fbx.exists()
 
+    bed_fbx = None
+    if avatar_id == "nillie" and (ext_root / "Assets/Dorm Bed").exists():
+        fbxs = sorted((ext_root / "Assets/Dorm Bed").rglob("*.fbx"))
+        if fbxs:
+            bed_fbx = fbxs[0]
+    has_bed = bed_fbx is not None
+
+    sfx_buttons = extract_sps_sfx(ext_root, out_dir)
+    if sfx_buttons:
+        print(f"[{avatar_id}] Extracted {len(sfx_buttons)} Wholesome SPS SFX clips")
+
     if avatar_id == "nillie":
-        manifest = build_nillie_manifest(ext_root, tex_dir, guid_to_path, has_hotdog)
+        manifest = build_nillie_manifest(ext_root, tex_dir, guid_to_path, has_hotdog, has_bed=has_bed, sfx_buttons=sfx_buttons)
     else:
-        manifest = build_sky_manifest(ext_root, tex_dir, guid_to_path)
+        manifest = build_sky_manifest(ext_root, tex_dir, guid_to_path, sfx_buttons=sfx_buttons)
 
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
@@ -1166,6 +1744,7 @@ def process_avatar(avatar_id: str) -> None:
             "creator": spec["creator"],
             "fbx_path": str(fbx_path),
             "hotdog_fbx": str(hotdog_fbx) if has_hotdog else None,
+            "bed_fbx": str(bed_fbx) if has_bed else None,
             "tex_dir": str(tex_dir),
             "out_vrm": str(out_vrm),
             "human_bones": human_bones,
@@ -1189,7 +1768,7 @@ def process_avatar(avatar_id: str) -> None:
         print(res.stderr[-2000:], file=sys.stderr)
         raise RuntimeError(f"Blender export failed for {avatar_id}")
     for line in res.stdout.splitlines():
-        if any(k in line for k in ("Body shape keys kept:", "Export result:")):
+        if any(k in line for k in ("Body shape keys kept:", "Transferred sculpt shape keys", "Added procedural shrink", "Export result:")):
             print(f"[{avatar_id}] {line}")
     patch_vrm_glb_materials(out_vrm, slot_textures)
 
