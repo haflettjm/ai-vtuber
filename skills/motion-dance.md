@@ -1,20 +1,23 @@
 ---
 name: motion-dance
 kind: motion
-description: Dances, sways, grooves or bounces to music
-examples: dances to the music | a little dance | does a silly happy dance | sways side to side to the beat | grooves with loose shoulders | shimmies and bounces | hips swing left then right, arms swing loose, head nods on the beat | body rolls with the rhythm, hands up in the air | a slow sway with closed eyes
+description: Dances, sways, grooves, bounces, or performs street/TikTok choreography
+examples: dances to the music | a little dance | does a silly happy dance | sways side to side to the beat | grooves with loose shoulders | shimmies and bounces | hips swing left then right, arms swing loose, head nods on the beat | body rolls with the rhythm, hands up in the air | a slow sway with closed eyes | do the dougie dance | teach me how to dougie | hit a hip hop swagger dance | a 20 second full dance routine | tiktok dance choreography
 ---
-- The hips lead every beat, the chest answers, hands and head come last. Alternate hp 7 and hp -7.
-- Beats are 0.7 seconds apart, as her hips need that long from side to side, with 6 to 8 poses. For a slow sway take slow, 1.2 seconds apart, 3 or 4 poses, eyes shut.
-- Change only one hand on each beat. Both arms flying on every beat looks frantic; from low to up takes a full second.
-- Bounce with hp up -4 on every other beat. Keep the feet flat or use tip: a step to the side takes 0.8 seconds and breaks the beat.
-- Lean to 0 0 5 against the hips and hd 0 0 8 with them. End on a pose, not in the middle of a swing.
+- Hips lead every beat, chest answers, hands and head come last. Alternate hp 8 to 14 and hp -8 to -14 with knee bends (hp y -6 to -16).
+- Full routines run 14 to 22s with 16 to 26 poses in 4 parts: intro groove, left/right signature motif, drop or tn 360 switch-up, and finisher pose.
+- Dougie: ll wide rl wide, double-bounce left (hp 10 -6 2 then hp 14 -14 4) with lh head then lh nape slick-back, repeat right with rh head then rh nape.
+- Beats are 0.55 to 0.8s apart. Keep feet flat or wide unless stepping once; lean to 0 0 6 against hips and hd 0 0 8 with them.
 
-Grooves to a song she loves:
-5.4 happy easy
-0.8 hp 7 0 0 lh 24 -20 22 rh 20 -30 20 hd 0 0 8 fc grin
-1.5 hp -7 -4 0 to 4 0 5 hd 0 0 -8
-2.2 hp 7 0 0 rh 20 8 24 to 0 0 -5 hd 0 0 8 fc shut smile
-2.9 hp -7 -4 0 to 4 0 5 hd 4 0 -8
-3.6 hp 7 0 0 lh 22 8 24 to 0 0 -5 hd 0 0 8
-4.5 hp -6 0 0 lh waist rh head hd 0 -8 -10 fc grin
+Multi-part Dougie swagger routine:
+10.5 happy easy
+0.8 ll wide rl wide hp 8 -6 2 lh chest rh out hd 0 0 8 fc grin
+1.5 hp 12 -14 4 to 10 -10 14 lh head rh waist hd 6 -10 10 fc smirk brow
+2.2 hp 9 -8 2 to 6 -6 10 lh nape rh out
+3.0 hp -10 -6 2 to 6 8 -10 lh out rh chest hd 0 0 -8
+3.7 hp -14 -14 4 to 10 10 -14 lh waist rh head hd 6 10 -10 fc wink
+4.4 hp -9 -8 2 to 6 6 -10 rh nape lh out
+5.4 hp 0 -22 -8 to 18 0 0 lh up rh up fc grin
+6.6 tn 360 lh out rh out
+8.2 hp 11 -6 2 to 6 -8 10 lh waist rh chin fc smirk brow
+9.3 hp 8 0 0 rl toe rh cheek rf peace fc wink

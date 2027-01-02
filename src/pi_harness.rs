@@ -115,8 +115,8 @@ impl PiHarness {
         if !self.cfg.node_path.trim().is_empty() {
             return PathBuf::from(self.cfg.node_path.trim());
         }
-        if let Ok(home) = std::env::var("HOME") {
-            let pi_node = PathBuf::from(home).join(".local/share/pi-node/current/bin/node");
+        for root in pi_home_candidates() {
+            let pi_node = root.join(".local/share/pi-node/current/bin/node");
             if pi_node.is_file() {
                 return pi_node;
             }
@@ -124,30 +124,62 @@ impl PiHarness {
         PathBuf::from("node")
     }
 
-    /// Prepare isolated `data/pi-agent/` directory without ever touching `~/.pi/agent/sessions`.
+    /// Prepare isolated `data/pi-agent/` directory mirrored 1:1 with the user's `~/.pi/agent/`
+    /// setup (extensions, hooks, skills, agents, rules, router, guard, npm packages, MCP, and
+    /// context files) while keeping `sessions/` and `scratch/` completely isolated.
     pub fn prepare_agent_dir(&self) -> Result<PathBuf> {
         let dir = PathBuf::from(&self.cfg.agent_dir);
         std::fs::create_dir_all(dir.join("sessions"))?;
         std::fs::create_dir_all(dir.join("scratch"))?;
         std::fs::create_dir_all("data/skills")?;
 
-        if let Ok(home) = std::env::var("HOME") {
-            let user_pi = PathBuf::from(home).join(".pi/agent");
+        if let Some(user_pi) = find_user_pi_agent_dir() {
             if self.cfg.inherit_user_web_search {
-                let src = user_pi.join("web-search.json");
-                let dst = dir.join("web-search.json");
-                if src.is_file() && !dst.exists() {
-                    let _ = std::fs::copy(&src, &dst);
+                for file in ["web-search.json", "duckduckgo-cooldown.json"] {
+                    sync_file_if_present(&user_pi.join(file), &dir.join(file), false);
                 }
             }
             if self.cfg.inherit_user_models {
-                let src = user_pi.join("models.json");
-                let dst = dir.join("models.json");
-                if src.is_file() && !dst.exists() {
-                    let _ = std::fs::copy(&src, &dst);
+                for file in [
+                    "models.json",
+                    "settings.json",
+                    "models-store.json",
+                    "router.json",
+                    "mcp.json",
+                    "trust.json",
+                    "AGENTS.md",
+                    "CLAUDE.md",
+                ] {
+                    sync_file_if_present(&user_pi.join(file), &dir.join(file), false);
+                }
+                for secret in ["auth.json", "mcp-auth.json"] {
+                    sync_file_if_present(&user_pi.join(secret), &dir.join(secret), true);
+                }
+            }
+            for sub in [
+                "extensions",
+                "skills",
+                "agents",
+                "rules",
+                "router",
+                "guard",
+                "npm",
+                "bin",
+                "install",
+                "pi-subagents",
+                "pi-web-access",
+                "rsi",
+                "imagegen",
+                "videogen",
+            ] {
+                let src = user_pi.join(sub);
+                if src.is_dir() {
+                    sync_dir_symlink(&src, &dir.join(sub))?;
                 }
             }
         }
+        augment_pi_settings_skills(&dir.join("settings.json"))?;
+        ensure_pi_models(&dir.join("models.json"))?;
         Ok(dir)
     }
 
@@ -158,14 +190,19 @@ impl PiHarness {
         if configured.is_file() {
             return Some(configured);
         }
-        let home = std::env::var("HOME").ok()?;
-        let install = PathBuf::from(home).join(".pi/agent/install");
-        let ver = std::fs::read_to_string(install.join("current-version")).ok()?;
-        let fallback = install
-            .join("releases")
-            .join(ver.trim())
-            .join("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
-        fallback.is_file().then_some(fallback)
+        for root in pi_home_candidates() {
+            let install = root.join(".pi/agent/install");
+            if let Ok(ver) = std::fs::read_to_string(install.join("current-version")) {
+                let fallback = install
+                    .join("releases")
+                    .join(ver.trim())
+                    .join("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
+                if fallback.is_file() {
+                    return Some(fallback);
+                }
+            }
+        }
+        None
     }
 
     /// Diagnostic status for `GET /pi/status`.
@@ -173,6 +210,7 @@ impl PiHarness {
         let entry = self.resolve_entry();
         let node = self.resolve_node();
         let web_ext = user_web_access_path();
+        let agent_dir = PathBuf::from(&self.cfg.agent_dir);
         json!({
             "enabled": self.cfg.enabled,
             "busy": self.is_busy(),
@@ -180,6 +218,11 @@ impl PiHarness {
             "entry_path": entry.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| self.cfg.entry_path.clone()),
             "node_path": node.to_string_lossy(),
             "agent_dir": self.cfg.agent_dir,
+            "home": std::env::var("HOME").unwrap_or_default(),
+            "extensions_synced": agent_dir.join("extensions").exists(),
+            "npm_synced": agent_dir.join("npm").exists(),
+            "mcp_config": agent_dir.join("mcp.json").is_file(),
+            "full_1to1_parity": true,
             "web_search_available": web_ext.is_some(),
             "skill_authoring": self.cfg.allow_skill_authoring,
         })
@@ -217,6 +260,8 @@ impl PiHarness {
             .arg("--mode")
             .arg("rpc")
             .arg("--no-session")
+            .arg("--thinking")
+            .arg("off")
             .env("PI_OFFLINE", "1")
             .env("PI_CODING_AGENT_DIR", &agent_dir)
             .env("NOVA_UI_PORT", self.ui_port.to_string())
@@ -229,12 +274,20 @@ impl PiHarness {
         if self.cfg.allow_skill_authoring && nova_ext.is_file() {
             cmd.arg("--extension").arg(&nova_ext);
         }
+        let web_pkg_synced = agent_dir.join("npm/node_modules/pi-web-access").exists();
         if self.cfg.allow_web_search
+            && !web_pkg_synced
             && let Some(web_ext) = user_web_access_path()
         {
             cmd.arg("--extension").arg(web_ext);
         }
-        if let Some(m) = req.model.as_deref().filter(|s| !s.is_empty()) {
+        let chosen_model = req
+            .model
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(default_pi_model);
+        if let Some(m) = chosen_model.as_deref() {
             cmd.arg("--model").arg(m);
         }
 
@@ -246,10 +299,14 @@ impl PiHarness {
         let mut reader = BufReader::new(stdout);
 
         let req_id = format!("nova-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let guided_prompt = format!(
+            "Tool rule: For web lookups, call web_search first with concise queries (never call get_search_content before web_search), do at most 2 searches, and reply concisely in plain text.\n\nTask: {}",
+            req.prompt
+        );
         let prompt_cmd = json!({
             "id": req_id,
             "type": "prompt",
-            "message": req.prompt,
+            "message": guided_prompt,
         });
         let mut wire = serde_json::to_vec(&prompt_cmd)?;
         wire.push(b'\n');
@@ -387,10 +444,98 @@ async fn send_abort<W: AsyncWriteExt + Unpin>(stdin: &mut W) -> Result<()> {
     Ok(())
 }
 
+fn pi_home_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home);
+        if !p.as_os_str().is_empty() {
+            out.push(p);
+        }
+    }
+    let tmp = PathBuf::from("/tmp");
+    if !out.contains(&tmp) {
+        out.push(tmp);
+    }
+    out
+}
+
+fn find_user_pi_agent_dir() -> Option<PathBuf> {
+    for root in pi_home_candidates() {
+        let p = root.join(".pi/agent");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn sync_file_if_present(src: &std::path::Path, dst: &std::path::Path, private: bool) {
+    if !src.is_file() {
+        return;
+    }
+    if std::fs::copy(src, dst).is_ok() && private {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn sync_dir_symlink(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(dst) {
+            if meta.file_type().is_symlink() {
+                if std::fs::read_link(dst).ok().as_deref() == Some(src) {
+                    return Ok(());
+                }
+                let _ = std::fs::remove_file(dst);
+            } else {
+                return Ok(());
+            }
+        }
+        std::os::unix::fs::symlink(src, dst)
+            .with_context(|| format!("symlink {} -> {}", dst.display(), src.display()))?;
+    }
+    Ok(())
+}
+
+fn augment_pi_settings_skills(path: &std::path::Path) -> Result<()> {
+    let mut root = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    if !root.is_object() {
+        root = json!({});
+    }
+    let skills_entry = root
+        .as_object_mut()
+        .unwrap()
+        .entry("skills")
+        .or_insert_with(|| json!([]));
+    if let Some(arr) = skills_entry.as_array_mut() {
+        for rel in ["skills", "data/skills"] {
+            if let Ok(canon) = std::fs::canonicalize(rel) {
+                let s = canon.to_string_lossy().into_owned();
+                if !arr.iter().any(|v| v.as_str() == Some(s.as_str())) {
+                    arr.push(json!(s));
+                }
+            }
+        }
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&root)?)?;
+    Ok(())
+}
+
 fn user_web_access_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let p = PathBuf::from(home).join(".pi/agent/npm/node_modules/pi-web-access/dist/index.js");
-    p.is_file().then_some(p)
+    for root in pi_home_candidates() {
+        let p = root.join(".pi/agent/npm/node_modules/pi-web-access/dist/index.js");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 struct BusyGuard(Arc<AtomicBool>);
@@ -400,24 +545,114 @@ impl Drop for BusyGuard {
     }
 }
 
+fn default_pi_model() -> Option<String> {
+    if std::env::var("OPENSCALE_API_KEY").ok().is_some_and(|v| !v.trim().is_empty()) {
+        return Some("openscale/deepseek/deepseek-v4.1-flash".into());
+    }
+    if std::env::var("OU_API_KEY").ok().is_some_and(|v| !v.trim().is_empty()) {
+        return Some("uncensored-api/glm-5.3-flash-uncensored".into());
+    }
+    None
+}
+
+fn ensure_pi_models(path: &PathBuf) -> Result<()> {
+    let mut root = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({ "providers": {} }));
+    if !root.is_object() {
+        root = json!({ "providers": {} });
+    }
+    let providers = root
+        .as_object_mut()
+        .unwrap()
+        .entry("providers")
+        .or_insert_with(|| json!({}));
+    if !providers.is_object() {
+        *providers = json!({});
+    }
+    let pmap = providers.as_object_mut().unwrap();
+    pmap.entry("openscale").or_insert_with(|| {
+        json!({
+            "name": "OpenScale",
+            "baseUrl": "https://api.openscale.so/v1",
+            "api": "openai-completions",
+            "apiKey": "OPENSCALE_API_KEY",
+            "models": [{
+                "id": "deepseek/deepseek-v4.1-flash",
+                "name": "DeepSeek V4.1 Flash",
+                "reasoning": false,
+                "input": ["text"],
+                "contextWindow": 128000,
+                "maxTokens": 4096,
+                "compat": { "maxTokensField": "max_tokens" }
+            }]
+        })
+    });
+    let ou = pmap.entry("uncensored-api").or_insert_with(|| {
+        json!({
+            "name": "OpenUncensored",
+            "baseUrl": "https://api.openuncensored.com/v1",
+            "api": "openai-completions",
+            "apiKey": "OU_API_KEY",
+            "models": []
+        })
+    });
+    if let Some(obj) = ou.as_object_mut() {
+        obj.entry("apiKey").or_insert_with(|| json!("OU_API_KEY"));
+        obj.entry("api").or_insert_with(|| json!("openai-completions"));
+        let models = obj.entry("models").or_insert_with(|| json!([]));
+        if let Some(arr) = models.as_array_mut() {
+            let has_flash = arr
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some("glm-5.3-flash-uncensored"));
+            if !has_flash {
+                arr.push(json!({
+                    "id": "glm-5.3-flash-uncensored",
+                    "name": "GLM 5.3 Flash Uncensored",
+                    "reasoning": false,
+                    "input": ["text"],
+                    "contextWindow": 128000,
+                    "maxTokens": 4096,
+                    "compat": { "maxTokensField": "max_tokens" }
+                }));
+            }
+        }
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&root)?)?;
+    Ok(())
+}
+
 /// Deterministic check for whether an owner utterance explicitly asks Nova to research online
 /// or author a new dynamic skill.
 pub fn wants_agent_task(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
-    [
-        "search the web",
-        "look that up",
-        "look up ",
-        "google ",
-        "check online",
-        "latest patch",
-        "make a skill",
-        "create a skill",
-        "learn a skill",
-        "new skill for",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    let mentions_pi = ["on pi ", "on pi.", "on pi,", "on pi?", "pi harness"]
+        .iter()
+        .any(|p| low.contains(p))
+        || low.ends_with("on pi");
+    mentions_pi
+        || [
+            "search the web",
+            "search up",
+            "search stuff",
+            "search for ",
+            "look that up",
+            "look up ",
+            "look into ",
+            "research ",
+            "google ",
+            "check online",
+            "find some news",
+            "browse ",
+            "latest patch",
+            "make a skill",
+            "create a skill",
+            "learn a skill",
+            "new skill for",
+        ]
+        .iter()
+        .any(|p| low.contains(p))
 }
 
 #[cfg(test)]

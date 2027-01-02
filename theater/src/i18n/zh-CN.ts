@@ -66,6 +66,11 @@ export const zhCN = {
       dark: '极夜线稿',
       transparent: '透明背景',
       beach3d: '阳光海滩',
+      bowroom: '蝴蝶结房间',
+      streameroffice: '主播工作室',
+      afterhours: '深夜休息室',
+      neonarcade: '霓虹街机厅',
+      moongarden: '月光花园',
       void: '纯粹虚空',
     },
     switchOutfit: {

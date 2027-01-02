@@ -90,8 +90,15 @@ impl Evolver {
                 turns, scores, others: out.edits.clone(), spent: opts.spent.lock().unwrap().since(&before), clips: vec![], learned_from: rule.evidence(),
             };
             self.store.stage(&p)?;
-            out.note = "Emotes: a rule from what you said about her gestures and faces waits for you.".into();
-            out.staged = Some(p.id);
+            if self.cfg.auto_apply {
+                let p = self.store.approve(&p.id)?;
+                if let Err(e) = self.lessons.note_outcome(&p).await { eprintln!("The lesson was not updated: {e:#}"); }
+                out.note = "Emotes: applied a rule from what you said (you can undo it on /learning).".into();
+                out.staged = Some(p.id);
+            } else {
+                out.note = "Emotes: a rule from what you said about her gestures and faces waits for you.".into();
+                out.staged = Some(p.id);
+            }
             return Ok(out);
         }
         out.note = if out.edits.is_empty() { "Emotes: nothing new to change.".into() } else { format!("Emotes: no rule was good enough. {}", out.edits.join(" ")) };
@@ -180,9 +187,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rule_that_works_waits_for_the_owner_even_with_auto_apply() {
+    async fn a_rule_that_works_is_applied_when_auto_apply_is_on_and_stays_undoable() {
         let mut r = room(speaker("{gesture:dance} Ducks are tiny landlords."), helper(json!([]))).await;
-        r.evolver.cfg.auto_apply = true;
+        r.evolver.cfg.auto_apply = false;
         let f = [finding("gesture:dance", true), finding("gesture:shrug", false)];
         let out = improve(&r.evolver, &f).await;
         let p = r.evolver.store.load(out.staged.as_deref().expect(&out.note)).unwrap();
@@ -197,6 +204,14 @@ mod tests {
         r.evolver.store.undo(&p.id).unwrap();
         assert_eq!(own(), before);
         assert!(improve(&r.evolver, &f).await.staged.is_none(), "one that was taken back does not come again");
+
+        let mut r2 = room(speaker("{gesture:dance} Ducks are tiny landlords."), helper(json!([]))).await;
+        r2.evolver.cfg.auto_apply = true;
+        let out2 = improve(&r2.evolver, &f).await;
+        let p2 = r2.evolver.store.load(out2.staged.as_deref().expect(&out2.note)).unwrap();
+        assert_eq!(p2.state, State::Approved);
+        assert!(r2.evolver.store.skills.files()[FILE].contains("Joking around"));
+        r2.evolver.store.undo(&p2.id).unwrap();
     }
 
     #[tokio::test]

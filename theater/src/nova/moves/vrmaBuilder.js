@@ -30,16 +30,27 @@ export const SKELETON = {
   rightFoot: ['rightLowerLeg', [0, -0.42, 0]],
   rightToes: ['rightFoot', [0, -0.05, 0.1]],
 };
-// Fingers are not asked from the model. They get a relaxed hand.
+// Thumbs and fingers get anatomical rest poses when not specified by the move.
+const THUMB = [['Metacarpal', [0.028, -0.012, 0.032]], ['Proximal', [0.034, 0, 0.022]], ['Distal', [0.026, 0, 0.016]]];
+const THUMB_CURL = { Metacarpal: [-3.5, 7, -6], Proximal: [-2, 5, -7], Distal: [0, 2.5, -4.5] };
 const FINGER_LENGTH = { Proximal: 0.09, Intermediate: 0.035, Distal: 0.025 };
 const FINGER_CURL = { Proximal: 14, Intermediate: 17, Distal: 10 };
+const FINGER_SCALE = { Index: 0.82, Middle: 0.95, Ring: 1.08, Little: 1.22 };
+const FINGER_SPLAY = { Index: 2, Middle: 0.5, Ring: -1.5, Little: -3.5 };
 const FINGERS = { Index: 0.025, Middle: 0.008, Ring: -0.008, Little: -0.024 };
 for (const side of ['left', 'right']) {
+  const sign = side === 'left' ? 1 : -1;
+  let thumbParent = `${side}Hand`;
+  for (const [part, [x, y, z]] of THUMB) {
+    const name = `${side}Thumb${part}`;
+    SKELETON[name] = [thumbParent, [sign * x, y, z]];
+    thumbParent = name;
+  }
   for (const [finger, z] of Object.entries(FINGERS)) {
     let parent = `${side}Hand`;
     for (const [part, length] of Object.entries(FINGER_LENGTH)) {
       const name = `${side}${finger}${part}`;
-      SKELETON[name] = [parent, [(side === 'left' ? 1 : -1) * length, 0, part === 'Proximal' ? z : 0]];
+      SKELETON[name] = [parent, [sign * length, 0, part === 'Proximal' ? z : 0]];
       parent = name;
     }
   }
@@ -76,9 +87,15 @@ export function buildVRMA(spec) {
       const keys = arm.map(k => ({ t: k.t, r: [0, 0, sign * Math.min(14, Math.max(0, sign * k.r[2] - 55) * 0.4)] }));
       if (keys.some(k => k.r[2] !== 0)) tracks[`${side}Shoulder`] = keys;
     }
+    for (const [part, [x, y, z]] of Object.entries(THUMB_CURL)) {
+      const r = [x, sign * y, sign * z];
+      tracks[`${side}Thumb${part}`] ??= [{ t: 0, r }, { t: length, r }];
+    }
     for (const finger of Object.keys(FINGERS)) {
+      const scale = FINGER_SCALE[finger];
       for (const [part, deg] of Object.entries(FINGER_CURL)) {
-        const r = [0, 0, -sign * deg];
+        const y = part === 'Proximal' ? sign * FINGER_SPLAY[finger] : 0;
+        const r = [0, y, -sign * deg * scale];
         tracks[`${side}${finger}${part}`] ??= [{ t: 0, r }, { t: length, r }];
       }
     }

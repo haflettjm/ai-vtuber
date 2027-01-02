@@ -42,10 +42,13 @@ import { langFromSystemPrompt } from '@/llm/prompts';
 // ── 抽离子系统导入 ──
 import { LineworkWorld } from './scene/lineworkWorld';
 import { Beach3DWorld } from './scene/beach3d/beach3dWorld';
+import { BowRoomWorld } from './scene/bowRoomWorld';
+import { ShowSetWorld } from './scene/showSets/showSetWorld';
+import { isShowSceneId } from './scene/showSets/ids';
 import { VoidWorld } from './scene/void/voidWorld';
 import type { EnvironmentTimeMode, EnvironmentTimeOptions, EnvironmentTimeState } from './scene/environmentTime';
 import { resolveEffectiveHour } from './scene/beach3d/beach3dTime';
-import type { SceneThemeId, LineworkTheme } from '@/types/config';
+import type { BowRoomLighting, SceneThemeId, LineworkTheme } from '@/types/config';
 import { passthroughManager } from './scene/passthroughManager';
 import { StudioLighting } from './lighting/studioLighting';
 import {
@@ -274,6 +277,9 @@ export class VRMEngine {
   public readonly lineworkWorld = new LineworkWorld();
   /** 海滩 3D 场景 (beach3d): 纯 Three.js 天空 / 云 / 远山 / 沙地 + 海 / 棕榈 / 礁石; 首次进入该场景时构建; 其余场景隐藏 (0 次绘制), 资源保留到引擎 dispose。 */
   public readonly beach3d = new Beach3DWorld();
+  public readonly bowRoom = new BowRoomWorld();
+  private readonly showSets = new ShowSetWorld(APP_CONFIG.model.spawn);
+  private readonly bowRoomLighting: BowRoomLighting = { ...APP_CONFIG.bowRoomLighting };
   /** 虚空静谧场景 (void): 双层径向光晕 + 浮游微尘，营造专注静谧的纯背景感 */
   public readonly voidWorld = new VoidWorld();
   private _currentSceneTheme: SceneThemeId = 'light';
@@ -441,6 +447,8 @@ export class VRMEngine {
   public lockWheelZoom = false;
   /** /embed 专用: 宿主显式 xc.pause 后为 true, resumeRendering() 会被忽略直到 xc.resume。 */
   public hostPaused = false;
+  /** Live VTuber stages set this false so focusing another window never freezes animation. */
+  public pauseOnHidden = true;
   /** document.visibilitychange → 后台 suspend / 前台 resume */
   private visibilityPauseHandler: (() => void) | null = null;
   /** 当前 WebGL 上下文属性指纹（antialias / preserveDrawingBuffer / powerPreference） */
@@ -580,7 +588,7 @@ export class VRMEngine {
   private bindVisibilityPause(): void {
     if (typeof document === 'undefined' || this.visibilityPauseHandler) return;
     this.visibilityPauseHandler = () => {
-      if (document.hidden) {
+      if (this.pauseOnHidden && document.hidden) {
         this.suspendRendering();
       } else {
         this.resumeForeground();
@@ -604,7 +612,7 @@ export class VRMEngine {
   }
 
   private onPageFreeze = (): void => {
-    this.suspendRendering();
+    if (this.pauseOnHidden) this.suspendRendering();
   };
 
   private onPageResume = (): void => {
@@ -612,7 +620,7 @@ export class VRMEngine {
   };
 
   private onPageHide = (): void => {
-    this.suspendRendering();
+    if (this.pauseOnHidden) this.suspendRendering();
   };
 
   private onPageShow = (): void => {
@@ -633,7 +641,7 @@ export class VRMEngine {
 
   /** 仅当前台可见时恢复；后台 pageshow/resume 不把 GPU 叫醒。 */
   private resumeForeground(): void {
-    if (typeof document !== 'undefined' && document.hidden) return;
+    if (this.pauseOnHidden && typeof document !== 'undefined' && document.hidden) return;
     this.resumeRendering();
   }
 
@@ -1289,6 +1297,9 @@ export class VRMEngine {
     const normalizedYaw = THREE.MathUtils.euclideanModulo(this.motionPipeline.targetYawOffset + Math.PI, Math.PI * 2) - Math.PI;
     this.motionPipeline.targetYawOffset = normalizedYaw;
     persistBodyYaw(normalizedYaw);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('nova-body-yaw-saved', { detail: { yawRad: normalizedYaw } }));
+    }
   }
 
   /**
@@ -1316,11 +1327,13 @@ export class VRMEngine {
     if (!this.controls) return;
     // 宿主显式指定了 camera.distance (在定镜头): 不把这次镜头写成 iframe 的用户偏好, 免得去掉该选项后仍残留宿主的取景
     if (this.cameraOverride.distance !== undefined) return;
-    persistCameraPitch({
-      pitch: this.controls.getPolarAngle(),
-      // 相机不穿地推近时存用户想要的视距, 不存推近后的实际视距
-      distance: this.getDesiredCameraDistance(),
-    });
+    const pitch = this.controls.getPolarAngle();
+    // 相机不穿地推近时存用户想要的视距, 不存推近后的实际视距
+    const distance = this.getDesiredCameraDistance();
+    persistCameraPitch({ pitch, distance });
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('nova-camera-pitch-saved', { detail: { pitch, distance } }));
+    }
   }
 
   /**
@@ -1566,6 +1579,7 @@ export class VRMEngine {
     }
     this._pendingScene = null;
     if (theme === 'beach3d') this._beachPrewarmed = true;
+    const previousTheme = this._currentSceneTheme;
     this._currentSceneTheme = theme;
     const isLinework = theme === 'light' || theme === 'dark';
     this.lineworkWorld.setActive(isLinework, this.scene);
@@ -1573,9 +1587,12 @@ export class VRMEngine {
       this.lineworkWorld.setTheme(theme, this.scene);
     }
     this.beach3d.setActive(theme === 'beach3d');
+    this.bowRoom.setActive(theme === 'bowroom', this.scene);
+    const showSet = isShowSceneId(theme) ? theme : null;
+    this.showSets.setActive(showSet, this.scene);
     this.voidWorld.setActive(theme === 'void', this.scene);
 
-    if (theme === 'transparent' || theme === 'beach3d') {
+    if (theme === 'transparent' || theme === 'beach3d' || theme === 'bowroom' || showSet) {
       this.scene.background = null;
     }
 
@@ -1586,8 +1603,9 @@ export class VRMEngine {
     if (typeof document !== 'undefined') {
       document.documentElement.classList.toggle('scene-transparent', theme === 'transparent');
     }
-    // 切换到透明背景时立即应用专属定死镜头；切回普通场景时恢复正常控制与 FOV
-    this.fitCamera();
+    // Keep the operator's shot when switching show sets on air.
+    const isShowSwitch = showSet !== null || isShowSceneId(previousTheme);
+    if (!isShowSwitch || theme === 'transparent' || previousTheme === 'transparent') this.fitCamera();
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('scene-theme-changed', { detail: theme }));
     }
@@ -1634,6 +1652,7 @@ export class VRMEngine {
     this.lighting.clearEnvironmentLight();
     this.shadow.setOpacityScale(1);
     this.lighting.applyTheme(theme);
+    if (theme === 'bowroom') this.bowRoom.applyLighting(this.bowRoomLighting, this.lighting.channels.globalMult);
     this.shadow.applyTheme(theme);
     this.chatDirector.vocalProcessor.applySceneTheme(theme);
   }
@@ -1713,6 +1732,17 @@ export class VRMEngine {
 
   public setGlobalLight(mult: number): void {
     this.lighting.setGlobalMult(mult);
+    if (this._currentSceneTheme === 'bowroom') this.bowRoom.applyLighting(this.bowRoomLighting, mult);
+  }
+
+  public setBowRoomLighting(patch: Partial<BowRoomLighting>): void {
+    for (const key of ['night', 'key', 'fill', 'practical'] as const) {
+      const value = patch[key];
+      if (typeof value !== 'number' || !Number.isFinite(value)) continue;
+      this.bowRoomLighting[key] = THREE.MathUtils.clamp(value, 0, key === 'night' ? 1 : 2);
+    }
+    this.lighting.setBowRoomLighting(this.bowRoomLighting);
+    if (this._currentSceneTheme === 'bowroom') this.bowRoom.applyLighting(this.bowRoomLighting, this.lighting.channels.globalMult);
   }
 
   public setMaterialSaturation(settings: Partial<MaterialSaturationSettings>): void {
@@ -2007,7 +2037,36 @@ export class VRMEngine {
           window.localStorage.setItem(CAMERA_Y_OFFSET_KEY, String(offset));
         } catch { }
       }
-      window.dispatchEvent(new CustomEvent('camera-y-offset-change', { detail: { offset } }));
+      window.dispatchEvent(new CustomEvent('camera-y-offset-change', { detail: { offset, persist } }));
+    }
+  }
+
+  public applyRemoteCameraPose(pose: { pitch?: number; distance?: number; yOffset?: number }): void {
+    this.cancelColdStartWelcoming();
+    cameraDirector.stopTransition();
+    if (this.controls && (Number.isFinite(pose.pitch) || Number.isFinite(pose.distance))) {
+      const pitch = Number.isFinite(pose.pitch) ? Number(pose.pitch) : this.controls.getPolarAngle();
+      const distance = Number.isFinite(pose.distance) ? Number(pose.distance) : this.getDesiredCameraDistance();
+      persistCameraPitch({ pitch, distance });
+    }
+    if (Number.isFinite(pose.yOffset)) {
+      const yOffset = Number(pose.yOffset);
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem(CAMERA_Y_OFFSET_KEY, String(yOffset));
+        } catch { /* ignore */ }
+      }
+      this.setCameraYOffset(yOffset, false);
+    }
+    const view = this.computeRefreshView();
+    if (view && this.controls) {
+      this.camera.position.copy(view.position);
+      this.controls.target.copy(view.target);
+      this.camera.fov = view.fov;
+      this.camera.updateProjectionMatrix();
+      this.controls.update();
+      this.applyGroundClamp(null);
+      this.renderSingleFrame();
     }
   }
   private _cameraYOffsetAccum = 0;
@@ -3359,7 +3418,7 @@ export class VRMEngine {
 
   // ── 待机自发小动作调度器 (Idle Flavor / Fidget Scheduler) ──
   private idleFlavorTimer = 0;
-  private nextIdleFlavorInterval = 14 + Math.random() * 10; // 14s ~ 24s 随机冷却窗口
+  private nextIdleFlavorInterval = 6 + Math.random() * 5; // 6s ~ 11s
   private enableIdleFlavor = (APP_CONFIG as any)?.idleFlavor?.enabled ?? true;
 
   /** 是否开启待机自发小动作 */
@@ -3385,8 +3444,10 @@ export class VRMEngine {
   /** 重置待机小动作计时器（在用户交互、发消息、换装时调用） */
   public resetIdleFlavorTimer(): void {
     this.idleFlavorTimer = 0;
-    const minSec = (APP_CONFIG as any)?.idleFlavor?.minIntervalSec ?? 14;
-    const maxSec = (APP_CONFIG as any)?.idleFlavor?.maxIntervalSec ?? 24;
+    const rawMin = (APP_CONFIG as any)?.idleFlavor?.minIntervalSec ?? 6;
+    const rawMax = (APP_CONFIG as any)?.idleFlavor?.maxIntervalSec ?? 11;
+    const minSec = isNova() ? Math.min(rawMin, 6) : rawMin;
+    const maxSec = isNova() ? Math.min(rawMax, 11) : rawMax;
     this.nextIdleFlavorInterval = minSec + Math.random() * Math.max(1, maxSec - minSec);
   }
 
@@ -3394,9 +3455,9 @@ export class VRMEngine {
   private updateIdleFlavor(delta: number): void {
     if (!this.enableIdleFlavor || !this.currentVRM || this.isDevDrawerOpen) return;
 
-    // 前置守卫：必须处于纯粹待机（idle），且无对话、无动作播放、无过渡融合
+    // 前置守卫：处于待机或倾听（idle / listening），且无对话、无动作播放、无过渡融合
     const isCleanIdle =
-      this.turnState === 'idle' &&
+      (this.turnState === 'idle' || this.turnState === 'listening') &&
       !this.chatDirector.speaking &&
       !this.motionPipeline.isMotionPlaying() &&
       !this.motionPipeline.isTransitioning();
@@ -3416,8 +3477,10 @@ export class VRMEngine {
     this.idleFlavorTimer += delta;
     if (this.idleFlavorTimer >= this.nextIdleFlavorInterval) {
       this.idleFlavorTimer = 0;
-      const minSec = (APP_CONFIG as any)?.idleFlavor?.minIntervalSec ?? 14;
-      const maxSec = (APP_CONFIG as any)?.idleFlavor?.maxIntervalSec ?? 24;
+      const rawMin = (APP_CONFIG as any)?.idleFlavor?.minIntervalSec ?? 6;
+      const rawMax = (APP_CONFIG as any)?.idleFlavor?.maxIntervalSec ?? 11;
+      const minSec = isNova() ? Math.min(rawMin, 6) : rawMin;
+      const maxSec = isNova() ? Math.min(rawMax, 11) : rawMax;
       this.nextIdleFlavorInterval = minSec + Math.random() * Math.max(1, maxSec - minSec);
       const motionId = selectMotionFromGroup('idleFlavor');
       void this.playMotion(motionId, { fadeDuration: 0.85, loop: false }).catch((e) => {
@@ -3694,7 +3757,9 @@ export class VRMEngine {
   }
 
   public setTurnState(state: TurnState): void {
-    this.resetIdleFlavorTimer();
+    if (state === 'speaking' || state === 'thinking') {
+      this.resetIdleFlavorTimer();
+    }
     if (state !== 'idle') {
       this.cancelColdStartWelcoming();
     }
@@ -3771,14 +3836,26 @@ export class VRMEngine {
   }
 
   // ── 核心高内聚主渲染循环 ──
-  /** Nova: her face, head moves and wardrobe, applied last before the model updates. */
+  /** Nova: head/body bone offsets applied before vrm.update(delta). */
   public novaPose?: (vrm: VRM, delta: number) => void;
+  /** Nova: ARKit-52 face morphs and telemetry applied after vrm.update(delta) so expressionManager never wipes them. */
+  public novaAfterUpdate?: (vrm: VRM, delta: number) => void;
   /** Nova: called right after a frame is drawn, for the call camera. */
   public novaFrame?: (timestamp: number) => void;
+  private _lastFrameWallMs = 0;
+  private _animateFn: ((timestamp: number) => void) | null = null;
+
+  /** Drive one animation tick if rAF has stalled (e.g. occluded window or headless camera stream). */
+  public stepIfStalled(maxGapMs = 110): void {
+    if (this.isRenderingSuspended || this.hostPaused || !this.renderer || !this.currentVRM || !this._animateFn) return;
+    if (performance.now() - this._lastFrameWallMs > maxGapMs) {
+      this._animateFn(performance.now());
+    }
+  }
 
   private startAnimation(): void {
     this.bindVisibilityPause();
-    if (typeof document !== 'undefined' && document.hidden) {
+    if (this.pauseOnHidden && typeof document !== 'undefined' && document.hidden) {
       this.suspendRendering();
       return;
     }
@@ -3794,6 +3871,7 @@ export class VRMEngine {
 
     const animate = (timestamp: number) => {
       this.animFrameId = requestAnimationFrame(animate);
+      this._lastFrameWallMs = performance.now();
       if (this.isRenderingSuspended) return;
       if (this._rendererContextDirty && !this.chatDirector.speaking) {
         this.syncRendererContextIfNeeded();
@@ -3890,20 +3968,23 @@ export class VRMEngine {
           this.gazeController.resetBlink();
         }
 
-        // 活体动态表情系统逐帧更新 (眉眼与口型解耦、呼吸微波动与眨眼)
-        expressionController.update(
-          delta,
-          vrm,
-          this.chatDirector.speaking,
-          0,
-          this.gazeController.currentBlink,
-        );
+        // When Nova owns the face (novaAfterUpdate), skip expressionController so it never fights ARKit-52 morphs.
+        if (!this.novaAfterUpdate) {
+          expressionController.update(
+            delta,
+            vrm,
+            this.chatDirector.speaking,
+            0,
+            this.gazeController.currentBlink,
+          );
+        }
 
         // ponytail: 注入 wind (ambient + 鼠标冲量) 到 springBone joints 的 gravityDir/Power,
         // 必须在 vrm.update(delta) 之前, 因为 springBoneManager.update() 内部读取这些 settings.
         this.windForce.applyTo(vrm, delta, this.camera);
         this.novaPose?.(vrm, delta);
         vrm.update(delta);
+        this.novaAfterUpdate?.(vrm, delta);
 
         // ponytail: 3D 引导轨 (TurnGuide + PitchGuide + CameraYGuide) 全在 interaction 内每帧 update,
         // 这里什么都不做 — interaction.update() 在下面 shadow.update() 之后调一次。
@@ -4035,6 +4116,7 @@ export class VRMEngine {
       }
     };
 
+    this._animateFn = animate;
     animate(0);
   }
 
@@ -4192,6 +4274,8 @@ export class VRMEngine {
     this.lineworkWorld.dispose(this.scene);
     this.voidWorld.dispose(this.scene);
     this.beach3d.dispose(this.scene);
+    this.bowRoom.dispose();
+    this.showSets.dispose();
     // ponytail: 角色阴影系统释放 (含 shadowPlane geometry/material + mask texture)
     this.shadow.dispose();
     this.postFx.dispose();

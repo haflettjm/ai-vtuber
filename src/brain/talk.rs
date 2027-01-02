@@ -15,7 +15,7 @@ const MID_TALK: Duration = Duration::from_secs(20);
 
 /// The part that lives only as long as this session.
 #[derive(Default)]
-struct Live {
+pub(super) struct Live {
     /// Loaded on first use.
     store: Option<Store>,
     /// How often she brought something up without an answer.
@@ -23,23 +23,23 @@ struct Live {
     /// Someone asked her to be quiet until then.
     hush_until: Option<Instant>,
     /// What was said around her, with who said it. Only for the last minutes.
-    heard: VecDeque<(Instant, String, String)>,
-    guests: HashMap<String, Guest>,
+    pub(super) heard: VecDeque<(Instant, String, String)>,
+    pub(super) guests: HashMap<String, Guest>,
     /// The person the reply in progress is for, and what they said.
-    answering: Option<(String, String)>,
+    pub(super) answering: Option<(String, String)>,
     /// The reply in progress picks up a line she was cut off in.
     resuming: bool,
     /// When the reply in progress was started, and how long it waited for silence.
-    started: Option<Instant>,
+    pub(super) started: Option<Instant>,
     floor_wait: Duration,
     /// What was said while a reply waited that was dropped for it.
-    late: Option<String>,
+    pub(super) late: Option<String>,
 }
 
 /// What she knows of the flow of the talk. One in each brain.
 #[derive(Default)]
 pub(super) struct Talk {
-    live: Mutex<Live>,
+    pub(super) live: Mutex<Live>,
     /// Lets only one task read the saved part.
     loading: tokio::sync::Mutex<()>,
 }
@@ -204,7 +204,10 @@ impl Brain {
         if busy { return String::new(); }
         let named = !matches!(who.name.as_str(), "" | "Other voice" | "Guest" | "viewer") && who.id != "guest";
         let note = g.note(named, most);
-        if note.is_empty() { note } else { format!("\n## The person you talk with\n{note}\n") }
+        if !note.is_empty() {
+            return format!("\n## The person you talk with\n{note}\n");
+        }
+        String::new()
     }
 
     /// Leaves out what she said before. False: nothing is left, and it was not asked for.
@@ -309,6 +312,10 @@ impl Brain {
         let mut pick = open("soon").filter(|_| ready("soon"));
         if pick.is_none() {
             if !ready("lull") { return None; }
+            pick = open("lull");
+        }
+        if pick.is_none() {
+            if !live && idle < wait_s * 1.8 { return None; }
             // Topics were made in talk between adults.
             let topic = if young { None } else {
                 let mut here = self.people();
@@ -320,7 +327,7 @@ impl Brain {
                 self.touch();
                 return Some(OwnIdea::Topic(t));
             }
-            pick = open("lull");
+            return None;
         }
         let item = board.queue.remove(pick?);
         board.session = self.session.clone();
@@ -566,7 +573,7 @@ mod tests {
             let mut s = still(cfg, true, "{}", &["Old answer about the weather.", "New answer about the race."]).await;
             // Someone speaks while the reply is written; what they say is not meant for her.
             s.brain.mic_busy.send_replace(true);
-            let turn = tokio::spawn(s.brain.clone().turn(vec!["nova, is it raining".into()], vec![], "typed", SpeakerTag::owner_typed("Host"), false, CancelToken::new(), None));
+            let turn = tokio::spawn(s.brain.clone().turn(vec!["nova, is it raining".into()], vec![], "typed", SpeakerTag::owner_typed("Host"), false, CancelToken::new(), None, None));
             tokio::time::sleep(Duration::from_millis(250)).await;
             if talked_on { s.brain.talk.heard("Bo", "did you see who won the race", Duration::ZERO); }
             tokio::time::sleep(Duration::from_millis(350)).await;

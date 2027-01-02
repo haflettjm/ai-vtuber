@@ -1,734 +1,1044 @@
-//! Standalone native desktop control UI for Nova.
+//! Local edge gateway and native Tauri launcher for Nova Studio.
 //!
-//! Runs purely as an HTTP + SSE (`GET /events`) client on the operator's desktop
-//! without loading Whisper, Silero VAD, ONNX models, Turso DB, or local audio devices.
+//! Binds strictly to `127.0.0.1`, proxies the full Nova Studio web app (including
+//! `/studio/`, `/?embed=studio`, `/embed/`, `/theater/`, `/memory`, `/learning`, and
+//! streaming SSE `/events`) to any local, containerized, or remote Nova backend, handles
+//! `/avatar/desktop` locally so the transparent corner avatar pet spawns on this host
+//! desktop, and launches `desktop-app/nova-studio`.
 
-#[cfg(not(feature = "desktop"))]
-fn main() {
-    eprintln!("console requires the 'desktop' feature (default enabled).");
-    std::process::exit(1);
-}
-
-#[cfg(feature = "desktop")]
-#[path = "listen/bones.rs"]
-pub(crate) mod bones;
-#[cfg(feature = "desktop")]
-#[path = "listen/icons.rs"]
-pub(crate) mod icons;
-#[cfg(feature = "desktop")]
-#[path = "listen/model.rs"]
-pub(crate) mod model;
-
-#[cfg(feature = "desktop")]
-#[path = "console/avatar_stage.rs"]
-mod avatar_stage;
-#[cfg(feature = "desktop")]
-#[path = "console/calls_battle.rs"]
-mod calls_battle;
-#[cfg(feature = "desktop")]
-#[path = "console/client.rs"]
-pub(crate) mod client;
-#[cfg(feature = "desktop")]
-#[path = "console/conversation.rs"]
-mod conversation;
-#[cfg(feature = "desktop")]
 #[path = "console/desktop_avatar.rs"]
 mod desktop_avatar;
-#[cfg(feature = "desktop")]
-#[path = "console/perf.rs"]
-mod perf;
-#[cfg(feature = "desktop")]
-#[path = "console/state.rs"]
-mod state;
-#[cfg(feature = "desktop")]
-#[path = "console/thoughts_pi.rs"]
-mod thoughts_pi;
 
-#[cfg(feature = "desktop")]
-use anyhow::Result;
-#[cfg(feature = "desktop")]
+use anyhow::{bail, Context, Result};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::header::{
+    ACCEPT, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HOST,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, LOCATION, RANGE,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
 use clap::Parser;
-#[cfg(feature = "desktop")]
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
-#[cfg(feature = "desktop")]
+use desktop_avatar::LocalDesktopAvatar;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-#[cfg(feature = "desktop")]
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-#[cfg(feature = "desktop")]
-use tokio::sync::mpsc;
-#[cfg(feature = "desktop")]
-use vtuber::mute::MuteRoute;
+use tokio::sync::RwLock;
 
-#[cfg(feature = "desktop")]
-use client::{ClientUpdate, WorkerCmd};
-#[cfg(feature = "desktop")]
-use desktop_avatar::ToggleOutcome;
-#[cfg(feature = "desktop")]
-use icons::Icon;
-#[cfg(feature = "desktop")]
-use state::{ConsoleState, NavView};
+const CONFIG_PATH: &str = "data/console.json";
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
-#[cfg(feature = "desktop")]
-// Shared dark broadcast palette matching `src/bin/listen/native.rs`.
-pub(crate) const BG: Color32 = Color32::from_rgb(17, 19, 23);
-#[cfg(feature = "desktop")]
-pub(crate) const PANEL: Color32 = Color32::from_rgb(23, 26, 32);
-#[cfg(feature = "desktop")]
-pub(crate) const CARD: Color32 = Color32::from_rgb(30, 34, 42);
-#[cfg(feature = "desktop")]
-pub(crate) const RULE: Color32 = Color32::from_rgb(49, 56, 70);
-#[cfg(feature = "desktop")]
-pub(crate) const WHITE: Color32 = Color32::from_rgb(236, 239, 244);
-#[cfg(feature = "desktop")]
-pub(crate) const MUTED: Color32 = Color32::from_rgb(167, 178, 196);
-#[cfg(feature = "desktop")]
-pub(crate) const BLUE: Color32 = Color32::from_rgb(100, 202, 255);
-#[cfg(feature = "desktop")]
-pub(crate) const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
-#[cfg(feature = "desktop")]
-pub(crate) const ACCENT: Color32 = Color32::from_rgb(245, 158, 11);
-#[cfg(feature = "desktop")]
-pub(crate) const RED: Color32 = Color32::from_rgb(248, 113, 113);
-
-#[cfg(feature = "desktop")]
 #[derive(Parser)]
-#[command(about = "Standalone native desktop control UI for Nova")]
+#[command(about = "Nova Studio native desktop app and local edge gateway")]
 struct Args {
-    /// Backend Nova URL (e.g. http://127.0.0.1:8765)
+    /// Backend Nova URL (local, container, or remote http/https server)
     #[arg(long)]
     url: Option<String>,
     /// Optional bearer token for authenticated reverse proxies (also reads NOVA_API_TOKEN)
     #[arg(long)]
     token: Option<String>,
+    /// Local loopback gateway port (default 0 picks a free port)
+    #[arg(long, default_value_t = 0)]
+    listen_port: u16,
+    /// Run the local edge gateway without launching the desktop window
+    #[arg(long)]
+    gateway_only: bool,
 }
 
-#[cfg(feature = "desktop")]
-fn main() -> Result<()> {
-    let args = Args::parse();
-    let initial_url = args.url.clone();
-    let initial_token = args
-        .token
-        .clone()
-        .or_else(|| std::env::var("NOVA_API_TOKEN").ok());
-    let display_url = args
-        .url
-        .clone()
-        .or_else(|| std::env::var("NOVA_URL").ok())
-        .or_else(|| client::ConsoleConfig::load().map(|c| c.backend_url))
-        .unwrap_or_else(|| "http://127.0.0.1:8765".to_string());
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ConsoleConfig {
+    backend_url: String,
+}
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([1024.0, 700.0])
-            .with_app_id("nova-desktop-console"),
-        ..Default::default()
+impl ConsoleConfig {
+    fn load() -> Option<Self> {
+        let raw = std::fs::read(CONFIG_PATH).ok()?;
+        let cfg: Self = serde_json::from_slice(&raw).ok()?;
+        (!cfg.backend_url.trim().is_empty()).then_some(cfg)
+    }
+
+    fn save(&self) -> Result<()> {
+        let path = Path::new(CONFIG_PATH);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct UpstreamTarget {
+    backend_url: String,
+    token: Option<String>,
+}
+
+#[derive(Clone)]
+struct GatewayState {
+    target: Arc<RwLock<UpstreamTarget>>,
+    gateway_origin: String,
+    client: reqwest::Client,
+    probe_client: reqwest::Client,
+    desktop: Arc<Mutex<LocalDesktopAvatar>>,
+    service_busy: Arc<AtomicBool>,
+    service_stopped_by_user: Arc<AtomicBool>,
+}
+
+fn normalize_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("Backend URL cannot be empty");
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = reqwest::Url::parse(&with_scheme).context("invalid backend URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("Backend URL must use http:// or https://");
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1")))
+        .unwrap_or(false)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.starts_with(':');
+    }
+    let name = host.rsplit_once(':').map_or(host, |(n, _)| n);
+    matches!(name, "127.0.0.1" | "localhost")
+}
+
+fn require_loopback_host(headers: &HeaderMap) -> Result<(), Response> {
+    let host = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    if is_loopback_host(host) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "loopback Host header required" })),
+        )
+            .into_response())
+    }
+}
+
+fn require_vtuber(headers: &HeaderMap) -> Result<(), Response> {
+    if headers.get("x-vtuber").and_then(|v| v.to_str().ok()) == Some("1") {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "missing x-vtuber: 1 header" })),
+        )
+            .into_response())
+    }
+}
+
+async fn probe_status(client: &reqwest::Client, base_url: &str, token: Option<&str>) -> bool {
+    let mut req = client.get(format!("{base_url}/status"));
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    match vtuber::usage::send_free(req).await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+async fn resolve_initial_url(cli_url: Option<&str>, token: Option<&str>) -> String {
+    if let Some(u) = cli_url.and_then(|s| normalize_url(s).ok()) {
+        return u;
+    }
+    if let Ok(env_u) = std::env::var("NOVA_URL")
+        && let Ok(u) = normalize_url(&env_u)
+    {
+        return u;
+    }
+    let probe = reqwest::Client::builder()
+        .timeout(Duration::from_millis(400))
+        .build()
+        .unwrap_or_default();
+    if let Some(cfg) = ConsoleConfig::load()
+        && let Ok(saved) = normalize_url(&cfg.backend_url)
+    {
+        if !is_loopback_url(&saved) || probe_status(&probe, &saved, token).await {
+            return saved;
+        }
+    }
+    for candidate in ["http://127.0.0.1:8766", "http://127.0.0.1:8765"] {
+        if probe_status(&probe, candidate, token).await {
+            return candidate.to_string();
+        }
+    }
+    "http://127.0.0.1:8766".to_string()
+}
+
+fn connect_page_html() -> &'static str {
+    r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="/favicon.png">
+<title>Nova Studio Backend</title>
+<style>
+  :root {
+    --bg: #0d0d0f;
+    --card: #171719;
+    --line: rgba(255, 255, 255, 0.1);
+    --ink: #f7f3ef;
+    --mute: rgba(247, 243, 239, 0.68);
+    --accent: #ff9945;
+    --accent-on: #16100b;
+    --green: #4ade80;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, -apple-system, sans-serif; }
+  body { display: grid; place-items: center; padding: 24px; }
+  .card { width: min(500px, 100%); background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 26px; display: grid; gap: 16px; }
+  .head { display: flex; align-items: center; gap: 12px; }
+  .mark { width: 38px; height: 38px; border-radius: 11px; object-fit: contain; display: block; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  .sub { margin: 0; color: var(--mute); font-size: 13px; }
+  label { display: grid; gap: 6px; font-size: 13px; color: var(--mute); }
+  input { width: 100%; min-height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: #0f0f12; color: var(--ink); font: inherit; }
+  input:focus { outline: 2px solid rgba(255,153,69,.5); border-color: var(--accent); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button, a.btn { min-height: 38px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: rgba(255,255,255,.06); color: var(--ink); font: inherit; font-weight: 550; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-on); font-weight: 650; }
+  button:hover, a.btn:hover { border-color: rgba(255,153,69,.55); }
+  .presets { display: flex; gap: 8px; flex-wrap: wrap; }
+  .preset { min-height: 30px; padding: 0 10px; font-size: 12px; }
+  .status { font-size: 13px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--mute); }
+  .dot.ok { background: var(--green); }
+  .dot.bad { background: var(--red); }
+</style>
+</head>
+<body>
+  <form class="card" id="form">
+    <div class="head">
+      <img class="mark" src="/favicon.png" alt="Nova">
+      <div>
+        <h1>Nova Studio</h1>
+        <p class="sub">Choose the Nova backend this desktop window connects to.</p>
+      </div>
+    </div>
+    <div class="status"><span class="dot" id="dot"></span><span id="state">Checking connection...</span></div>
+    <label>
+      Backend URL
+      <input id="url" type="text" placeholder="http://127.0.0.1:8766" autocomplete="off" required>
+    </label>
+    <div class="presets">
+      <button type="button" class="preset" data-url="http://127.0.0.1:8766">Container (8766)</button>
+      <button type="button" class="preset" data-url="http://127.0.0.1:8765">Local (8765)</button>
+    </div>
+    <label>
+      Bearer token (optional, kept in memory only)
+      <input id="token" type="password" placeholder="Leave blank for local Nova" autocomplete="off">
+    </label>
+    <div class="row">
+      <button type="submit" class="primary">Connect</button>
+      <a class="btn" href="/studio/">Back to Studio</a>
+    </div>
+  </form>
+<script>
+const urlEl = document.getElementById('url');
+const tokEl = document.getElementById('token');
+const dotEl = document.getElementById('dot');
+const stateEl = document.getElementById('state');
+let touched = false;
+urlEl.addEventListener('input', () => touched = true);
+for (const b of document.querySelectorAll('[data-url]')) {
+  b.addEventListener('click', () => { urlEl.value = b.dataset.url; touched = true; });
+}
+async function poll(autoRedirect) {
+  try {
+    const r = await fetch('/__desktop/status', { cache: 'no-store' });
+    const d = await r.json();
+    if (!touched && !urlEl.value) urlEl.value = d.backend_url || '';
+    if (d.connected) {
+      dotEl.className = 'dot ok';
+      stateEl.textContent = 'Connected to ' + d.backend_url;
+      if (autoRedirect) location.href = '/studio/';
+    } else {
+      dotEl.className = 'dot bad';
+      stateEl.textContent = 'Waiting for ' + d.backend_url;
+    }
+  } catch {
+    dotEl.className = 'dot bad';
+    stateEl.textContent = 'Desktop gateway unavailable';
+  }
+}
+document.getElementById('form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  stateEl.textContent = 'Connecting...';
+  const r = await fetch('/__desktop/connect', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-vtuber': '1' },
+    body: JSON.stringify({ backend_url: urlEl.value, token: tokEl.value || null })
+  });
+  if (r.ok) {
+    location.href = '/studio/';
+  } else {
+    const d = await r.json().catch(() => ({}));
+    dotEl.className = 'dot bad';
+    stateEl.textContent = d.error || 'Could not update backend URL.';
+  }
+});
+const auto = location.pathname !== '/__desktop/connect';
+void poll(auto);
+setInterval(() => void poll(auto), 2500);
+</script>
+</body>
+</html>
+"#
+}
+
+async fn desktop_status(State(s): State<GatewayState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_loopback_host(&headers) {
+        return r;
+    }
+    let target = s.target.read().await.clone();
+    let connected = probe_status(&s.probe_client, &target.backend_url, target.token.as_deref()).await;
+    (
+        [(CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "backend_url": target.backend_url,
+            "has_token": target.token.as_ref().is_some_and(|t| !t.is_empty()),
+            "connected": connected,
+        })),
+    )
+        .into_response()
+}
+
+async fn desktop_connect_page(headers: HeaderMap) -> Response {
+    if let Err(r) = require_loopback_host(&headers) {
+        return r;
+    }
+    ([(CACHE_CONTROL, "no-store")], Html(connect_page_html())).into_response()
+}
+
+#[derive(Deserialize)]
+struct ConnectBody {
+    backend_url: String,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn desktop_connect_set(
+    State(s): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<ConnectBody>,
+) -> Response {
+    if let Err(r) = require_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let url = match normalize_url(&body.backend_url) {
+        Ok(u) => u,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+    };
+    let mut guard = s.target.write().await;
+    guard.backend_url = url.clone();
+    if let Some(tok) = body.token {
+        let trimmed = tok.trim().to_string();
+        guard.token = (!trimmed.is_empty()).then_some(trimmed);
+    }
+    let _ = ConsoleConfig { backend_url: url.clone() }.save();
+    Json(json!({ "ok": true, "backend_url": url })).into_response()
+}
+
+#[derive(Default, Deserialize)]
+struct DesktopAvatarBody {
+    #[serde(default)]
+    on: Option<bool>,
+}
+
+async fn get_desktop_avatar(State(s): State<GatewayState>, req: Request) -> Response {
+    if let Err(r) = require_loopback_host(req.headers()) {
+        return r;
+    }
+    if desktop_avatar::can_run_locally() {
+        let st = s.desktop.lock().unwrap().status();
+        return ([(CACHE_CONTROL, "no-store")], Json(st)).into_response();
+    }
+    proxy_request(State(s), req).await
+}
+
+async fn set_desktop_avatar(State(s): State<GatewayState>, req: Request) -> Response {
+    if let Err(r) = require_loopback_host(req.headers()) {
+        return r;
+    }
+    if let Err(r) = require_vtuber(req.headers()) {
+        return r;
+    }
+    if !desktop_avatar::can_run_locally() {
+        return proxy_request(State(s), req).await;
+    }
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid request body" })))
+                .into_response();
+        }
+    };
+    let parsed: DesktopAvatarBody = if body.is_empty() {
+        DesktopAvatarBody::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let origin = s.gateway_origin.clone();
+    let desktop = s.desktop.clone();
+    match tokio::task::spawn_blocking(move || desktop.lock().unwrap().set(&origin, parsed.on)).await {
+        Ok(Ok(st)) => Json(st).into_response(),
+        Ok(Err(msg)) => (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("desktop avatar task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+fn wants_html(method: &axum::http::Method, headers: &HeaderMap) -> bool {
+    *method == axum::http::Method::GET
+        && headers
+            .get(ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("text/html"))
+}
+
+fn build_upstream_url(base: &str, uri: &axum::http::Uri) -> String {
+    let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    format!("{base}{pq}")
+}
+
+fn rewrite_location(loc: &str, backend_url: &str) -> String {
+    let prefix = format!("{backend_url}/");
+    if let Some(rest) = loc.strip_prefix(&prefix) {
+        format!("/{rest}")
+    } else if loc == backend_url {
+        "/".to_string()
+    } else {
+        loc.to_string()
+    }
+}
+
+async fn proxy_request(State(s): State<GatewayState>, req: Request) -> Response {
+    if let Err(r) = require_loopback_host(req.headers()) {
+        return r;
+    }
+    let (parts, body) = req.into_parts();
+    let target = s.target.read().await.clone();
+    let upstream_url = build_upstream_url(&target.backend_url, &parts.uri);
+
+    let mut out = s.client.request(parts.method.clone(), &upstream_url);
+    for name in [
+        CONTENT_TYPE,
+        ACCEPT,
+        RANGE,
+        IF_NONE_MATCH,
+        IF_MODIFIED_SINCE,
+        CACHE_CONTROL,
+    ] {
+        if let Some(val) = parts.headers.get(&name) {
+            out = out.header(name, val);
+        }
+    }
+    if let Some(val) = parts.headers.get("x-vtuber") {
+        out = out.header("x-vtuber", val);
+    }
+    if let Some(tok) = target.token.as_deref().filter(|t| !t.is_empty()) {
+        out = out.bearer_auth(tok);
+    }
+    if !matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        let bytes: Bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({ "error": format!("request body error: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        if !bytes.is_empty() {
+            out = out.body(bytes);
+        }
+    }
+
+    let resp = match vtuber::usage::send_free(out).await {
+        Ok(r) => r,
+        Err(e) => {
+            if wants_html(&parts.method, &parts.headers) {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    [(CACHE_CONTROL, "no-store")],
+                    Html(connect_page_html()),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("Could not reach {}: {e}", target.backend_url) })),
+            )
+                .into_response();
+        }
     };
 
-    eframe::run_native(
-        "Nova Desktop Console",
-        options,
-        Box::new(move |cc| {
-            configure_style(&cc.egui_ctx);
-            let (cmd_tx, upd_rx) =
-                client::spawn_worker(initial_url, initial_token.clone(), Some(cc.egui_ctx.clone()));
-            Ok(Box::new(ConsoleApp {
-                cmd_tx,
-                upd_rx,
-                state: ConsoleState::new(display_url, initial_token),
-            }))
-        }),
+    let status = resp.status();
+    let src_headers = resp.headers().clone();
+    let stream = futures::stream::unfold(resp, |mut r| async move {
+        match r.chunk().await {
+            Ok(Some(chunk)) => Some((Ok::<_, std::io::Error>(chunk), r)),
+            Ok(None) => None,
+            Err(e) => Some((Err(std::io::Error::other(e)), r)),
+        }
+    });
+    let mut builder = Response::builder().status(status);
+    for name in [
+        CONTENT_TYPE,
+        CACHE_CONTROL,
+        ETAG,
+        ACCEPT_RANGES,
+        CONTENT_RANGE,
+        CONTENT_LENGTH,
+    ] {
+        if let Some(val) = src_headers.get(&name) {
+            builder = builder.header(name, val);
+        }
+    }
+    for name in [
+        axum::http::HeaderName::from_static("cross-origin-opener-policy"),
+        axum::http::HeaderName::from_static("cross-origin-embedder-policy"),
+        axum::http::HeaderName::from_static("cross-origin-resource-policy"),
+    ] {
+        if let Some(val) = src_headers.get(&name) {
+            builder = builder.header(name, val);
+        }
+    }
+    if let Some(loc) = src_headers.get(LOCATION).and_then(|v| v.to_str().ok()) {
+        let rewritten = rewrite_location(loc, &target.backend_url);
+        if let Ok(val) = HeaderValue::from_str(&rewritten) {
+            builder = builder.header(LOCATION, val);
+        }
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn isolation_headers(req: Request, next: axum::middleware::Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    for (name, value) in [
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-embedder-policy", "require-corp"),
+        ("cross-origin-resource-policy", "same-origin"),
+    ] {
+        let key = axum::http::HeaderName::from_static(name);
+        h.entry(key).or_insert_with(|| HeaderValue::from_static(value));
+    }
+    resp
+}
+
+#[derive(Default, Deserialize)]
+struct HostScreenQuery {
+    window: Option<String>,
+}
+
+async fn get_host_screen(
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<HostScreenQuery>,
+) -> Response {
+    if let Err(r) = require_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    match vtuber::computer::capture_local_screen_frame(query.window.as_deref()).await {
+        Ok(Some(data_url)) => (
+            [(CACHE_CONTROL, "no-store")],
+            Json(json!({ "ok": true, "data_url": data_url })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "no local screen frame available" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("{e:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_service_status(State(s): State<GatewayState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_loopback_host(&headers) {
+        return r;
+    }
+    let target = s.target.read().await.clone();
+    let running = probe_status(&s.probe_client, &target.backend_url, target.token.as_deref()).await;
+    let busy = s.service_busy.load(Ordering::SeqCst);
+    let stopped_by_user = s.service_stopped_by_user.load(Ordering::SeqCst);
+    let container_running = tokio::task::spawn_blocking(|| {
+        let out = Command::new("podman")
+            .args(["inspect", "-f", "{{.State.Running}}", "nova-vtuber"])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("true")
+            }
+            _ => false,
+        }
+    })
+    .await
+    .unwrap_or(false);
+    (
+        [(CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "running": running,
+            "container_running": container_running,
+            "busy": busy,
+            "stopped_by_user": stopped_by_user,
+            "backend_url": target.backend_url,
+            "can_manage": true,
+        })),
     )
-    .map_err(|e| anyhow::anyhow!("opening desktop console: {e}"))
+        .into_response()
 }
 
-#[cfg(feature = "desktop")]
-pub(crate) fn configure_style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.global_style_mut(|style| {
-        let r6 = CornerRadius::same(6);
-        style.animation_time = 0.0;
-        style.visuals.panel_fill = BG;
-        style.visuals.window_fill = PANEL;
-        style.visuals.menu_corner_radius = r6;
-        style.visuals.widgets.noninteractive.bg_fill = CARD;
-        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, RULE);
-        style.visuals.widgets.noninteractive.corner_radius = r6;
-        style.visuals.widgets.inactive.weak_bg_fill = CARD;
-        style.visuals.widgets.inactive.bg_fill = CARD;
-        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, RULE);
-        style.visuals.widgets.inactive.corner_radius = r6;
-        style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 46, 57);
-        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BLUE);
-        style.visuals.widgets.hovered.corner_radius = r6;
-        style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(46, 53, 66);
-        style.visuals.widgets.active.corner_radius = r6;
-        style.visuals.extreme_bg_color = Color32::from_rgb(13, 15, 19);
-        style.visuals.override_text_color = Some(WHITE);
-        style.visuals.selection.bg_fill = Color32::from_rgb(38, 63, 84);
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(9.0, 5.0);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.0));
-    });
+#[derive(Deserialize)]
+struct ServicePowerBody {
+    action: String,
 }
 
-#[cfg(feature = "desktop")]
-pub(crate) fn panel(color: Color32) -> egui::Frame {
-    egui::Frame::NONE.fill(color).inner_margin(12)
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) fn card() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, RULE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(12)
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) fn title(ui: &mut egui::Ui, icon: Icon, text: &str) {
-    ui.add(egui::WidgetAtom::new((
-        icon.draw(BLUE),
-        RichText::new(text).size(15.0).strong().color(WHITE),
-    )));
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) fn tab(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let r = ui.add(
-        egui::Button::new(RichText::new(label).color(if selected { WHITE } else { MUTED }))
-            .frame_when_inactive(false),
-    );
-    if selected {
-        let rect = r.rect.shrink2(egui::vec2(6.0, 0.0));
-        ui.painter().line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(2.0, BLUE),
-        );
+async fn post_service_power(
+    State(s): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<ServicePowerBody>,
+) -> Response {
+    if let Err(r) = require_loopback_host(&headers) {
+        return r;
     }
-    r
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) fn meter_row(
-    ui: &mut egui::Ui,
-    name: &str,
-    value: f32,
-    label: String,
-    color: Color32,
-) {
-    ui.horizontal(|ui| {
-        ui.add_sized([50.0, 18.0], egui::Label::new(RichText::new(name).size(12.0).color(MUTED)));
-        let (r, _) = ui.allocate_exact_size(
-            egui::vec2((ui.available_width() - 78.0).max(24.0), 6.0),
-            egui::Sense::hover(),
-        );
-        ui.painter().rect_filled(r, 3.0, RULE);
-        if value > 0.0 {
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(r.min, egui::vec2(r.width() * value.min(1.0), r.height())),
-                3.0,
-                color,
-            );
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(label).size(11.5).monospace().color(WHITE));
-        });
-    });
-}
-
-#[cfg(feature = "desktop")]
-struct ConsoleApp {
-    cmd_tx: mpsc::Sender<WorkerCmd>,
-    upd_rx: mpsc::Receiver<ClientUpdate>,
-    state: ConsoleState,
-}
-
-#[cfg(feature = "desktop")]
-impl ConsoleApp {
-    fn send(&mut self, cmd: WorkerCmd) {
-        if let Err(e) = self.cmd_tx.try_send(cmd) {
-            self.state.notice_ok = false;
-            self.state.notice = format!("Queue error: {e}");
-        }
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
     }
-
-    fn toggle_desktop_avatar(&mut self) {
-        let url = self.state.backend_url.clone();
-        match self.state.local_desktop.toggle(&url) {
-            ToggleOutcome::LocalToggled { running, note } => {
-                self.state.notice_ok = true;
-                self.state.notice = note;
-                let _ = running;
+    let action = body.action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "stop" | "start" | "restart") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "action must be stop, start, or restart" })),
+        )
+            .into_response();
+    }
+    if s.service_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "a service power change is already in progress" })),
+        )
+            .into_response();
+    }
+    let target = s.target.read().await.clone();
+    let result = match action.as_str() {
+        "stop" => {
+            s.service_stopped_by_user.store(true, Ordering::SeqCst);
+            // Best-effort disconnect active calls before stopping container.
+            for id in ["mumble", "discord"] {
+                let mut req = s.probe_client.post(format!("{}/integrations/{id}/disconnect", target.backend_url));
+                req = req.header("x-vtuber", "1");
+                if let Some(tok) = target.token.as_deref().filter(|t| !t.is_empty()) {
+                    req = req.bearer_auth(tok);
+                }
+                let _ = vtuber::usage::send_free(req).await;
             }
-            ToggleOutcome::UseRemote => {
-                self.send(WorkerCmd::DesktopAvatarRemote(None));
-            }
-        }
-    }
-
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let activity = self.state.activity_label();
-        let state_color = match activity {
-            "Listening" => BLUE,
-            "Thinking" => ACCENT,
-            "Speaking" => GREEN,
-            "Reconnecting" => RED,
-            _ => GREEN,
-        };
-        let (in_route, out_route) = self.state.active_mute_routes();
-        let mutes = self.state.mutes.clone().unwrap_or_default();
-        let hearing_muted = match in_route {
-            MuteRoute::MumbleInput => mutes.mumble_input,
-            MuteRoute::DiscordInput => mutes.discord_input,
-            _ => mutes.local_input,
-        };
-        let voice_muted = match out_route {
-            MuteRoute::MumbleOutput => mutes.mumble_output,
-            MuteRoute::DiscordOutput => mutes.discord_output,
-            _ => mutes.local_output,
-        };
-        let video_on = self
-            .state
-            .mumble_status
-            .as_ref()
-            .ok()
-            .and_then(|v| v["video"]["running"].as_bool())
+            let desktop = s.desktop.clone();
+            let origin = s.gateway_origin.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = desktop.lock().unwrap().set(&origin, Some(false));
+            })
+            .await;
+            let podman_ok = tokio::task::spawn_blocking(|| {
+                Command::new("podman")
+                    .args(["stop", "-t", "4", "nova-vtuber"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|st| st.success())
+                    .unwrap_or(false)
+            })
+            .await
             .unwrap_or(false);
-        let desktop_on = self.state.local_desktop.is_local_running()
-            || self.state.desktop_remote["running"].as_bool().unwrap_or(false);
-        let mutes_avail = self.state.mutes.is_some();
-
-        // Row 1: brand + state pill + quick switches
-        ui.horizontal(|ui| {
-            ui.add(egui::WidgetAtom::new((
-                Icon::Wave.draw(BLUE),
-                RichText::new("Nova").size(19.0).strong().color(WHITE),
-            )));
-            egui::Frame::NONE
-                .fill(CARD)
-                .stroke(Stroke::new(1.0, RULE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (dot, _) =
-                            ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.5, state_color);
-                        ui.label(RichText::new(activity).size(12.0).color(state_color));
-                    });
-                });
-            if let Some(ms) = self.state.latency_ms {
-                ui.label(
-                    RichText::new(format!("{ms:.0} ms"))
-                        .size(11.5)
-                        .monospace()
-                        .color(MUTED),
-                );
+            if !podman_ok {
+                let mut req = s.probe_client.post(format!("{}/__service/power", target.backend_url));
+                req = req.header("x-vtuber", "1").json(&json!({ "action": "stop" }));
+                if let Some(tok) = target.token.as_deref().filter(|t| !t.is_empty()) {
+                    req = req.bearer_auth(tok);
+                }
+                let _ = vtuber::usage::send_free(req).await;
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                if ui
-                    .add_enabled(
-                        self.state.connected,
-                        egui::Button::new((Icon::Stop.draw(RED), RichText::new("Stop").color(RED)))
-                            .fill(Color32::from_rgb(56, 28, 32))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(94, 42, 48))),
-                    )
-                    .on_hover_text("Interrupt active turn (POST /interrupt)")
-                    .clicked()
-                {
-                    self.send(WorkerCmd::Interrupt);
-                }
-                if ui
-                    .button("Studio")
-                    .on_hover_text("Open Web Studio in browser")
-                    .clicked()
-                {
-                    vtuber::ui::open_window(&format!("{}/studio/", self.state.backend_url));
-                }
-                if ui
-                    .add(egui::Button::new("Desktop").selected(desktop_on))
-                    .on_hover_text("Toggle desktop avatar (local project-nova if present, else backend)")
-                    .clicked()
-                {
-                    self.toggle_desktop_avatar();
-                }
-                if ui
-                    .add_enabled(
-                        self.state.connected,
-                        egui::Button::new("Video").selected(video_on),
-                    )
-                    .on_hover_text("Toggle Mumble camera video")
-                    .clicked()
-                {
-                    self.send(WorkerCmd::SetVideo(!video_on));
-                }
-                if ui
-                    .add_enabled(
-                        self.state.connected && mutes_avail,
-                        toggle_btn("Deafen", mutes.deafened),
-                    )
-                    .clicked()
-                {
-                    self.send(WorkerCmd::SetMute {
-                        route: MuteRoute::Deafened,
-                        muted: !mutes.deafened,
-                    });
-                }
-                if ui
-                    .add_enabled(
-                        self.state.connected && mutes_avail,
-                        toggle_btn("Voice", voice_muted),
-                    )
-                    .clicked()
-                {
-                    self.send(WorkerCmd::SetMute {
-                        route: out_route,
-                        muted: !voice_muted,
-                    });
-                }
-                if ui
-                    .add_enabled(
-                        self.state.connected && mutes_avail,
-                        toggle_btn("Hearing", hearing_muted),
-                    )
-                    .clicked()
-                {
-                    self.send(WorkerCmd::SetMute {
-                        route: in_route,
-                        muted: !hearing_muted,
-                    });
-                }
-            });
-        });
-
-        // Row 2: editable backend URL + Connect button
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Backend").size(12.0).color(MUTED));
-            let url_w = (ui.available_width() - 165.0).max(180.0);
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.state.url_draft)
-                    .hint_text("http://127.0.0.1:8765")
-                    .desired_width(url_w),
-            );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Connect").clicked() || enter {
-                let url = self.state.url_draft.clone();
-                let token = self.state.token.clone();
-                self.send(WorkerCmd::Reconnect { url, token });
-            }
-            if self.state.token.is_some() {
-                ui.label(RichText::new("Bearer").size(11.5).monospace().color(GREEN));
-            }
-            if ui.small_button("Sync").clicked() {
-                self.send(WorkerCmd::RefreshAll);
-            }
-        });
-
-        if !self.state.conn_error.is_empty() && !self.state.connected {
-            ui.label(RichText::new(&self.state.conn_error).size(11.5).color(RED));
-        } else if !self.state.notice.is_empty() {
-            ui.label(
-                RichText::new(&self.state.notice)
-                    .size(11.5)
-                    .color(if self.state.notice_ok { GREEN } else { ACCENT }),
-            );
+            Ok("stopped")
         }
-    }
-
-    fn nav_rail(&mut self, ui: &mut egui::Ui) {
-        ui.vertical(|ui| {
-            for view in NavView::ALL {
-                let selected = self.state.view == view;
-                let fill = if selected {
-                    Color32::from_rgb(38, 63, 84)
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let stroke = if selected {
-                    Stroke::new(1.0, BLUE)
-                } else {
-                    Stroke::NONE
-                };
-                let r = ui.add_sized(
-                    [ui.available_width(), 34.0],
-                    egui::Button::new(
-                        RichText::new(view.label())
-                            .size(13.0)
-                            .color(if selected { WHITE } else { MUTED }),
-                    )
-                    .fill(fill)
-                    .stroke(stroke),
-                );
-                if r.clicked() {
-                    self.state.view = view;
+        "start" | "restart" => {
+            s.service_stopped_by_user.store(false, Ordering::SeqCst);
+            let run = tokio::task::spawn_blocking(|| {
+                let output = Command::new("bash")
+                    .arg("scripts/start-nova-container.sh")
+                    .output();
+                match output {
+                    Ok(o) if o.status.success() => Ok(()),
+                    Ok(o) => Err(format!(
+                        "start script failed: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    )),
+                    Err(e) => Err(format!("could not run start script: {e}")),
                 }
-                ui.add_space(2.0);
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("start task failed: {e}")));
+            match run {
+                Ok(()) => Ok("started"),
+                Err(msg) => Err(msg),
             }
-
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(6.0);
-            let host = self
-                .state
-                .backend_url
-                .trim_start_matches("http://")
-                .trim_start_matches("https://");
-            ui.label(RichText::new("Target").size(11.5).color(MUTED));
-            ui.add(egui::Label::new(RichText::new(host).size(11.5).monospace().color(BLUE)).truncate());
-            let brain = self.state.status["brain"].as_str().unwrap_or("--");
-            let brain = brain.strip_prefix("brain: ").unwrap_or(brain);
-            ui.add_space(4.0);
-            ui.label(RichText::new("Brain").size(11.5).color(MUTED));
-            ui.add(egui::Label::new(RichText::new(brain).size(11.5).color(WHITE)).truncate());
-
-            ui.add_space(8.0);
-            let db = 20.0 * self.state.meter.level.max(0.000_001).log10();
-            let norm = (1.0 + db / 60.0).clamp(0.0, 1.0);
-            meter_row(
-                ui,
-                "Mic",
-                norm,
-                format!("{db:.0}dB"),
-                if self.state.meter.muted { RED } else { GREEN },
-            );
-            meter_row(
-                ui,
-                "VAD",
-                self.state.meter.prob.clamp(0.0, 1.0),
-                format!("{:.0}%", self.state.meter.prob * 100.0),
-                BLUE,
-            );
-        });
+        }
+        _ => unreachable!(),
+    };
+    s.service_busy.store(false, Ordering::SeqCst);
+    match result {
+        Ok(state_str) => {
+            let running = probe_status(&s.probe_client, &target.backend_url, target.token.as_deref()).await;
+            Json(json!({
+                "ok": true,
+                "state": state_str,
+                "running": running,
+                "stopped_by_user": s.service_stopped_by_user.load(Ordering::SeqCst),
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
     }
 }
 
-#[cfg(feature = "desktop")]
-fn toggle_btn(label: &str, muted: bool) -> egui::Button<'static> {
-    if muted {
-        egui::Button::new(RichText::new(label).color(RED))
-            .fill(Color32::from_rgb(56, 28, 32))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(94, 42, 48)))
+fn build_router(state: GatewayState) -> Router {
+    Router::new()
+        .route("/favicon.png", get(|| async {
+            ([(CONTENT_TYPE, "image/png"), (CACHE_CONTROL, "no-cache")], &include_bytes!("../ui/favicon.png")[..])
+        }))
+        .route("/favicon.ico", get(|| async {
+            ([(CONTENT_TYPE, "image/x-icon"), (CACHE_CONTROL, "no-cache")], &include_bytes!("../ui/favicon.ico")[..])
+        }))
+        .route("/__desktop/status", get(desktop_status))
+        .route("/__desktop/connect", get(desktop_connect_page).post(desktop_connect_set))
+        .route("/__service/status", get(get_service_status))
+        .route("/__service/power", axum::routing::post(post_service_power))
+        .route("/avatar/desktop", get(get_desktop_avatar).post(set_desktop_avatar))
+        .route("/host/screen", get(get_host_screen))
+        .fallback(proxy_request)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn(isolation_headers))
+        .with_state(state)
+}
+
+fn build_gateway_state(backend_url: String, token: Option<String>, gateway_origin: String) -> Result<GatewayState> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let probe_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(600))
+        .timeout(Duration::from_millis(800))
+        .build()?;
+    Ok(GatewayState {
+        target: Arc::new(RwLock::new(UpstreamTarget { backend_url, token })),
+        gateway_origin,
+        client,
+        probe_client,
+        desktop: Arc::new(Mutex::new(LocalDesktopAvatar::default())),
+        service_busy: Arc::new(AtomicBool::new(false)),
+        service_stopped_by_user: Arc::new(AtomicBool::new(false)),
+    })
+}
+
+fn find_studio_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(env_bin) = std::env::var_os("NOVA_STUDIO_BIN") {
+        candidates.push(PathBuf::from(env_bin));
+    }
+    candidates.push(PathBuf::from("desktop-app/nova-studio"));
+    candidates.push(PathBuf::from("theater/src-tauri/target/release/nova-studio-desktop"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn spawn_studio_window(studio_url: &str) -> Result<Child> {
+    let prefer_tauri = std::env::var("NOVA_STUDIO_ENGINE").ok().as_deref() == Some("tauri");
+    if prefer_tauri
+        && let Some(bin) = find_studio_binary()
+    {
+        return Command::new(&bin)
+            .env("NOVA_STUDIO_URL", studio_url)
+            .stdin(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to launch {}", bin.display()));
+    }
+    let profile = PathBuf::from("data/studio-desktop-profile");
+    let _ = std::fs::create_dir_all(&profile);
+    for browser in ["chromium-browser", "chromium", "google-chrome"] {
+        let mut cmd = Command::new(browser);
+        cmd.args([
+            format!("--app={studio_url}"),
+            "--class=nova-studio".into(),
+            format!("--user-data-dir={}", profile.display()),
+            "--window-size=1440,900".into(),
+            "--no-first-run".into(),
+            "--no-default-browser-check".into(),
+            "--disable-backgrounding-occluded-windows".into(),
+            "--disable-renderer-backgrounding".into(),
+            "--disable-background-timer-throttling".into(),
+        ]);
+        if let Ok(child) = cmd.stdin(Stdio::null()).spawn() {
+            return Ok(child);
+        }
+    }
+    if let Some(bin) = find_studio_binary() {
+        return Command::new(&bin)
+            .env("NOVA_STUDIO_URL", studio_url)
+            .stdin(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to launch {}", bin.display()));
+    }
+    bail!("No Chromium browser or native Nova Studio binary found.");
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let token = args
+        .token
+        .or_else(|| std::env::var("NOVA_API_TOKEN").ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let backend_url = resolve_initial_url(args.url.as_deref(), token.as_deref()).await;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.listen_port))
+        .await
+        .context("bind local Nova Studio gateway")?;
+    let addr = listener.local_addr()?;
+    let gateway_origin = format!("http://127.0.0.1:{}", addr.port());
+    let studio_url = format!("{gateway_origin}/studio/");
+
+    let state = build_gateway_state(backend_url.clone(), token, gateway_origin)?;
+    let app = build_router(state);
+
+    eprintln!("Nova Studio gateway: {studio_url} -> {backend_url}");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    if args.gateway_only {
+        tokio::signal::ctrl_c().await?;
     } else {
-        egui::Button::new(RichText::new(label).color(WHITE))
-    }
-}
-
-#[cfg(feature = "desktop")]
-impl eframe::App for ConsoleApp {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(120));
-        for _ in 0..256 {
-            match self.upd_rx.try_recv() {
-                Ok(msg) => self.state.apply(msg),
-                Err(_) => break,
-            }
+        let started = std::time::Instant::now();
+        let mut child = spawn_studio_window(&studio_url)?;
+        let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+        // Chromium exits quickly when delegating the window to an existing browser process.
+        if started.elapsed() < std::time::Duration::from_secs(3) {
+            tokio::signal::ctrl_c().await?;
         }
     }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        egui::Panel::top("console_top")
-            .frame(panel(PANEL).inner_margin(egui::Margin::symmetric(14, 8)))
-            .show(ui, |ui| self.top_bar(ui));
-
-        egui::Panel::left("console_nav")
-            .frame(panel(PANEL).inner_margin(egui::Margin::symmetric(10, 12)))
-            .exact_size(176.0)
-            .show(ui, |ui| self.nav_rail(ui));
-
-        let mut queued = Vec::new();
-        let mut push = |cmd: WorkerCmd| queued.push(cmd);
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
-            .show(ui, |ui| match self.state.view {
-                NavView::Conversation => conversation::show(ui, &mut self.state, &mut push),
-                NavView::CallsBattle => calls_battle::show(ui, &mut self.state, &mut push),
-                NavView::AvatarStage => avatar_stage::show(ui, &mut self.state, &mut push),
-                NavView::Performance => perf::show(ui, &mut self.state, &mut push),
-                NavView::ThoughtsPi => thoughts_pi::show(ui, &mut self.state, &mut push),
-            });
-
-        for cmd in queued {
-            self.send(cmd);
-        }
-    }
+    server.abort();
+    Ok(())
 }
 
-#[cfg(all(test, feature = "desktop"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
-    use vtuber::events::Bus;
+    use axum::response::sse::{Event as SseEvent, Sse};
+    use axum::response::Redirect;
+    use axum::routing::post;
+    use futures::stream;
+    use serde_json::Value;
+    use std::convert::Infallible;
 
-    #[test]
-    fn console_layout_renders_all_views_without_clipping() {
-        let (cmd_tx, _cmd_rx) = mpsc::channel(16);
-        let (_upd_tx, upd_rx) = mpsc::channel(16);
-        let mut app = ConsoleApp {
-            cmd_tx,
-            upd_rx,
-            state: ConsoleState::new("http://127.0.0.1:8765".into(), None),
-        };
-        app.state.connected = true;
-        app.state.latency_ms = Some(4.0);
-        app.state.status = json!({ "ok": true, "brain": "brain: test-model" });
-        app.state.mutes = Some(Default::default());
-        app.state.battle = json!({
-            "phase": "active",
-            "opponent": "RivalVT",
-            "our_score": 1200,
-            "opponent_score": 900,
-            "remaining_s": 145,
-            "win_streak": 2,
-            "top_mvps": [{ "name": "Kai", "points": 1000 }],
-            "powerups": [{ "kind": "boosting_glove", "ours": true, "multiplier": 2, "remaining_s": 18 }]
+    async fn spawn_mock_backend() -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/status", get(|| async { Json(json!({ "ok": true })) }))
+            .route("/studio/", get(|| async { Html("<h1>Nova Studio Mock</h1>") }))
+            .route("/studio", get(|| async { Redirect::temporary("/studio/") }))
+            .route("/", get(|| async { Html("<h1>Console Embed Mock</h1>") }))
+            .route(
+                "/say",
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    let has_csrf = headers.get("x-vtuber").and_then(|v| v.to_str().ok()) == Some("1");
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    Json(json!({ "csrf": has_csrf, "auth": auth, "text": body["text"] }))
+                }),
+            )
+            .route(
+                "/events",
+                get(|| async {
+                    let items = vec![
+                        Ok::<_, Infallible>(SseEvent::default().event("meter").data(r#"{"level":0.2}"#)),
+                        Ok::<_, Infallible>(SseEvent::default().event("reply").data(r#"{"text":"hi"}"#)),
+                    ];
+                    Sse::new(stream::iter(items))
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
         });
-        app.state.telemetry = json!({
-            "uptime_s": 42,
-            "bus_events_per_s": 3.2,
-            "counters": { "bus_lagged_total": 0, "bus_missed_events_total": 0 },
-            "machine": { "cpu_pct": 18.0, "nova_cpu_pct": 12.0, "ram_used": 4_000_000_000.0, "ram_total": 16_000_000_000.0 },
-            "histograms": {},
-            "recent_traces": []
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    async fn spawn_gateway(backend_url: String, token: Option<String>) -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let state = build_gateway_state(backend_url, token, origin.clone()).unwrap();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
         });
-        let mut frame = eframe::Frame::_new_kittest();
-        let required = [
-            "Nova",
-            "Hearing",
-            "Voice",
-            "Deafen",
-            "Video",
-            "Desktop",
-            "Studio",
-            "Stop",
-            "Connect",
-            "Conversation",
-            "Calls & Battles",
-            "Avatar & Stage",
-            "Performance",
-            "Thoughts & Pi",
-        ];
-        for view in NavView::ALL {
-            app.state.view = view;
-            for size in [egui::vec2(1024.0, 700.0), egui::vec2(1360.0, 860.0)] {
-                let ctx = egui::Context::default();
-                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-                let render = || egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                };
-                configure_style(&ctx);
-                let mut draw = || {
-                    let mut output =
-                        ctx.run_ui(render(), |ui| eframe::App::ui(&mut app, ui, &mut frame));
-                    output.textures_delta.clear();
-                    output.shapes
-                };
-                draw();
-                let shapes = draw();
-                for label in required {
-                    assert!(
-                        shapes.iter().any(|shape| {
-                            matches!(&shape.shape, egui::Shape::Text(t)
-                                if t.galley.text() == label
-                                && screen.intersect(shape.clip_rect)
-                                    .contains_rect(t.galley.rect.translate(t.pos.to_vec2())))
-                        }),
-                        "Missing or clipped '{label}' in {view:?} at {size:?}"
-                    );
-                }
-            }
-        }
+        origin
     }
 
     #[tokio::test]
-    async fn client_talks_to_remote_nova_api_with_csrf_header() {
-        let bus = Bus::new();
-        let meter = Arc::new(Mutex::new(vtuber::session::Meter::default()));
-        let muted = Arc::new(AtomicBool::new(false));
-        let status = Arc::new(Mutex::new(json!({ "ok": true, "brain": "brain: test" })));
-        let url = vtuber::ui::serve(bus, meter, muted, status, 0).await.unwrap();
-        let client = client::BackendClient::new(url, None).unwrap();
+    async fn proxies_studio_embed_csrf_redirect_and_sse() {
+        let backend = spawn_mock_backend().await;
+        let gw = spawn_gateway(backend, Some("secret-tok".into())).await;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
 
-        let st = client.get_json("/status").await.unwrap();
-        assert_eq!(st["ok"], true);
-        let tel = client.get_json("/telemetry").await.unwrap();
-        assert!(tel.get("histograms").is_some());
-        let battle = client.get_json("/stream/battle").await.unwrap();
-        assert_eq!(battle["phase"], "idle");
-        let mutes_err = client.get_json("/mutes").await.unwrap_err().to_string();
-        assert!(mutes_err.contains("Mute controls unavailable"), "{mutes_err}");
+        let studio = vtuber::usage::send_free(http.get(format!("{gw}/studio/"))).await.unwrap();
+        assert_eq!(studio.status(), StatusCode::OK);
+        assert_eq!(studio.headers().get("cross-origin-opener-policy").unwrap(), "same-origin");
+        assert_eq!(studio.headers().get("cross-origin-embedder-policy").unwrap(), "require-corp");
+        assert!(studio.text().await.unwrap().contains("Nova Studio Mock"));
 
-        let mut sse = client.open_sse().await.unwrap();
-        client.post_json("/say", &json!({ "text": "hello remote console" })).await.unwrap();
+        let embed = vtuber::usage::send_free(http.get(format!("{gw}/?embed=studio"))).await.unwrap();
+        assert_eq!(embed.status(), StatusCode::OK);
+        assert!(embed.text().await.unwrap().contains("Console Embed Mock"));
 
-        let mut parser = client::SseParser::default();
-        let got_typed = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let chunk = sse.chunk().await.unwrap().expect("sse open");
-                for (ev_name, data) in parser.push(&chunk) {
-                    if ev_name == "message"
-                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&data)
-                        && v["type"] == vtuber::events::TYPED_TEXT
-                    {
-                        return v;
-                    }
-                }
-            }
-        })
+        let redir = vtuber::usage::send_free(http.get(format!("{gw}/studio"))).await.unwrap();
+        assert_eq!(redir.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(redir.headers().get(LOCATION).unwrap(), "/studio/");
+
+        let say = vtuber::usage::send_free(
+            http.post(format!("{gw}/say"))
+                .header("x-vtuber", "1")
+                .json(&json!({ "text": "hello" })),
+        )
         .await
-        .expect("received typed_text over SSE");
-        assert_eq!(got_typed["data"]["text"], "hello remote console");
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+        assert_eq!(say["csrf"], true);
+        assert_eq!(say["auth"], "Bearer secret-tok");
+        assert_eq!(say["text"], "hello");
 
-        let int_err = client.post_json("/interrupt", &json!({})).await.unwrap_err().to_string();
-        assert!(int_err.contains("brain offline"), "{int_err}");
-        assert!(!int_err.contains("x-vtuber"), "{int_err}");
+        let mut sse = vtuber::usage::send_free(http.get(format!("{gw}/events"))).await.unwrap();
+        assert_eq!(sse.status(), StatusCode::OK);
+        let mut seen = String::new();
+        while let Some(chunk) = sse.chunk().await.unwrap() {
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(seen.contains("event: meter"));
+        assert!(seen.contains("event: reply"));
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let store = vtuber::mute::MuteStore::open(dir.path().join("mutes.json")).unwrap();
-        let local = Arc::new(AtomicBool::new(false));
-        let (restart, _) = vtuber::mumble_control::RestartCoordinator::new();
-        let ctrl = vtuber::mumble_control::MumbleController::new(None, restart, true, None, false);
-        ctrl.attach_mutes(store, local);
-        let murl = vtuber::ui::serve_with_avatar_and_mumble(
-            Bus::new(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            0,
-            None,
-            45.0,
-            30,
-            Default::default(),
-            Some(ctrl),
-            None,
+    #[tokio::test]
+    async fn rejects_non_loopback_host() {
+        let backend = spawn_mock_backend().await;
+        let gw = spawn_gateway(backend, None).await;
+        let http = reqwest::Client::new();
+        let r = vtuber::usage::send_free(http.get(format!("{gw}/studio/")).header("host", "evil.example"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn desktop_avatar_enforces_csrf_and_returns_schema() {
+        let backend = spawn_mock_backend().await;
+        let gw = spawn_gateway(backend, None).await;
+        let http = reqwest::Client::new();
+        let st = vtuber::usage::send_free(http.get(format!("{gw}/avatar/desktop")))
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(st.get("running").is_some());
+        assert!(st.get("mode").is_some());
+        assert!(st.get("binary_ready").is_some());
+        assert!(st.get("display").is_some());
+
+        let denied = vtuber::usage::send_free(http.post(format!("{gw}/avatar/desktop")))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn desktop_connect_switches_backend_url_live() {
+        let b1 = spawn_mock_backend().await;
+        let b2 = spawn_mock_backend().await;
+        let gw = spawn_gateway(b1.clone(), None).await;
+        let http = reqwest::Client::new();
+
+        let r = vtuber::usage::send_free(
+            http.post(format!("{gw}/__desktop/connect"))
+                .header("x-vtuber", "1")
+                .json(&json!({ "backend_url": b2 })),
         )
         .await
         .unwrap();
-        let mc = client::BackendClient::new(murl, None).unwrap();
-        let m0 = mc.get_json("/mutes").await.unwrap();
-        assert_eq!(m0["deafened"], false);
-        let m1 = mc
-            .post_json("/mutes", &json!({ "route": "deafened", "muted": true }))
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let st = vtuber::usage::send_free(http.get(format!("{gw}/__desktop/status")))
+            .await
+            .unwrap()
+            .json::<Value>()
             .await
             .unwrap();
-        assert_eq!(m1["deafened"], true);
+        assert_eq!(st["backend_url"], b2);
+        assert_eq!(st["connected"], true);
     }
 }

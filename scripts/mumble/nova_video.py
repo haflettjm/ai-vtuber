@@ -8,6 +8,7 @@ import asyncio
 import collections
 import hashlib
 import json
+import os
 import struct
 import sys
 import time
@@ -230,10 +231,16 @@ class Camera(asyncio.DatagramProtocol):
         self.transport = None
         self.stream = 0
         self.live = None  # (width, height, fps) while announced
+        self.live_bw = 0
+        self._last_state_announce = 0.0
         self.frame = 0
         self.need_key = True
         self.history = collections.OrderedDict()
         self.others = {}  # session: ids of the streams that user shares
+        self._incoming = {}  # (sender, stream, frame_no): dict(frags, total, w, h, ts)
+        self._last_decode = 0.0
+        self._decode_busy = False
+        self._last_sub_refresh = 0.0
         self.connection = client._conn
         self._hook()
 
@@ -285,9 +292,16 @@ class Camera(asyncio.DatagramProtocol):
             session, stream = values.get(1), values.get(2, 0)
             if isinstance(session, int):
                 streams = self.others.setdefault(session, set())
-                (streams.add if values.get(3) else streams.discard)(stream)
+                active = bool(values.get(3))
+                (streams.add if active else streams.discard)(stream)
                 if not streams:
                     del self.others[session]
+                if active and session != self.client.state.session and self.supported and self.crypt:
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(self.subscribe_peer(session, stream))
+                    except RuntimeError:
+                        pass
         elif kind == VIDEO_SUBSCRIBE and self.live:
             values = dict(fields(payload))
             if values.get(1) == self.client.state.session and values.get(2, 0) == self.stream and values.get(4):
@@ -309,24 +323,40 @@ class Camera(asyncio.DatagramProtocol):
         self.need_key = True
         self.report({'keyframe': True})
 
-    async def start(self, width, height, fps, bandwidth):
-        if self.live:
-            self.stop()
-        if not self.supported or not self.crypt:
-            self.report({'video': 'unsupported', 'reason': 'This Mumble server does not carry video'})
-            return
+    async def ensure_udp(self):
         if self.transport is None:
             # A tunnelled packet first: it keeps the voice on the control connection.
             self.send_control(UDP_TUNNEL, bytes([UDP_PING]) + field(1, 1))
             peer = self.client._writer.get_extra_info('peername')
             loop = asyncio.get_running_loop()
             self.transport, _ = await loop.create_datagram_endpoint(lambda: self, remote_addr=peer[:2])
+
+    async def subscribe_peer(self, session, stream):
+        try:
+            if not self.supported or not self.crypt:
+                return
+            await self.ensure_udp()
+            self.ping()
+            self.ping()
+            self.send_control(VIDEO_SUBSCRIBE, field(1, session) + field(2, stream) + field(4, True))
+        except Exception:
+            pass
+
+    async def start(self, width, height, fps, bandwidth):
+        if self.live:
+            self.stop()
+        if not self.supported or not self.crypt:
+            self.report({'video': 'unsupported', 'reason': 'This Mumble server does not carry video'})
+            return
+        await self.ensure_udp()
         for _ in range(3):
             self.ping()
         self.stream += 1
         self.frame, self.need_key = 0, True
         self.history.clear()
         self.live = (width, height, fps)
+        self.live_bw = bandwidth
+        self._last_state_announce = time.monotonic()
         self.send_control(VIDEO_STATE, b''.join(field(n, v) for n, v in [
             (2, self.stream), (3, True), (4, VP8), (5, CAMERA), (6, 'Nova'),
             (7, width), (8, height), (9, fps), (10, bandwidth)]))
@@ -352,6 +382,20 @@ class Camera(asyncio.DatagramProtocol):
         while True:
             await asyncio.sleep(5)
             self.ping()
+            now = time.monotonic()
+            if self.live and (now - self._last_state_announce) >= 15.0:
+                self._last_state_announce = now
+                w, h, fps = self.live
+                self.send_control(VIDEO_STATE, b''.join(field(n, v) for n, v in [
+                    (2, self.stream), (3, True), (4, VP8), (5, CAMERA), (6, 'Nova'),
+                    (7, w), (8, h), (9, fps), (10, self.live_bw or 2_500_000)]))
+            if self.others and (now - self._last_sub_refresh) >= 8.0 and (now - self._last_decode) >= 6.0:
+                self._last_sub_refresh = now
+                for session, streams in list(self.others.items()):
+                    if session == self.client.state.session:
+                        continue
+                    for stream in list(streams):
+                        await self.subscribe_peer(session, stream)
 
     def send(self, data, keyframe):
         if not self.live or not self.transport or (self.need_key and not keyframe):
@@ -375,8 +419,94 @@ class Camera(asyncio.DatagramProtocol):
             plain = self.crypt.decrypt(data)
             if plain[0] == UDP_NACK:
                 self.resend(plain[1:])
+            elif plain[0] == UDP_VIDEO:
+                self._on_incoming_video(plain[1:])
         except (ValueError, IndexError):
             pass
+
+    def _on_incoming_video(self, payload):
+        now = time.monotonic()
+        if self._decode_busy or (now - self._last_decode) < 2.5:
+            return
+        d = {}
+        for n, v in fields(payload):
+            d[n] = v
+        is_key = bool(d.get(8))
+        if not is_key:
+            return
+        sender = d.get(1)
+        stream = d.get(2, 0)
+        frame_no = d.get(3, 0)
+        frag_idx = d.get(5, 0)
+        frag_cnt = d.get(6, 1)
+        chunk = d.get(7, b'')
+        if not isinstance(sender, int) or not isinstance(chunk, bytes) or not chunk:
+            return
+        if not (1 <= frag_cnt <= 128) or not (0 <= frag_idx < frag_cnt):
+            return
+        w = int(d.get(18, 0) or 1280)
+        h = int(d.get(19, 0) or 720)
+        key = (sender, stream, frame_no)
+        entry = self._incoming.get(key)
+        if entry is None:
+            if len(self._incoming) >= 4:
+                oldest = next(iter(self._incoming))
+                self._incoming.pop(oldest, None)
+            entry = {'frags': {}, 'total': frag_cnt, 'w': w, 'h': h, 'ts': now}
+            self._incoming[key] = entry
+        if w and h:
+            entry['w'], entry['h'] = w, h
+        entry['frags'][frag_idx] = chunk
+        if len(entry['frags']) >= entry['total']:
+            self._incoming.pop(key, None)
+            vp8 = b''.join(entry['frags'][i] for i in range(entry['total']) if i in entry['frags'])
+            if vp8:
+                self._decode_busy = True
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(self._decode_vp8_keyframe(sender, vp8, entry['w'], entry['h']))
+                except RuntimeError:
+                    self._decode_busy = False
+
+    async def _decode_vp8_keyframe(self, sender, vp8_bytes, width, height):
+        try:
+            w = max(16, min(4096, int(width or 1280)))
+            h = max(16, min(4096, int(height or 720)))
+            ivf = (
+                b'DKIF'
+                + struct.pack('<HH4sHHII', 0, 32, b'VP80', w, h, 30, 1)
+                + struct.pack('<II', 1, 0)
+                + struct.pack('<IQ', len(vp8_bytes), 0)
+                + vp8_bytes
+            )
+            proc = await asyncio.create_subprocess_exec(
+                'ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'ivf', '-i', 'pipe:0',
+                '-frames:v', '1', '-vf', "scale='min(960,iw)':-2",
+                '-f', 'image2', '-vcodec', 'mjpeg', '-q:v', '6', 'pipe:1',
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(ivf), timeout=3.0)
+            if proc.returncode == 0 and stdout.startswith(b'\xff\xd8'):
+                os.makedirs('data/mumble', exist_ok=True)
+                img_tmp = 'data/mumble/.incoming-latest.jpg.tmp'
+                img_out = 'data/mumble/incoming-latest.jpg'
+                meta_tmp = 'data/mumble/.incoming.json.tmp'
+                meta_out = 'data/mumble/incoming.json'
+                with open(img_tmp, 'wb') as fh:
+                    fh.write(stdout)
+                os.replace(img_tmp, img_out)
+                user = self.client.state.users.get(sender)
+                sender_name = user.name if user is not None else 'caller'
+                with open(meta_tmp, 'w', encoding='utf-8') as fh:
+                    json.dump({'wall': time.time(), 'sender': sender_name}, fh)
+                os.replace(meta_tmp, meta_out)
+                self._last_decode = time.monotonic()
+        except Exception:
+            pass
+        finally:
+            self._decode_busy = False
 
     def resend(self, payload):
         top = list(fields(payload))

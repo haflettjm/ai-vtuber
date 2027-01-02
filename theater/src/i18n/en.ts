@@ -68,6 +68,11 @@ export const en: Trans = {
       dark: 'Dark city',
       transparent: 'No Background',
       beach3d: 'Beach',
+      bowroom: 'Bow Room',
+      streameroffice: 'Streamer Office',
+      afterhours: 'After Hours',
+      neonarcade: 'Neon Arcade',
+      moongarden: 'Moon Garden',
       void: 'Empty',
     },
     switchOutfit: {

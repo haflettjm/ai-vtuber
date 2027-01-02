@@ -13,10 +13,20 @@ use std::time::SystemTime;
 
 // ---------- personality ----------
 
-/// Reads the personality. It is read again every turn, so edits to the file apply on the next
-/// reply. A file that cannot be read gives [`DEFAULT_PERSONA`].
+/// Reads the personality and appends a sibling `bio.md` when present. It is read again every turn,
+/// so edits to either file apply on the next reply. A missing main file gives [`DEFAULT_PERSONA`].
 pub fn load_persona(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_else(|_| DEFAULT_PERSONA.to_string())
+    let mut base = std::fs::read_to_string(path).unwrap_or_else(|_| DEFAULT_PERSONA.to_string());
+    if let Some(bio_path) = path.parent().map(|d| d.join("bio.md"))
+        && let Ok(bio) = std::fs::read_to_string(bio_path)
+    {
+        let bio = bio.trim();
+        if !bio.is_empty() {
+            base.push_str("\n\n");
+            base.push_str(bio);
+        }
+    }
+    base
 }
 
 /// The personality that is built into the program.
@@ -300,7 +310,16 @@ impl MoodChange {
     /// The thinker looks back at an exchange the speaker already reacted to, so it may calm
     /// her down but not count the same excitement a second time.
     pub fn after_reply(&self) -> Self {
-        Self { energy_delta: self.energy_delta.min(0.0), ..self.clone() }
+        let valence_delta = if self.valence_delta > 0.0 {
+            (self.valence_delta * 0.2).min(0.02)
+        } else {
+            self.valence_delta
+        };
+        Self {
+            valence_delta,
+            energy_delta: self.energy_delta.min(0.0),
+            ..self.clone()
+        }
     }
 }
 
@@ -342,8 +361,17 @@ impl Mood {
             let d = d.clamp(-cfg.max_step, cfg.max_step);
             let edge = if d > 0.0 { high } else { low };
             let room = ((edge - from).abs() / (edge - baseline).abs().max(0.01)).min(1.0);
-            let away = (from - baseline) * d >= 0.0;
-            let weight = if away { room * room * (d.abs() / 0.1).min(1.0) } else { 1.0 };
+            let delta_from_base = from - baseline;
+            let away = delta_from_base * d > 0.0 || (delta_from_base.abs() < 1e-6 && d > 0.0);
+            let weight = if away {
+                let small = if d < 0.0 { 1.0 } else { (d.abs() / 0.1).min(1.0) };
+                room * room * small
+            } else if delta_from_base * d < 0.0 {
+                // Returning toward baseline from an elevated or low state lands crisply.
+                1.25
+            } else {
+                1.0
+            };
             (from + d * weight).clamp(low, high)
         };
         let from = self.decayed(cfg, now);
@@ -383,13 +411,23 @@ impl Mood {
             if low { "quiet, plain and gentle, few jokes" }
             else if high && self.valence < -0.12 { "sharp, bossy, quick to snap back" }
             else { "subdued and guarded, less playful, softens when they are kind" }
-        } else if self.valence >= 0.18 {
-            if low { "soft, slow and affectionate" }
-            else if high { "loud, unhinged and showing off" }
-            else { "warm, cocky, a little clingy" }
-        } else if low { "lazy and dry, bored, fishing for attention" }
-        else if high { "quick, bratty and restless" }
-        else { "relaxed, playful, a little flirty" }
+        } else {
+            match self.label.as_str() {
+                "bratty" | "defensive" | "feisty" => "playfully defensive, bratty, pushing back",
+                "salty" | "unimpressed" | "skeptical" | "annoyed" => "dry, unimpressed, a little salty",
+                "curious" | "intrigued" | "focused" => "curious, engaged, direct",
+                "teasing" | "smug" | "cheeky" | "mischievous" => "cheeky, teasing, confident",
+                "shy" | "flustered" => "a little flustered, deflecting with attitude",
+                _ if self.valence >= 0.26 => {
+                    if low { "soft, slow and affectionate" }
+                    else if high { "loud, unhinged and showing off" }
+                    else { "warm, cocky, a little clingy" }
+                }
+                _ if low => "lazy and dry, bored, fishing for attention",
+                _ if high => "quick, bratty and restless",
+                _ => "relaxed, playful, a little flirty",
+            }
+        }
     }
 }
 
@@ -527,5 +565,47 @@ mod tests {
         assert_eq!(m(-0.3, 0.8).delivery_hint(), "sharp, bossy, quick to snap back");
         assert_eq!(m(-0.3, 0.55).delivery_hint(), "subdued and guarded, less playful, softens when they are kind");
         assert_eq!(m(-0.3, 0.2).delivery_hint(), "quiet, plain and gentle, few jokes");
+    }
+
+    #[test]
+    fn thinker_after_reply_does_not_ratchet_positive_valence_and_pushback_lands() {
+        let cfg = MoodConfig { baseline_valence: 0.05, baseline_energy: 0.55, half_life_s: 150.0, energy_half_life_s: 45.0, max_step: 0.15, ..Default::default() };
+        let positive = MoodChange { valence_delta: 0.08, energy_delta: 0.05, label: "warm".into(), ..Default::default() };
+        let after = positive.after_reply();
+        assert!(after.valence_delta <= 0.02, "valence_delta={}", after.valence_delta);
+        assert_eq!(after.energy_delta, 0.0);
+
+        let negative = MoodChange { valence_delta: -0.10, energy_delta: 0.0, label: "salty".into(), ..Default::default() };
+        assert_eq!(negative.after_reply().valence_delta, -0.10);
+
+        let mut m = Mood::baseline(&cfg, 0.0);
+        for turn in 1..20 {
+            m = m.apply(&positive, &cfg, turn as f64 * 15.0);
+            m = m.apply(&positive.after_reply(), &cfg, turn as f64 * 15.0 + 4.0);
+        }
+        let peak = m.valence;
+        let dropped = m.apply(&negative, &cfg, 20.0 * 15.0);
+        assert!(peak - dropped.valence >= 0.12, "peak={peak} dropped={}", dropped.valence);
+
+        let base_to_neg = Mood::baseline(&cfg, 0.0).apply(&MoodChange { valence_delta: -0.05, ..Default::default() }, &cfg, 0.0);
+        assert!((base_to_neg.valence - 0.0).abs() < 1e-6, "base_to_neg={}", base_to_neg.valence);
+
+        let labeled = |label: &str| Mood { valence: 0.22, energy: 0.55, label: label.into(), reason: String::new(), updated: 0.0, session: String::new() };
+        assert_eq!(labeled("bratty").delivery_hint(), "playfully defensive, bratty, pushing back");
+        assert_eq!(labeled("salty").delivery_hint(), "dry, unimpressed, a little salty");
+        assert_eq!(labeled("curious").delivery_hint(), "curious, engaged, direct");
+        assert_eq!(labeled("x").delivery_hint(), "relaxed, playful, a little flirty");
+    }
+
+    #[test]
+    fn load_persona_appends_sibling_bio_md() {
+        let dir = tempfile::tempdir().unwrap();
+        let actor = dir.path().join("actor.md");
+        let bio = dir.path().join("bio.md");
+        std::fs::write(&actor, "# Nova\nBase actor.").unwrap();
+        assert_eq!(load_persona(&actor), "# Nova\nBase actor.");
+        std::fs::write(&bio, "## Bio & Canon\nLoves Sanrio.").unwrap();
+        let combined = load_persona(&actor);
+        assert!(combined.contains("Base actor.") && combined.contains("Loves Sanrio."), "{combined}");
     }
 }

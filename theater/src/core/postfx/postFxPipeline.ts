@@ -91,16 +91,6 @@ export class PostFxPipeline {
     this.composer = new EffectComposer(renderer, renderTarget);
     this.composer.setPixelRatio(pixelRatio);
 
-    // 内存优化：释放 EffectComposer 幽灵冗余渲染缓冲 (Ghost RenderTarget Release)
-    // Three.js 默认克隆出双缓冲用于 Ping-Pong，但当前管线调色已并入 OutputPass，
-    // 全链路为 RenderPass ➔ Bloom (原地叠加) ➔ OutputPass (直出屏幕 Canvas)，
-    // renderTarget1 (writeBuffer) 终生不参与任何读写。立即释放并统一指向 renderTarget2，立省 250MB~400MB 显存！
-    if (this.composer.renderTarget1 && this.composer.renderTarget2) {
-      this.composer.renderTarget1.dispose();
-      this.composer.renderTarget1 = this.composer.renderTarget2;
-      this.composer.writeBuffer = this.composer.renderTarget2;
-    }
-
     this.composer.addPass(new RenderPass(scene, camera));
     if (this.config.bloom.strength > 0.001) this.addBloom(pixelRatio, mobile);
     this.addOutputPass();

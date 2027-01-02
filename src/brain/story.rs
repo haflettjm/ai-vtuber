@@ -142,7 +142,7 @@ mod tests {
     impl Setup {
         async fn say(&self, text: &str) -> Vec<Msg> {
             let tag = SpeakerTag::owner_typed("Host");
-            self.brain.clone().turn(vec![text.into()], vec![], "typed", tag, false, CancelToken::new(), None).await;
+            self.brain.clone().turn(vec![text.into()], vec![], "typed", tag, false, CancelToken::new(), None, None).await;
             self.prompts.lock().unwrap().last().unwrap().clone()
         }
         async fn turns(&self, session: &str, n: usize) {

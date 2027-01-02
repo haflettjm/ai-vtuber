@@ -1,6 +1,6 @@
-/** What the desktop app shows around Nova: a box to type to her, a menu button and corners to resize. */
+/** Message, Studio and window controls for the desktop avatar. */
 import React, { useEffect, useRef, useState } from 'react';
-import { Menu, Send } from 'lucide-react';
+import { ExternalLink, Menu, Send } from 'lucide-react';
 import { startNativeCornerResize } from '@/core/gesture/adapters/tauriWindow';
 import type { ResizeCorner } from '@/core/gesture/types';
 import { holdPetUi, releasePetUi } from '@/hooks/usePetUiVisibility';
@@ -18,6 +18,7 @@ export const NovaDesktop: React.FC<{ visible: boolean; show: () => void }> = ({ 
   const [text, setText] = useState('');
   const [problem, setProblem] = useState('');
   const [sending, setSending] = useState(false);
+  const [openingStudio, setOpeningStudio] = useState(false);
   const box = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -30,12 +31,12 @@ export const NovaDesktop: React.FC<{ visible: boolean; show: () => void }> = ({ 
     return () => window.removeEventListener('nova-talk', talk);
   }, [show]);
 
-  // Do not hide the box while there is something in it.
+  // Keep the controls visible while composing or opening Studio.
   useEffect(() => {
-    if (text || problem) holdPetUi(HOLD);
+    if (text || problem || openingStudio) holdPetUi(HOLD);
     else releasePetUi(HOLD);
     return () => releasePetUi(HOLD);
-  }, [text, problem]);
+  }, [text, problem, openingStudio]);
 
   const send = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -58,15 +59,30 @@ export const NovaDesktop: React.FC<{ visible: boolean; show: () => void }> = ({ 
     await invoke('open_menu').catch((err) => console.warn('menu', err));
   };
 
+  const openStudio = async () => {
+    if (openingStudio) return;
+    setOpeningStudio(true);
+    setProblem('');
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('open_studio');
+    } catch (error) {
+      setProblem(`Could not open Studio. ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setOpeningStudio(false);
+    }
+  };
+
   if (!visible) return null;
-  const button = 'grid h-9 w-9 shrink-0 place-items-center rounded-full text-white/80 hover:bg-white/15 hover:text-white disabled:opacity-40';
+  const feedback = 'transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-white/80 disabled:opacity-50';
+  const button = `grid h-9 w-9 shrink-0 place-items-center rounded-full text-white/80 hover:bg-white/15 hover:text-white active:bg-white/25 ${feedback}`;
   return (
     <>
       {(Object.keys(CORNERS) as ResizeCorner[]).map((corner) => (
         <div
           key={corner}
           data-nova-ui=""
-          className={`absolute z-20 h-6 w-6 border-white/70 ${CORNERS[corner]}`}
+          className={`absolute z-20 h-6 w-6 border-white/15 transition-colors hover:border-white/65 active:border-white ${CORNERS[corner]}`}
           onPointerDown={(e) => {
             if (e.button !== 0) return;
             e.preventDefault();
@@ -74,10 +90,21 @@ export const NovaDesktop: React.FC<{ visible: boolean; show: () => void }> = ({ 
           }}
         />
       ))}
+      <button
+        type="button"
+        data-nova-ui=""
+        onClick={openStudio}
+        disabled={openingStudio}
+        aria-busy={openingStudio}
+        className={`absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-full bg-[#1b1626]/90 px-3 py-2 text-sm font-medium text-white shadow-sm hover:bg-[#302540] active:bg-[#473653] ${feedback}`}
+      >
+        <ExternalLink aria-hidden="true" className="h-4 w-4" />
+        {openingStudio ? 'Opening Studio…' : 'Open Studio'}
+      </button>
       <form
         data-nova-ui=""
         onSubmit={send}
-        className="absolute inset-x-8 bottom-3 z-20 mx-auto max-w-md rounded-3xl border border-white/15 bg-[#1b1626]/90 p-1 text-sm text-white"
+        className="absolute inset-x-8 bottom-3 z-20 mx-auto max-w-md rounded-3xl bg-[#1b1626]/90 p-1 text-sm text-white shadow-sm"
       >
         {problem && <p role="alert" className="px-3 pt-1 text-rose-200">{problem}</p>}
         <div className="flex items-center gap-1">

@@ -61,22 +61,22 @@ export class FaceLayer {
     const table = found.has('Mouth - Smirk') ? ARTIST : found.has('Fcl_MTH_Up') ? VROID : PLAIN, faces = vrm.expressionManager;
     this.recipes = {};
     this.shapes = new Map();
+    this.isPlain = table === PLAIN;
     for (const [word, recipe] of Object.entries(table)) {
-      const known = Object.entries(recipe).filter(([name]) => table === PLAIN ? faces?.getExpression(name) : found.has(name));
+      const known = Object.entries(recipe).filter(([name]) => this.isPlain ? faces?.getExpression(name) : found.has(name));
       if (!known.length) continue;
       this.recipes[word] = Object.fromEntries(known);
       for (const [name] of known) {
         if (this.shapes.has(name)) continue;
-        // The expression manager clears each shape it knows before it adds up what wants it. With an entry of its
-        // own, a shape that her moods use too gets the sum instead of being wiped.
-        const id = table === PLAIN ? name : `move:${name}`, standard = STANDARD.test(name), most = Math.max(...Object.values(table).map(r => r[name] ?? 0));
-        if (table !== PLAIN && !standard && !faces?.getExpression(id)) {
+        // On non-plain avatars, write custom morphs directly after vrm.update() so expressionManager never wipes shared targets.
+        const id = this.isPlain ? name : `move:${name}`, standard = STANDARD.test(name), most = Math.max(...Object.values(table).map(r => r[name] ?? 0));
+        if (!this.isPlain && !standard && !faces?.getExpression(id) && typeof faces?.registerExpression === 'function') {
           const own = new VRMExpression(id);
           for (const { mesh, index } of found.get(name)) own.addBind(new VRMExpressionMorphTargetBind({ primitives: [mesh], index, weight: MOST }));
-          faces?.registerExpression(own);
+          faces.registerExpression(own);
         }
-        this.shapes.set(name, { ...still(), id, most: table === PLAIN ? 1 : MOST, standard,
-          zone: table === PLAIN ? WORDS[word] : zone(name), lively: !/blink|eye_(close|joy)/i.test(name),
+        this.shapes.set(name, { ...still(), id, most: this.isPlain ? 1 : MOST, standard, binds: this.isPlain ? null : found.get(name),
+          zone: this.isPlain ? WORDS[word] : zone(name), lively: !/blink|eye_(close|joy)/i.test(name),
           // Bigger changes take a little longer, so that no frame brings more than .15 of a shape.
           speed: Math.min(/blink|eye_(close|joy)/i.test(name) ? 24 : 13, 23.5 / most), phase: this.shapes.size * 1.7, idle: true });
       }
@@ -84,7 +84,7 @@ export class FaceLayer {
   }
 
   /** `list` comes from `looks` in face.js, `time` is where the move is now, or null when none plays. */
-  update(dt, list, time, speaking) {
+  update(dt, list, time, speaking, directMorphs = false) {
     const step = Math.min(dt, .05), faces = this.vrm.expressionManager, goals = {}, on = { mouth: 0, eyes: 0, brow: 0 };
     this.clock += step;
     const talk = glide(this.talk, speaking ? 1 : 0, speaking ? 16 : 7, step);
@@ -113,6 +113,12 @@ export class FaceLayer {
       const v = Math.max(0, glide(s, (goals[name] ?? 0) * alive, s.speed, step));
       if (!v && s.idle) continue;
       if (s.standard) { this.standard[name] = v; s.idle = !v; continue; }
+      if (directMorphs && s.binds) {
+        const clamped = Math.max(0, Math.min(s.most, v));
+        for (const { mesh, index } of s.binds) mesh.morphTargetInfluences[index] = clamped;
+        faces?.setValue(s.id, 0);
+        s.put = 0; s.idle = !v; continue;
+      }
       // A mood that uses the same expression keeps what it asked for; what this wrote last time does not count.
       const mood = faces?.getValue(s.id) ?? 0;
       faces?.setValue(s.id, Math.max(mood === s.put ? 0 : mood, v / s.most));

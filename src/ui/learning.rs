@@ -197,7 +197,7 @@ mod tests {
 
         let d = p.data().await;
         assert_eq!((d["proposals"][0]["state"].as_str(), d["proposals"][0]["why"].as_str(), d["lessons"][0]["text"].as_str()), (Some("staged"), Some(EVIL), Some(EVIL)));
-        assert_eq!((d["status"]["on"].as_bool(), d["settings"]["reviewer"].as_str()), (Some(false), Some("off")));
+        assert_eq!((d["status"]["on"].as_bool(), d["settings"]["reviewer"].as_str()), (Some(true), Some("service")));
 
         let id = json!({"id": "p1"});
         let (a, b) = tokio::join!(p.post("approve", id.clone()), p.post("approve", id.clone()));
@@ -267,6 +267,7 @@ mod tests {
     #[tokio::test]
     async fn the_reviewer_is_chosen_here_and_no_other_way() {
         let p = page().await;
+        assert_eq!(p.post("settings", json!({"reviewer": "off"})).await.0, 200);
         assert_eq!(p.post("run", json!({})).await.0, 409, "off");
         let choose = |reviewer: &str, address: &str| p.post("settings", json!({"reviewer": reviewer, "address": address, "model": "qwen", "idle": true}));
         assert_eq!(choose("local", "https://api.elsewhere.org/v1").await.0, 400);
@@ -277,8 +278,8 @@ mod tests {
         assert_eq!((code, v["address"].as_str()), (200, Some("http://127.0.0.1:9/v1")));
         let d = p.data().await;
         assert_eq!((d["status"]["on"].as_bool(), d["settings"]["idle"].as_bool()), (Some(true), Some(true)));
-        // The page is told nothing about auto_apply, and sending it does nothing.
-        assert!(d["settings"].get("auto_apply").is_none());
+        // auto_apply is exposed for the Learning page toggle while config stays false.
+        assert_eq!(d["settings"]["auto_apply"].as_bool(), Some(true));
         assert_eq!(p.post("settings", json!({"reviewer": "off", "auto_apply": true})).await.0, 200);
         assert!(!p.learner.config().evolve.auto_apply);
     }

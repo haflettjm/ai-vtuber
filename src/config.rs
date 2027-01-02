@@ -232,8 +232,9 @@ pub fn parse_dotenv_value(contents: &str, key: &str) -> Option<String> {
     found
 }
 
-/// Reads `key` from process environment first, falling back to `.env` in the working directory.
-/// None when it is missing or empty in both.
+/// Reads `key` from process environment first, falling back to `.env`, `data/runtime.env`,
+/// `container-data/runtime.env`, and (for API key variables on native runs) the user's bash
+/// profile. None when missing or empty in all of them.
 pub fn env_var(key: &str) -> Option<String> {
     if let Ok(v) = std::env::var(key) {
         let trimmed = v.trim();
@@ -241,8 +242,67 @@ pub fn env_var(key: &str) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    let contents = std::fs::read_to_string(".env").ok()?;
-    parse_dotenv_value(&contents, key)
+    if let Some(val) = env_var_from_files(key, &[".env", "data/runtime.env", "container-data/runtime.env"]) {
+        return Some(val);
+    }
+    bash_profile_var(key)
+}
+
+#[cfg(test)]
+fn bash_profile_var(_key: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(test))]
+fn bash_profile_var(key: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    let valid_ident = !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && (key.ends_with("_API_KEY") || key.ends_with("_LLM_KEY"));
+    if !valid_ident {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(key) {
+        return hit.clone();
+    }
+    let mut found = std::process::Command::new("bash")
+        .args(["-lic", &format!("printenv {key}")])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        });
+    if found.is_none() && key == "OPENSCALE_API_KEY" {
+        if let Ok(home) = std::env::var("HOME") {
+            let path = std::path::Path::new(&home).join(".config/openscale/api-key");
+            found = std::fs::read_to_string(path).ok().and_then(|s| {
+                let t = s.trim().to_string();
+                (!t.is_empty()).then_some(t)
+            });
+        }
+    }
+    cache.lock().unwrap().insert(key.to_string(), found.clone());
+    found
+}
+
+fn env_var_from_files(key: &str, files: &[&str]) -> Option<String> {
+    for path in files {
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if let Some(val) = parse_dotenv_value(&contents, key) {
+            return Some(val);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -268,5 +328,25 @@ mod tests {
         assert_eq!(super::parse_dotenv_value(raw, "PLAIN").as_deref(), Some("abc123"));
         assert_eq!(super::parse_dotenv_value(raw, "QUOTED").as_deref(), Some("hello world"));
         assert_eq!(super::parse_dotenv_value(raw, "SINGLE").as_deref(), Some("xyz#789"));
+    }
+
+    #[test]
+    fn env_var_from_files_respects_fallback_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join(".env");
+        let f2 = dir.path().join("data.env");
+        let f3 = dir.path().join("container.env");
+        std::fs::write(&f1, "FIRST=one\n").unwrap();
+        std::fs::write(&f2, "FIRST=two\nSECOND=from_data\n").unwrap();
+        std::fs::write(&f3, "SECOND=from_container\nTHIRD=from_container\n").unwrap();
+        let paths = [
+            f1.to_str().unwrap(),
+            f2.to_str().unwrap(),
+            f3.to_str().unwrap(),
+        ];
+        assert_eq!(super::env_var_from_files("FIRST", &paths).as_deref(), Some("one"));
+        assert_eq!(super::env_var_from_files("SECOND", &paths).as_deref(), Some("from_data"));
+        assert_eq!(super::env_var_from_files("THIRD", &paths).as_deref(), Some("from_container"));
+        assert_eq!(super::env_var_from_files("MISSING", &paths), None);
     }
 }

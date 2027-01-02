@@ -13,7 +13,7 @@ use vtuber::asr::WhisperEngine;
 use vtuber::audio::{list_mics, Source};
 use vtuber::audit::{AuditStore, ReviewQueue};
 use vtuber::avatar::{backend_from_config, AvatarRig, DryRunAvatar};
-use vtuber::computer::{DryRunComputer, KillSwitch};
+use vtuber::computer::KillSwitch;
 use vtuber::session::Session;
 use vtuber::vad::SileroVad;
 use std::sync::{Arc, Mutex};
@@ -273,6 +273,10 @@ async fn listen(
         if !c.is_running() { connection = None; startup_error = Some("Voice service disconnected during startup".into()); }
     }
     if let Some(VoiceConnection::Mumble(c)) = connection.as_mut() { c.report_to(session.call_voices.clone()); }
+    let configured_local_mic = cfg.audio.device.clone();
+    if args.file.is_none() && !args.remote_audio {
+        session.set_local_mic_device(configured_local_mic);
+    }
     if let Some(c) = &connection {
         let (source, sink, service) = match c {
             VoiceConnection::Mumble(c) => (&c.source, &c.sink, "mumble"),
@@ -295,7 +299,9 @@ async fn listen(
     if args.remote_audio || connection.is_some() || rejoin.is_some() {
         cfg.situation.mode = "voice_call".into();
         cfg.identity.untrusted_mic = true;
-        cfg.identity.enabled = false;
+        if args.remote_audio {
+            cfg.identity.enabled = false;
+        }
         cfg.identity.auto_enroll_owner = false;
         cfg.identity.unknown_mic_policy = "tag".into();
         cfg.operator.ignore_unknown_speakers = false;
@@ -423,8 +429,8 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
     };
     if cfg.llm.backend != "api" {
         return match vtuber::llm::from_config(&cfg.llm).await {
-            Ok(llm) => match vtuber::llm::from_config(&thinker_cfg(cfg, &cfg.llm, false)).await {
-                Ok(thinker) => finish_brain(cfg, session_id, session, status, llm, thinker, &cfg.llm.model, &cfg.llm.backend).await,
+            Ok(llm) => match vtuber::llm::from_config(&thinker_cfg(cfg, &cfg.llm, false, "", "")).await {
+                Ok(thinker) => finish_brain(cfg, session_id, session, status, llm, thinker, None, &cfg.llm.model, &cfg.llm.backend).await,
                 Err(e) => off(format!("{e:#}")),
             },
             Err(e) => off(format!("{e:#}")),
@@ -432,9 +438,22 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
     }
     let brains = Brains::open(cfg);
     brains.share();
-    let clients = brains.client(|b| LlmConfig { slot_id: b.llm.slot_id.or(Some(0)), ..b.llm.clone() })
-        .and_then(|talks| Ok((talks, brains.client(|b| thinker_cfg(cfg, &b.llm, b.thinks))?)));
-    let (llm, thinker) = match clients { Ok(c) => c, Err(e) => return off(e.to_string()) };
+    use vtuber::llm::brains::BrainRole;
+    let clients = brains
+        .client_for(BrainRole::Speaker, |b| LlmConfig { slot_id: b.llm.slot_id.or(Some(0)), ..b.llm.clone() })
+        .and_then(|talks| {
+            let thinker = brains.client_for(BrainRole::Thinker, |b| thinker_cfg(cfg, &b.llm, b.thinks, &b.thinker_model, &b.thinker_effort))?;
+            let vision = brains.client_for(BrainRole::Vision, |b| LlmConfig {
+                vision: "on".into(),
+                reasoning_effort: "off".into(),
+                reasoning_budget_tokens: Some(0),
+                max_tokens: 220,
+                timeout_s: b.llm.timeout_s.max(25),
+                ..b.llm.clone()
+            })?;
+            Ok((talks, thinker, vision))
+        });
+    let (llm, thinker, vision) = match clients { Ok(c) => c, Err(e) => return off(e.to_string()) };
     let now = brains.now().llm.clone();
     // Check the model name without delaying startup.
     let st = status.clone();
@@ -442,7 +461,7 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
         let account = Arc::new(account);
         vtuber::usage::watch_balance(move || { let account = account.clone(); Box::pin(async move { account.balance().await }) });
     }
-    let brain = finish_brain(cfg, session_id, session, status, llm, thinker, &now.model, &now.base_url).await;
+    let brain = finish_brain(cfg, session_id, session, status, llm, thinker, Some(vision), &now.model, &now.base_url).await;
     if brain.is_some() {
         tokio::spawn(async move {
             let Ok(check) = OpenAiCompat::from_env(&now) else { return };
@@ -470,6 +489,7 @@ async fn finish_brain(
     status: Arc<Mutex<serde_json::Value>>,
     llm: Arc<dyn Llm>,
     thinker: Arc<dyn Llm>,
+    vision: Option<Arc<dyn Llm>>,
     model: &str,
     via: &str,
 ) -> Option<Arc<Brain>> {
@@ -483,7 +503,16 @@ async fn finish_brain(
         Ok(e) => e,
         Err(e) => return off(e.to_string()),
     };
-    let mem = match Memory::open(&cfg.brain.memory_db).await {
+    let turso_url = std::env::var("TURSO_DATABASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.brain.turso_url.trim().to_string());
+    let turso_token = std::env::var("TURSO_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mem = match Memory::open_with_turso(&cfg.brain.memory_db, &turso_url, turso_token).await {
         Ok(m) => m,
         Err(e) => return off(e.to_string()),
     };
@@ -521,6 +550,22 @@ async fn finish_brain(
         Arc::new(DryRunAvatar::new())
     });
     let rig = AvatarRig::new(av_backend, kill.clone(), session.bus.clone()).with_enabled(cfg.avatar.enabled);
+    let rig = if cfg.avatar.osc_listen_addr.trim().is_empty() {
+        rig
+    } else {
+        match rig.clone().with_osc_listener(&cfg.avatar.osc_listen_addr) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("VRChat OSC listener off ({}): {e}", cfg.avatar.osc_listen_addr);
+                rig
+            }
+        }
+    };
+    let computer_backend = vtuber::computer::backend_from_config(&cfg.computer, kill.clone())
+        .unwrap_or_else(|e| {
+            eprintln!("Computer backend fallback to dry-run: {e}");
+            Arc::new(vtuber::computer::DryRunComputer::new())
+        });
     let mut brain = Brain::new(
         cfg.brain.clone(),
         cfg.mood.clone(),
@@ -531,13 +576,19 @@ async fn finish_brain(
         session_id.to_string(),
         session.bus.clone(),
     )
-    .with_computer(cfg.computer.clone(), kill, Arc::new(DryRunComputer::new()))
+    .with_computer(cfg.computer.clone(), kill, computer_backend)
     .with_avatar(rig)
     .with_operator(op_cfg)
     .with_speaker_registry(speaker_reg)
     .with_situation(cfg.situation.clone())
     .with_emotes(&cfg.emotes, cfg.avatar.enabled && cfg.avatar.backend != "dry-run");
+    if let Some(v) = vision { brain = brain.with_vision(v); }
     if let Some(gate) = session.active_input_gate() { brain = brain.with_input_gate(gate); }
+    if session.remote_source.borrow().is_some() {
+        if let Some(local_gate) = session.local_input_gate() {
+            brain = brain.with_local_input_gate(local_gate);
+        }
+    }
     brain = brain.with_call_voices(session.call_voices.clone()).with_ear(session.ear.clone());
     if let Some(store) = &session.mutes { brain = brain.with_output_gate(store.output_gate()).with_deafen_gate(store.deafen_gate()); }
 
@@ -578,8 +629,8 @@ async fn finish_brain(
         "avatar_policy": avatar_policy_name,
     });
 
-    // New moves need long answers, so they get their own client for the same model.
-    match Brains::shared().unwrap_or_else(|| Brains::open(cfg)).client(|b| vtuber::moves::llm_config(&b.llm)) {
+    // Key-pose specs are short plain lines; route them to the fast Speaker model so moves arrive in time for the line.
+    match Brains::shared().unwrap_or_else(|| Brains::open(cfg)).client_for(vtuber::llm::brains::BrainRole::Speaker, |b| vtuber::moves::llm_config(&b.llm)) {
         _ if cfg.llm.backend != "api" => vtuber::moves::start(thinker_moves, session.bus.clone()),
         Ok(llm) => vtuber::moves::start(llm, session.bus.clone()),
         Err(e) => eprintln!("New moves off: {e:#}"),
@@ -587,6 +638,17 @@ async fn finish_brain(
     vtuber::moves::use_skills(cfg.brain.skill_folders(), brain.embedder());
     let pi = vtuber::pi_harness::PiHarness::new(cfg.pi.clone(), session.bus.clone(), cfg.ui.port);
     let brain = brain.with_pi(pi);
+    brain.load_persona_mode().await;
+    {
+        let boot = brain.clone();
+        tokio::spawn(async move {
+            match boot.bootstrap_rag().await {
+                Ok(n) if n > 0 => eprintln!("RAG bootstrap indexed {n} document(s) into Turso"),
+                Ok(_) => {}
+                Err(e) => eprintln!("RAG bootstrap failed: {e:#}"),
+            }
+        });
+    }
 
     Some(brain)
 }
@@ -594,15 +656,39 @@ async fn finish_brain(
 /// The thinker uses the same backend and model at its own reasoning effort and generous max_tokens.
 /// A remote model counts its reasoning against max_tokens, so it needs room for both.
 /// So does a model on this computer that `reasons` first, which it does only when it is told to.
-fn thinker_cfg(cfg: &config::Config, llm: &LlmConfig, reasons: bool) -> LlmConfig {
-    let thinks = (reasons || !vtuber::llm::is_local_url(&llm.base_url)) && cfg.brain.thinker_effort != "off";
+fn thinker_cfg(
+    cfg: &config::Config,
+    llm: &LlmConfig,
+    reasons: bool,
+    thinker_model: &str,
+    thinker_effort_override: &str,
+) -> LlmConfig {
+    let effort = if thinker_effort_override.trim().is_empty() {
+        cfg.brain.thinker_effort.as_str()
+    } else {
+        thinker_effort_override.trim()
+    };
+    let model = if thinker_model.trim().is_empty() {
+        llm.model.clone()
+    } else {
+        thinker_model.trim().to_string()
+    };
+    let thinks = (reasons || !vtuber::llm::is_local_url(&llm.base_url)) && effort != "off";
     let mut extra_body = llm.extra_body.clone();
-    if reasons && thinks {
-        extra_body.insert("chat_template_kwargs".into(), serde_json::json!({"enable_thinking": true, "reasoning_effort": cfg.brain.thinker_effort}));
+    if reasons && thinks && vtuber::llm::is_local_url(&llm.base_url) {
+        extra_body.insert("chat_template_kwargs".into(), serde_json::json!({"enable_thinking": true, "reasoning_effort": effort}));
     }
+    let reasoning_budget_tokens = if !thinks && vtuber::llm::is_local_url(&llm.base_url) {
+        llm.reasoning_budget_tokens.or(Some(0))
+    } else {
+        llm.reasoning_budget_tokens
+    };
     LlmConfig {
-        reasoning_effort: if thinks { cfg.brain.thinker_effort.clone() } else { "off".into() },
-        max_tokens: if thinks { 4000 } else { 900 },
+        model,
+        reasoning_effort: if thinks { effort.to_string() } else { "off".into() },
+        reasoning_budget_tokens,
+        max_tokens: if thinks { 4000 } else { 650 },
+        timeout_s: llm.timeout_s.max(75),
         slot_id: Some(1),
         extra_body,
         ..llm.clone()

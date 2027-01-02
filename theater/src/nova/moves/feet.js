@@ -16,12 +16,16 @@ export const LEGS = {
   tap: { out: .012, ahead: 0, yaw: 12, heel: .15, knee: .1, free: true },
   pop: { out: .012, ahead: 0, yaw: 0, heel: 0, knee: .3, free: true, up: true },
   tip: { out: .004, ahead: 0, yaw: 4, heel: 1, knee: 0 },
+  wide: { out: .085, ahead: .01, yaw: 11, heel: 0, knee: -.12 },
+  heel: { out: .015, ahead: .15, yaw: 10, heel: 0, toeUp: .48, knee: 0, free: true },
+  curtsy: { out: -.11, ahead: -.14, yaw: 14, heel: .88, knee: .35, free: true },
+  kick: { out: .015, ahead: .18, yaw: 4, heel: 0, knee: 0, free: true, up: true, kick: true },
 };
 /** Seconds that a step takes when nobody is in a hurry, with the time to bring her weight over from the other foot. */
 export const pace = step => .66 + 1.7 * Math.hypot(step.to.x - step.from.x, step.to.z - step.from.z) + 2 * Math.max(0, (step.apart ?? 0) - .26);
 export const SPIN = 270;
 /** Seconds to lift a leg, and to bring her weight from one foot to the other. */
-export const LIFT = .5, SHIFT = .34;
+export const LIFT = .48, SHIFT = .32;
 const SIDES = { left: 1, right: -1 };
 const other = side => side === 'left' ? 'right' : 'left';
 
@@ -31,7 +35,7 @@ function spot(side, leg, base, rest) {
   return { x: base.x + x * c + z * s, z: base.z - x * s + z * c, yaw: base.yaw + SIDES[side] * yaw };
 }
 // The front of the foot stays: she turns on it without a step.
-const same = (a, b) => Math.hypot(a.x - b.x, a.z - b.z) < .012 && Math.abs(a.yaw - b.yaw) < 45;
+const same = (a, b) => Math.hypot(a.x - b.x, a.z - b.z) < .02 && Math.abs(a.yaw - b.yaw) < 45;
 
 /**
  * The steps between stances. A stance is { yaw, x, z, left, right, weight, up }: which way she faces, her place
@@ -86,7 +90,7 @@ export function plan(stances, rest) {
 
 /** Turns the plan into values per frame, now that the time of every pose is known. */
 export function walk(stances, plans, times, count, tempo) {
-  const pair = () => ({ left: [], right: [] }), start = plans[0].start, moves = pair(), heel = pair(), knee = pair(), up = pair(), taps = pair();
+  const pair = () => ({ left: [], right: [] }), start = plans[0].start, moves = pair(), heel = pair(), toeUp = pair(), knee = pair(), up = pair(), taps = pair();
   // `must` is when one leg alone carries her, `wish` is what the poses say about her weight.
   const spins = [], turns = [], must = [], wish = [];
   const alone = (side, a, b) => must.push({ a, b, w: side === 'left' ? .95 : .05 });
@@ -100,6 +104,7 @@ export function walk(stances, plans, times, count, tempo) {
       if (before.up !== side && s.up === side) { up[side].push({ from: 0, to: 1, a: b - LIFT, b }); alone(other(side), b - LIFT + .06, b); }
       const early = Math.min(b - .1, Math.max(times[i - 1], b - .65));
       if (was.heel !== is.heel) heel[side].push({ from: was.heel, to: is.heel, a: early, b });
+      if ((was.toeUp ?? 0) !== (is.toeUp ?? 0)) toeUp[side].push({ from: was.toeUp ?? 0, to: is.toeUp ?? 0, a: early, b });
       if (was.knee !== is.knee) knee[side].push({ from: was.knee, to: is.knee, a: early, b: b + .05 });
       if (s[side] === 'tap') taps[side].push([b, times[i + 1] ?? b + 1]);
     }
@@ -127,9 +132,10 @@ export function walk(stances, plans, times, count, tempo) {
   });
   // She gets to where a pose wants her weight only if there is time between the steps.
   const rests = [{ a: 0, b: .05, w: stances[0].weight }];
+  const pad = SHIFT;
   for (const p of wish) {
-    const a = Math.max(p.a, ...must.filter(m => m.a < p.a + .3).map(m => m.b + SHIFT)), b = Math.min(Math.max(a, p.b), ...must.filter(m => m.a >= p.a + .3).map(m => m.a - SHIFT));
-    if (b >= a && a > rests.at(-1).b + .3) rests.push({ a, b, w: p.w });
+    const a = Math.max(p.a, ...must.filter(m => m.a < p.a + .25).map(m => m.b + pad)), b = Math.min(Math.max(a, p.b), ...must.filter(m => m.a >= p.a + .25).map(m => m.a - pad));
+    if (b >= a && a > rests.at(-1).b + .24) rests.push({ a, b, w: p.w });
   }
   const knots = [];
   for (const { a, b, w } of [...must, ...rests].sort((x, y) => x.a - y.a)) {
@@ -141,18 +147,18 @@ export function walk(stances, plans, times, count, tempo) {
   for (const side of ['left', 'right']) {
     // The foot is up before it travels and has arrived before it is down.
     const line = key => run(start[side][key], moves[side].map(m => { const edge = m.stay ? 0 : (m.b - m.a) * .13; return { from: m.from[key], to: m.to[key], a: m.a + edge, b: m.b - edge }; }), count);
-    track[side] = { x: line('x'), z: line('z'), yaw: line('yaw'), heel: run(0, heel[side], count), knee: run(0, knee[side], count), up: run(0, up[side], count), air: moves[side] };
+    track[side] = { x: line('x'), z: line('z'), yaw: line('yaw'), heel: run(0, heel[side], count), toeUp: run(0, toeUp[side], count), knee: run(0, knee[side], count), up: run(0, up[side], count), air: moves[side] };
   }
   return { ...track, taps, spins, turns, weight: hold(knots, count) };
 }
 
 /** One foot in frame f: { x, z, yaw, heel, knee, up, high, off }. `facing` is where her hips point, in degrees. */
 export function foot(steps, side, f, t, facing) {
-  const s = steps[side], out = { x: s.x[f], z: s.z[f], yaw: s.yaw[f], heel: clamp(s.heel[f], 0, 1), knee: s.knee[f], up: clamp(s.up[f], 0, 1), high: 0, off: 0 };
+  const s = steps[side], out = { x: s.x[f], z: s.z[f], yaw: s.yaw[f], heel: clamp(s.heel[f], 0, 1), toeUp: clamp(s.toeUp[f], 0, 1), knee: s.knee[f], up: clamp(s.up[f], 0, 1), high: 0, off: 0 };
   for (const p of s.air) {
     const u = (t - p.a) / (p.b - p.a);
     if (u <= 0 || u >= 1 || p.stay) continue;
-    out.high += (.022 + .11 * Math.min(p.far, .3)) * bump(u);
+    out.high += (.028 + .125 * Math.min(p.far, .3)) * bump(u);
     // The heel leaves first and the toes land first.
     out.heel = clamp(out.heel + .75 * bump(clamp(u * 1.25 + .1, 0, 1)), 0, 1);
     out.off = Math.max(out.off, bump(u));

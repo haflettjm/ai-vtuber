@@ -14,7 +14,7 @@ end_prob = 0.35       # below this counts as silence
 start_frames = 3      # this many speech frames in a row starts an utterance (~96 ms)
 speaking_start_prob = 0.75   # stricter speech probability while Nova is speaking (rejects speaker bleed)
 speaking_start_frames = 6    # consecutive loud frames needed to barge in while Nova speaks (~192 ms)
-end_ms = 480          # this much silence ends it
+end_ms = 380          # this much silence ends it
 preroll_ms = 300      # audio kept from just before the start, so first words aren't cut
 max_utterance_s = 30  # Whisper works on 30 s windows; longer talk is split
 tail_keep_ms = 250    # silence kept at the end; the rest is trimmed before Whisper
@@ -68,21 +68,23 @@ vision = "auto"     # pictures in chat: "auto" asks the local model server if it
 [brain]
 enabled = true
 memory_db = "data/memory.db"     # Turso file, git-ignored
+turso_url = "http://127.0.0.1:8780" # Local hosted Turso/sqld sidecar for DiskANN vector RAG
+k_rag = 5
 persona_path = "persona/actor.md" # re-read every turn
 skills_dir = "skills"
 own_skills_dir = "data/skills"  # skills she learned; a file here takes the place of the one with its name above
-turn_gap_ms = 600          # wait after your last sentence in case you keep talking
+turn_gap_ms = 420          # wait after your last sentence in case you keep talking
 recent_turns = 12          # chat history sent each turn
 k_facts = 6                # remembered facts retrieved per turn
 k_past_turns = 2           # lines from earlier sessions retrieved per turn
-max_memory_distance = 0.38 # cosine distance cut-off (tight so unrelated past turns stay out)
+max_memory_distance = 0.48 # cosine distance cut-off (balanced so saved facts recall reliably)
 max_skills = 3
 min_skill_similarity = 0.68  # slightly looser so follow-ups and topic skills land naturally
 fact_merge_distance = 0.08 # a new fact this close to an old one replaces it
 thinker_effort = "off"     # disable reasoning on single-GPU local llama-server so Thinker never starves Speaker
 proactive = true           # may bring something up by herself after a silence; how often is in [brain.talk]
-idle_s = 15                # silence before she brings something up, with one person or in a quiet call
-proactive_cooldown_s = 45  # minimum gap between things it says on its own
+idle_s = 40                # silence before she brings something up, with one person or in a quiet call
+proactive_cooldown_s = 75  # minimum gap between things it says on its own
 summarize_every_turns = 16 # turns between automatic episode summaries
 story_max_chars = 3600     # story of earlier talks in every prompt (about 900 tokens at most); older parts are compacted
 memory_half_life_days = 30 # an unused memory counts half as fresh after this long; it is never deleted by itself
@@ -111,9 +113,9 @@ stale_after_s = 4          # a finished reply that waited this long while people
 baseline_valence = 0.05    # -1 unhappy .. 1 happy (chill baseline so negative hits cross < 0 right away)
 baseline_energy = 0.55     # 0 calm .. 1 excited
 baseline_label = "flirty"
-half_life_s = 300          # happiness drifts halfway back to baseline every 5 min: it lingers, then settles
-energy_half_life_s = 60    # energy settles much sooner: a big moment is over in two to three minutes
-max_step = 0.18            # largest change one reply can make: a mood takes a few turns to build
+half_life_s = 150          # happiness drifts halfway back to baseline every 2.5 min: responsive without sticking
+energy_half_life_s = 45    # energy settles quickly after a big moment
+max_step = 0.15            # largest change one reply can make: a mood shifts smoothly without overshoot
 
 [computer]
 enabled = true
@@ -198,21 +200,21 @@ freshness_ttl_s = 45.0
 label_retention_days = 30
 
 # Learning from past sessions: small edits of her skills, staged for the owner on the page /learning.
-# Off until a model is set. The page also picks the model and the idle runs, and keeps that in `dir`;
+# On by default using [llm]. The page also picks the model and the idle runs, and keeps that in `dir`;
 # from then on model, base_url and idle here no longer count. The model must run on this computer or
 # at the provider in [llm], because it reads recorded talk. Trying out replies uses the model in [llm].
 [evolve]
 base_url = "http://127.0.0.1:8080/v1"
-model = ""                 # for example the one from [llm]
+model = ""                 # empty inherits the active model from [llm]
 api_key_env = ""           # empty: the key from [llm] when it is the same provider
 reasoning_effort = "off"
-auto_apply = false         # only for the command `evolve run`: true writes an edit that passed everything without asking
+auto_apply = true          # apply verified improvements automatically (Undo remains on /learning)
 dir = "data/evolve"
 parallel = 1               # calls at the same time; a model on this computer handles one
 max_calls = 600            # most model calls in one run
-idle = false               # learn by herself while nobody talks with her
-idle_after_min = 20        # minutes without talk before that
-idle_every_h = 6           # least hours from one such run to the next
+idle = true                # learn by herself while nobody talks with her
+idle_after_min = 15        # minutes without talk before that
+idle_every_h = 2           # least hours from one such run to the next
 idle_daily_tokens = 1000000 # most tokens these runs may use in 24 hours
 
 # Embedded retooled Pi harness under pi-harness/ (isolated state in data/pi-agent/).
@@ -232,14 +234,82 @@ timeout_s = 75
 key = "qwythos"
 label = "Qwythos 9B"
 note = "On this computer, through TabbyAPI. Free. The first reply after a break is slow."
-thinks = true              # reasons before it answers, for her own thinking only
+thinks = false             # keep reasoning off so single-GPU TabbyAPI never starves Speaker
 [brains.llm]
 base_url = "http://127.0.0.1:8080/v1"
 model = "qwythos-9b-1m-uncensored"
 api_key_env = "NOVA_LOCAL_LLM_KEY"
 one_system = true          # its chat template refuses instructions later in the chat
 reasoning_effort = "off"   # her replies come without reasoning, so they stay quick
+reasoning_budget_tokens = 0
 temperature = 0.88
-max_tokens = 512
+max_tokens = 220
 timeout_s = 90
 warm_idle_s = 480
+
+[[brains]]
+key = "openscale-deepseek-fast"
+label = "OpenScale DeepSeek V4.1 Flash (low speaker + medium thinker)"
+note = "OpenScale plan model: low-thinking script writer/vision paired with medium-thinking long-term brain."
+thinks = true
+thinker_model = "deepseek/deepseek-v4.1-flash"
+thinker_effort = "medium"
+[brains.llm]
+base_url = "https://api.openscale.so/v1"
+model = "deepseek/deepseek-v4.1-flash"
+api_key_env = "OPENSCALE_API_KEY"
+vision = "on"
+reasoning_effort = "low"
+temperature = 0.88
+max_tokens = 800
+timeout_s = 25
+
+[[brains]]
+key = "openscale-deepseek-high"
+label = "OpenScale DeepSeek V4.1 Flash (low speaker + high thinker)"
+note = "OpenScale plan model: low-thinking script writer/vision paired with high-thinking long-term brain."
+thinks = true
+thinker_model = "deepseek/deepseek-v4.1-flash"
+thinker_effort = "high"
+[brains.llm]
+base_url = "https://api.openscale.so/v1"
+model = "deepseek/deepseek-v4.1-flash"
+api_key_env = "OPENSCALE_API_KEY"
+vision = "on"
+reasoning_effort = "low"
+temperature = 0.88
+max_tokens = 800
+timeout_s = 25
+
+[[brains]]
+key = "ou-glm53-flash"
+label = "OpenUncensored GLM 5.3 Flash (Uncensored)"
+note = "Fast uncensored cloud model via OpenUncensored (ZDR). Best for shitposty, swearing Speaker replies."
+thinks = false
+[brains.llm]
+base_url = "https://api.openuncensored.com/v1"
+model = "glm-5.3-flash-uncensored"
+api_key_env = "OU_API_KEY"
+reasoning_effort = "off"
+temperature = 0.90
+max_tokens = 500
+timeout_s = 25
+[brains.llm.extra_body]
+routing = { compliance = ["zdr"] }
+
+[[brains]]
+key = "openscale-deepseek-1017"
+label = "OpenScale DeepSeek V4.1 Flash 1017 (low speaker + medium thinker)"
+note = "Pinned 1017 OpenScale plan checkpoint: low-thinking script writer/vision paired with medium-thinking long-term brain."
+thinks = true
+thinker_model = "deepseek/deepseek-v4.1-flash-1017"
+thinker_effort = "medium"
+[brains.llm]
+base_url = "https://api.openscale.so/v1"
+model = "deepseek/deepseek-v4.1-flash-1017"
+api_key_env = "OPENSCALE_API_KEY"
+vision = "on"
+reasoning_effort = "low"
+temperature = 0.88
+max_tokens = 800
+timeout_s = 25

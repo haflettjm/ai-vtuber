@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="/favicon.png">
 <title>Learning - Nova Studio</title>
 <link rel="stylesheet" href="/nova.css">
 <style>
@@ -30,6 +31,14 @@ pre{margin:8px 0 0;padding:8px 10px;background:var(--card);border-radius:8px;fon
 .clip .bar{margin:0}
 .stages{margin:0 0 4px}
 .stages iframe{display:block;width:100%;aspect-ratio:4/5;border:0;border-radius:6px;background:var(--bg)}
+.toggle-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.toggle-title{display:flex;flex-direction:column;gap:2px}
+.toggle-title strong{font-size:16px;font-weight:650;color:var(--ink)}
+.switch{position:relative;display:inline-flex;align-items:center;width:48px;height:26px;border-radius:999px;border:1px solid var(--line);background:var(--card);padding:2px;cursor:pointer;transition:background .15s ease,border-color .15s ease}
+.switch[aria-checked="true"]{background:var(--accent);border-color:var(--accent)}
+.switch .thumb{width:20px;height:20px;border-radius:50%;background:#fff;transform:translateX(0);transition:transform .15s ease}
+.switch[aria-checked="true"] .thumb{transform:translateX(22px)}
+.switch:disabled{opacity:.5;cursor:default}
 @media(max-width:560px){.pair{grid-template-columns:1fr}.stages.pair{grid-template-columns:1fr 1fr}.stages.pair>div{padding:4px 6px 6px}}
 </style>
 </head>

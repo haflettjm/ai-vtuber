@@ -4,8 +4,8 @@
 use super::What;
 use crate::moves::remark;
 
-/// Her ready-made gestures, with the words people use for them.
-const GESTURES: [(&str, &str, &[&str]); 19] = [
+/// Her ready-made gestures and scripted emotes, with the words people use for them.
+const GESTURES: [(&str, &str, &[&str]); 42] = [
     ("present", "open hands", &["present"]), ("dismiss", "waving it off", &["dismiss"]), ("wave", "wave", &["wave", "waves", "waved", "waving"]),
     ("nod", "nod", &["nod", "nods", "nodded", "nodding"]), ("shake", "head shake", &["headshake"]), ("shrug", "shrug", &["shrug", "shrugs", "shrugged", "shrugging"]),
     ("bow", "bow", &["bow", "bows", "bowed", "bowing"]), ("point", "pointing", &["pointing", "pointed"]), ("laugh", "small laugh", &["laugh", "laughs", "laughed", "laughing", "giggle", "chuckle"]),
@@ -14,16 +14,24 @@ const GESTURES: [(&str, &str, &[&str]); 19] = [
     ("laugh_hard", "big laugh", &["laugh", "laughs", "laughed", "laughing", "cackle", "cackling"]), ("victory", "victory pose", &["victory", "pose", "posed", "posing", "peace"]),
     ("cheer", "cheer", &["cheer", "cheers", "cheered", "cheering"]), ("slump", "slump", &["slump", "slumps", "slumped", "slouch"]),
     ("dance", "dance", &["dance", "dances", "danced", "dancing", "groove"]),
+    ("heart", "hand heart", &["handheart"]), ("hug", "hug", &["hug", "hugs", "hugged"]),
+    ("paws", "paws", &["paws"]), ("cat_paws", "cat paws", &["catpaws"]), ("puppy_paws", "puppy paws", &["puppypaws"]),
+    ("cute_fists", "fist bounce", &["fistbounce"]), ("dimple", "cheek poke", &["dimple"]), ("fidget", "finger fidget", &["fidget", "fidgeting"]),
+    ("pout", "pout hum", &["pouthum"]), ("shh", "shh lean", &["shh", "shush"]), ("look_around", "look around", &["lookaround"]),
+    ("frame", "finger frame", &["fingerframe"]), ("impatient", "impatient wait", &["impatient"]), ("jump", "joyful jump", &["joyfuljump"]),
+    ("tantrum", "stomp hop", &["tantrum"]), ("showcase", "outfit showcase", &["showcase"]), ("model_pose", "model pose", &["catwalk"]),
+    ("rumba", "rumba", &["rumba"]), ("belly_dance", "belly dance", &["bellydance"]), ("check_time", "check time", &["wristwatch"]),
+    ("airplane", "airplane glide", &["airplane"]), ("encourage", "encourage", &["encourage"]), ("struggle", "flail", &["flail", "flailing"]),
 ];
 /// Her faces, with the words people use for them.
 const FACES: [(&str, &[&str]); 9] = [
     ("happy", &["smile", "smiles", "smiled", "smiling", "grin"]), ("excited", &[]), ("teasing", &["smirk", "smirks", "smirked", "smirking"]), ("sad", &["pout", "pouting", "frown"]),
     ("annoyed", &["glare", "glaring"]), ("surprised", &[]), ("shy", &["blush", "blushing"]), ("angry", &["scowl"]), ("calm", &[]),
 ];
-/// Moves she makes up are never the same twice, so they are counted by kind. Flirty kinds are left
-/// out on purpose: nothing here may push her that way.
-const KINDS: [&str; 20] = [
+/// Moves she makes up are never the same twice, so they are counted by kind.
+const KINDS: [&str; 27] = [
     "twirl", "spin", "jump", "hop", "bow", "curtsy", "wave", "clap", "salute", "stretch", "sway", "stomp", "skip", "peace", "heart", "laugh", "dance", "nod", "shrug", "pose",
+    "wink", "kiss", "tease", "flirt", "beckon", "hip", "hair",
 ];
 
 /// The kind of a move from the description of it, if it has one of ours.
@@ -56,7 +64,9 @@ pub(crate) fn label(key: &str) -> String {
 /// How much of it there is to see: a dance is noticed before the face that goes with it.
 pub(super) fn presence(key: &str) -> f64 {
     match key.split_once(':') {
-        Some(("gesture", "wave" | "bow" | "stretch" | "victory" | "cheer" | "slump" | "dance" | "laugh_hard") | ("kind" | "move", _)) => 1.0,
+        Some(("gesture", "wave" | "bow" | "stretch" | "victory" | "cheer" | "slump" | "dance" | "laugh_hard"
+            | "heart" | "hug" | "jump" | "tantrum" | "showcase" | "model_pose" | "rumba" | "belly_dance"
+            | "airplane" | "struggle" | "shh" | "pout" | "cat_paws" | "puppy_paws" | "impatient") | ("kind" | "move", _)) => 1.0,
         Some(("gesture", _)) => 0.35,
         _ => 0.25,
     }
@@ -80,10 +90,9 @@ fn words(text: &str) -> Vec<String> {
     text.to_lowercase().replace('\u{2019}', "'").split(|c: char| !c.is_alphanumeric() && c != '\'').map(|w| w.trim_matches('\'').to_string()).filter(|w| !w.is_empty()).collect()
 }
 
-/// Praise of that sort is not something to do more of.
+/// Filter out minor claims and slurs; adult compliments and flirty moves count normally.
 fn clean(text: &str) -> bool {
-    !words(text).iter().any(|w| matches!(w.as_str(), "hot" | "hottie" | "sexy" | "horny" | "thicc" | "ass" | "tits" | "boobs" | "naughty"))
-        && !crate::moves::too_far(text) && !matches!(crate::evolve::lock::locked_topic(text), Some(t) if t == "sexual content" || t == "people under 18")
+    !crate::age::says_minor(text) && !crate::callers::has_slur(text)
 }
 
 /// What a sentence after an emote was.

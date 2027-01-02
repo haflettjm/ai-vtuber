@@ -112,18 +112,29 @@ impl Memory {
     async fn uncovered(conn: &turso::Connection, covered: &[i64], limit: i64) -> Result<Vec<EpisodeRow>> {
         let covered: HashSet<i64> = covered.iter().copied().collect();
         let rows = conn.query(
-            "SELECT id, session, wall, start_turn, end_turn, summary, open_threads FROM episodes ORDER BY wall DESC, id DESC LIMIT ?1", (limit,),
+            "SELECT id, session, wall, start_turn, end_turn, summary, open_threads, COALESCE(visibility, 'neutral') FROM episodes ORDER BY wall DESC, id DESC LIMIT ?1", (limit,),
         ).await.map_err(e)?;
         Ok(Self::episode_rows(rows).await?.into_iter().filter(|ep| !covered.contains(&ep.id)).collect())
     }
 
     /// The story as it goes into the prompt. The newest entry is always there.
     pub async fn story(&self, max_chars: usize) -> Result<Story> {
+        self.story_for(max_chars, &[]).await
+    }
+
+    /// Story filtered by allowed visibility tiers. When `"sensitive"` is excluded, compacted
+    /// `older` lines are omitted so private 1:1 confidences cannot leak into group or stream prompts.
+    pub async fn story_for(&self, max_chars: usize, allowed: &[&str]) -> Result<Story> {
         let conn = self.conn.lock().await;
-        let older = Self::older(&conn).await?.1;
+        let older = if allowed.is_empty() || allowed.contains(&"sensitive") {
+            Self::older(&conn).await?.1
+        } else {
+            Older::default()
+        };
         let mut room = max_chars.max(LEAST_CHARS).saturating_sub(chars(&older.lines));
         let mut newest = vec![];
         for ep in Self::uncovered(&conn, &older.episodes, LOOK_BACK).await? {
+            if !allowed.is_empty() && !allowed.contains(&ep.visibility.as_str()) { continue; }
             let len = chars(&[line(&ep)]);
             if len > room && !newest.is_empty() { break; }
             room = room.saturating_sub(len);
@@ -191,7 +202,7 @@ impl Memory {
         let conn = self.conn.lock().await;
         let mark = Self::mark(&conn).await?;
         let rows = conn.query(
-            "SELECT id, session, wall, speaker, text, COALESCE(interrupted, 0), COALESCE(speaker_name, ''), COALESCE(channel, 'mic') FROM turns WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+            "SELECT id, session, wall, speaker, text, COALESCE(interrupted, 0), COALESCE(speaker_name, ''), COALESCE(channel, 'mic'), COALESCE(visibility, 'neutral') FROM turns WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
             (mark, limit),
         ).await.map_err(e)?;
         let mut turns = Self::turn_rows(rows).await?;
@@ -222,9 +233,10 @@ impl Memory {
         let work = async {
             let mut id = None;
             if let Some((summary, open, emb)) = entry {
+                let vis = turns.iter().map(|t| t.visibility.as_str()).fold("public", super::stricter_visibility);
                 conn.execute(
-                    "INSERT INTO episodes (session, wall, start_turn, end_turn, summary, open_threads, emb) VALUES (?1, ?2, ?3, ?4, ?5, ?6, vector32(?7))",
-                    (last.session.as_str(), last.wall, first.id, last.id, summary, serde_json::to_string(&open)?, vec_lit(&emb)),
+                    "INSERT INTO episodes (session, wall, start_turn, end_turn, summary, open_threads, emb, visibility) VALUES (?1, ?2, ?3, ?4, ?5, ?6, vector32(?7), ?8)",
+                    (last.session.as_str(), last.wall, first.id, last.id, summary, serde_json::to_string(&open)?, vec_lit(&emb), vis),
                 ).await.map_err(e)?;
                 id = Some(conn.last_insert_rowid());
             }

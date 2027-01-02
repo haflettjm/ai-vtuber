@@ -358,6 +358,12 @@ impl SpeakerRegistry {
         if self.cfg.untrusted_mic {
             return (SpeakerTag::guest_mic(), None);
         }
+        self.identify_local_mic(samples_16k)
+    }
+
+    /// Identifies a 16 kHz mono utterance from the physical desktop microphone even while
+    /// call audio marks the primary route as untrusted.
+    pub fn identify_local_mic(&self, samples_16k: &[f32]) -> (SpeakerTag, Option<HeardVoice>) {
         let owner = || SpeakerTag::owner_mic(&self.cfg.owner_name, None);
         let Some(embedder) = self.embedder.as_ref().filter(|_| self.cfg.enabled) else {
             return (owner(), None);

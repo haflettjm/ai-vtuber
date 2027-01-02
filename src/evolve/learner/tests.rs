@@ -194,7 +194,7 @@ async fn a_broken_model_and_switching_off_are_told_plainly() {
     assert!(r.last().how == End::Failed && r.last().error.contains("401"), "{:?}", r.last());
     let r = room(on(true), Arc::new(Never), Arc::new(Never));
     r.until("running").await;
-    r.learner.choose(Settings::default()).unwrap();
+    r.learner.choose(Settings { reviewer: Reviewer::Off, ..Default::default() }).unwrap();
     r.until("resting").await;
     assert!(r.learner.start().unwrap_err().to_string().contains("Settings"));
 }
@@ -250,7 +250,7 @@ async fn remarks_on_her_emotes_lead_to_a_proposal_once() {
         let said = m[2].content.split("\n\n(Answer").next().unwrap();
         good(said, if m[1].content.contains("- Joking around: ") { "{gesture:dance} Ducks are tiny landlords." } else { "Ducks are tiny landlords." })
     }));
-    let r = room(Settings { reviewer: Reviewer::Local, address: "http://127.0.0.1:9/v1".into(), model: "x".into(), idle: false }, shrugs, helper(json!([])));
+    let r = room(Settings { reviewer: Reviewer::Local, address: "http://127.0.0.1:9/v1".into(), model: "x".into(), idle: false, auto_apply: false }, shrugs, helper(json!([])));
     std::fs::remove_file(r.tmp.path().join("runs/invented.jsonl")).unwrap();
     let e = Arc::new(Emotes::new(&EmoteConfig::default(), false));
     e.liked("gesture:dance", Moment::Joke, 4, unix_now());

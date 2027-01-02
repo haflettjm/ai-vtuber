@@ -1,7 +1,14 @@
 //! Permission-tiered computer interaction: typed actions, deterministic policy,
-//! kill switch, and DryRunComputer backend. No dependency on brain or llm.
+//! kill switch, DryRunComputer backend, and Wayland/Hyprland backend.
+//! No dependency on brain or llm.
 
-use anyhow::Result;
+mod wayland;
+pub use wayland::{
+    capture_local_screen_frame, capture_window_frame, encode_base64, find_window_by_hint,
+    has_wayland_env, parse_active_window, parse_clients, HyprWindow, WaylandComputer,
+};
+
+use anyhow::{bail, Result};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -117,7 +124,7 @@ impl ComputerAction {
 pub struct ComputerConfig {
     /// Off: only tier 0 is allowed.
     pub enabled: bool,
-    /// Only "dry-run" exists.
+    /// "dry-run", "wayland", or "auto" (uses wayland when WAYLAND_DISPLAY or HYPRLAND_INSTANCE_SIGNATURE is set).
     pub backend: String,
     /// Allow tier 2, for the names in `allow_targets`.
     pub allow_tier2_bridges: bool,
@@ -286,6 +293,22 @@ impl ComputerBackend for DryRunComputer {
     }
 }
 
+/// Builds the computer backend named in `[computer] backend` ("dry-run", "wayland", or "auto").
+pub fn backend_from_config(cfg: &ComputerConfig, kill: KillSwitch) -> Result<Arc<dyn ComputerBackend>> {
+    match cfg.backend.as_str() {
+        "dry-run" => Ok(Arc::new(DryRunComputer::new())),
+        "wayland" => Ok(Arc::new(WaylandComputer::new(kill))),
+        "auto" => {
+            if has_wayland_env() {
+                Ok(Arc::new(WaylandComputer::new(kill)))
+            } else {
+                Ok(Arc::new(DryRunComputer::new()))
+            }
+        }
+        other => bail!("unknown [computer] backend \"{other}\" (use dry-run, wayland, or auto)"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +418,71 @@ mod tests {
         assert_eq!(c.execute(&ComputerAction::ActiveWindow).await.unwrap(), "dry-run:no-window-probe");
         assert_eq!(c.execute(&emote()).await.unwrap(), "dry-run: emote");
         assert_eq!(c.recorded(), vec![emote()]);
+    }
+
+    #[test]
+    fn backend_from_config_modes() {
+        let ks = KillSwitch::new();
+        let dry = ComputerConfig { backend: "dry-run".into(), ..Default::default() };
+        assert!(backend_from_config(&dry, ks.clone()).is_ok());
+
+        let wayland = ComputerConfig { backend: "wayland".into(), ..Default::default() };
+        assert!(backend_from_config(&wayland, ks.clone()).is_ok());
+
+        let auto = ComputerConfig { backend: "auto".into(), ..Default::default() };
+        assert!(backend_from_config(&auto, ks.clone()).is_ok());
+
+        let bad = ComputerConfig { backend: "x11".into(), ..Default::default() };
+        assert!(backend_from_config(&bad, ks).is_err());
+    }
+
+    #[test]
+    fn hypr_window_parsing_matching_and_geometry() {
+        let active_raw = r#"{"class":"VRChat","title":"VRChat: Home","at":[10,20],"size":[1280,720]}"#;
+        let win = parse_active_window(active_raw).unwrap();
+        assert_eq!(win.display(), "VRChat | VRChat: Home");
+        assert_eq!(win.geometry(), Some("10,20 1280x720".into()));
+        assert!(win.matches_hint("vrchat"));
+        assert!(win.matches_hint("home"));
+        assert!(!win.matches_hint("firefox"));
+        assert!(parse_active_window("{}").is_none());
+
+        let clients_raw = r#"[
+            {"class":"kitty","title":"shell","at":[0,0],"size":[800,600]},
+            {"class":"steam_app_438100","title":"VRChat","at":[100,50],"size":[1920,1080]}
+        ]"#;
+        let clients = parse_clients(clients_raw);
+        assert_eq!(clients.len(), 2);
+        let found = find_window_by_hint(&clients, "vrchat").unwrap();
+        assert_eq!(found.class, "steam_app_438100");
+        assert_eq!(found.geometry(), Some("100,50 1920x1080".into()));
+
+        let zero_size = HyprWindow { class: "x".into(), title: "y".into(), at: [0, 0], size: [0, 0] };
+        assert_eq!(zero_size.geometry(), None);
+    }
+
+    #[tokio::test]
+    async fn wayland_kill_switch_blocks_tier3_before_dispatch() {
+        let ks = KillSwitch::new();
+        ks.trip();
+        let backend = WaylandComputer::new(ks);
+
+        for act in [
+            ComputerAction::KeyTap { window: "VRChat".into(), key: "space".into() },
+            ComputerAction::TypeText { window: "VRChat".into(), text: "hi".into() },
+            ComputerAction::MouseClick { window: "VRChat".into(), x: 10, y: 20 },
+        ] {
+            let err = backend.execute(&act).await.unwrap_err();
+            assert!(err.to_string().contains("kill switch"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn base64_encodes_standard_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
     }
 }

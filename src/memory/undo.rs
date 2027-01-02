@@ -13,7 +13,7 @@ const KEPT: usize = 20;
 /// Table, columns, and the column a change is found by. A change saves and restores whole rows. The
 /// order matters: [`Scope::of`] picks the ids by position.
 const TABLES: [(&str, &str, &str); 7] = [
-    ("facts", "id, wall, updated, text, source_turn, emb, importance, pinned, heard_from, kind, about, first_hand, strength, recalls, last_recall", "id"),
+    ("facts", "id, wall, updated, text, source_turn, emb, importance, pinned, heard_from, kind, about, first_hand, strength, visibility, recalls, last_recall", "id"),
     ("fact_history", "id, fact, fact_wall, text, heard_from, wall, until, why", "fact"),
     ("wrong_facts", "id, text, about, wall, emb", "id"),
     ("subjects", "id, kind, name, created, updated", "id"),

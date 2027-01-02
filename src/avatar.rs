@@ -2,6 +2,9 @@
 //! bus state events, safety gating, and emergency stop.
 //! This is the only place where commands for her body leave the program.
 
+mod vrchat;
+pub use vrchat::{decode_osc, VrchatWorldState};
+
 use crate::computer::KillSwitch;
 use crate::events::{Bus, Event, AVATAR_STATE, SPEECH_VISEME};
 use crate::harness::CancelToken;
@@ -12,7 +15,12 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::UdpSocket;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const DEFAULT_MOVE_MAX_MS: u64 = 1500;
+const MAX_TIMED_MOVE_MS: u64 = 2500;
 
 /// Strength of her movements on the stage page, as multipliers: 1.0 is normal. Set under `[avatar]`
 /// in the config and changed live from the console.
@@ -61,6 +69,9 @@ pub struct AvatarConfig {
     pub backend: String,
     /// Host and port that get the OSC messages. 9000 is the port VRChat listens on.
     pub osc_addr: String,
+    /// Optional local UDP address to receive VRChat OSC messages (for example "127.0.0.1:9001").
+    #[serde(default)]
+    pub osc_listen_addr: String,
     /// The model the stage page shows, in VRM format.
     pub vrm_path: String,
     /// Folder with the animation clips for the stage page.
@@ -85,6 +96,7 @@ impl Default for AvatarConfig {
             enabled: true,
             backend: "dry-run".into(),
             osc_addr: "127.0.0.1:9000".into(),
+            osc_listen_addr: String::new(),
             vrm_path: "assets/avatars/default.vrm".into(),
             animations_dir: "assets/animations".into(),
             face_policy: "auto".into(),
@@ -162,6 +174,65 @@ pub struct AvatarTelemetrySample {
     pub visemes_dropped_stale: u32,
     /// Mouth poses that came while the page did not think she was speaking.
     pub visemes_dropped_not_speaking: u32,
+    /// Active 3D scene id reported by the stage.
+    pub scene: String,
+    /// Active camera shot name reported by the stage.
+    pub camera_shot: String,
+    /// Active camera movement name reported by the stage.
+    pub camera_movement: String,
+    /// Current body facing yaw offset in degrees.
+    pub facing_deg: f32,
+    /// Concise live description of how the avatar is standing and where her hands are.
+    #[serde(default)]
+    pub posture_summary: String,
+    /// Structured body proprioception metrics sampled from the live 3D skeleton.
+    #[serde(default)]
+    pub posture: serde_json::Value,
+    /// Stage window kind: "desktop", "studio", or "theater".
+    #[serde(default)]
+    pub stage_kind: String,
+    /// Active motionPipeline writer: "idle", "clip", "emage", or "vrma".
+    #[serde(default)]
+    pub motion_writer: String,
+    /// Current EMAGE FootIK blend weight (0..1).
+    #[serde(default)]
+    pub foot_ik_weight: f32,
+    /// Current bodyTurn locomotion lower-body blend weight (0..1).
+    #[serde(default)]
+    pub locomotion_weight: f32,
+    /// Max knee flexion angle in degrees during this window.
+    #[serde(default)]
+    pub knee_bend_deg: f32,
+    /// Hips rotation span in degrees during this window.
+    #[serde(default)]
+    pub pelvis_tilt_deg: f32,
+    /// Max horizontal drift of the grounded planted foot in cm.
+    #[serde(default)]
+    pub foot_slide_cm: f32,
+    /// Queued combo steps plus delayed reply emote timers.
+    #[serde(default)]
+    pub move_queue_depth: u32,
+    /// Number of bound ARKit-52 face morph channels.
+    #[serde(default)]
+    pub face_rig_bindings: u32,
+    /// Count of ARKit-52 channels that exceeded 0.05 in this window.
+    #[serde(default)]
+    pub face_active_channels: u32,
+    /// Peak mouthSmileLeft/Right weight observed.
+    #[serde(default)]
+    pub smile_max: f32,
+    /// Peak brow excursion observed across brow ARKit channels.
+    #[serde(default)]
+    pub brow_span: f32,
+    /// Number of blinks completed in this window.
+    #[serde(default)]
+    pub blink_count: u32,
+    /// Peak non-mouth NeuroSync prosody weight observed.
+    #[serde(default)]
+    pub neuro_prosody_max: f32,
+    /// Peak FaceLayer override weight during a move clip.
+    #[serde(default)]
+    pub face_move_override: f32,
 }
 
 impl AvatarTelemetrySample {
@@ -190,6 +261,19 @@ impl AvatarTelemetrySample {
             && self.vrma_weight < 0.1
         {
             warnings.push(format!("minimal_arm_motion: {:.1} deg while speaking", self.arms_span_deg));
+        }
+        if self.phase == "speaking"
+            && self.face_rig_bindings >= 24
+            && self.visemes_ok >= 15
+            && self.face_active_channels < 4
+        {
+            warnings.push(format!("dead_face_while_speaking: only {} active channels", self.face_active_channels));
+        }
+        if self.foot_slide_cm > 6.0 {
+            warnings.push(format!("excessive_foot_slide: {:.1} cm", self.foot_slide_cm));
+        }
+        if self.motion_writer == "clip" && self.knee_bend_deg < 3.0 && self.hips_legs_span_deg > 10.0 {
+            warnings.push(format!("locked_straight_knees: {:.1} deg during active clip", self.knee_bend_deg));
         }
         if self.visemes_dropped_not_speaking > 3 {
             warnings.push(format!(
@@ -271,8 +355,16 @@ pub enum AvatarCmd {
     ParamBool { name: String, value: bool },
     /// Shows text in the chat box of the VR app, at once and without opening the keyboard.
     Chatbox { text: String },
-    /// Walks and turns, each -1 to 1. It goes on until [`StopMove`](Self::StopMove).
+    /// Walks and turns, each -1 to 1. It goes on until [`StopMove`](Self::StopMove) or watchdog expiry.
     Move { forward: f32, strafe: f32, turn: f32 },
+    /// Walks and turns for `duration_ms` (clamped to 1..=2500 ms), then automatically stops.
+    TimedMove { forward: f32, strafe: f32, turn: f32, duration_ms: u64 },
+    /// Presses and releases jump (`/input/Jump`).
+    Jump,
+    /// Presses and releases right-hand interact (`/input/UseRight`).
+    Interact,
+    /// Presses and releases snap turn left or right (`/input/ComfortLeft` or `/input/ComfortRight`).
+    SnapTurn { left: bool },
     /// Stops walking and turning.
     StopMove,
     /// Moves a body tracker; see [`valid_tracker_slot`] for the slots.
@@ -312,6 +404,10 @@ impl AvatarCmd {
             Self::ParamBool { .. } => "param_bool",
             Self::Chatbox { .. } => "chatbox",
             Self::Move { .. } => "move",
+            Self::TimedMove { .. } => "timed_move",
+            Self::Jump => "jump",
+            Self::Interact => "interact",
+            Self::SnapTurn { .. } => "snap_turn",
             Self::StopMove => "stop_move",
             Self::TrackerPose { .. } => "tracker_pose",
         }
@@ -323,6 +419,10 @@ impl AvatarCmd {
         matches!(
             self,
             Self::Move { .. }
+                | Self::TimedMove { .. }
+                | Self::Jump
+                | Self::Interact
+                | Self::SnapTurn { .. }
                 | Self::Chatbox { .. }
                 | Self::ParamFloat { .. }
                 | Self::ParamInt { .. }
@@ -352,11 +452,27 @@ impl AvatarCmd {
             Self::ParamInt { name, value } => vec![(param_addr(name), vec![OscArg::Int(*value)])],
             Self::ParamBool { name, value } => vec![(param_addr(name), vec![OscArg::Bool(*value)])],
             Self::Chatbox { text } => vec![("/chatbox/input".into(), vec![OscArg::Str(text.clone()), OscArg::Bool(true)])],
-            Self::Move { forward, strafe, turn } => vec![
+            Self::Move { forward, strafe, turn }
+            | Self::TimedMove { forward, strafe, turn, .. } => vec![
                 ("/input/MoveForward".into(), vec![OscArg::Float(forward.clamp(-1.0, 1.0))]),
                 ("/input/MoveHorizontal".into(), vec![OscArg::Float(strafe.clamp(-1.0, 1.0))]),
                 ("/input/LookHorizontal".into(), vec![OscArg::Float(turn.clamp(-1.0, 1.0))]),
             ],
+            Self::Jump => vec![
+                ("/input/Jump".into(), vec![OscArg::Int(1)]),
+                ("/input/Jump".into(), vec![OscArg::Int(0)]),
+            ],
+            Self::Interact => vec![
+                ("/input/UseRight".into(), vec![OscArg::Int(1)]),
+                ("/input/UseRight".into(), vec![OscArg::Int(0)]),
+            ],
+            Self::SnapTurn { left } => {
+                let addr = if *left { "/input/ComfortLeft" } else { "/input/ComfortRight" };
+                vec![
+                    (addr.into(), vec![OscArg::Int(1)]),
+                    (addr.into(), vec![OscArg::Int(0)]),
+                ]
+            }
             Self::StopMove => vec![
                 ("/input/MoveForward".into(), vec![OscArg::Float(0.0)]),
                 ("/input/MoveHorizontal".into(), vec![OscArg::Float(0.0)]),
@@ -485,18 +601,65 @@ pub struct AvatarRig {
     enabled: bool,
     // The line being spoken. Mouth frames of any other line are ignored.
     speech: Arc<tokio::sync::Mutex<Option<CancelToken>>>,
+    vrchat: Arc<Mutex<VrchatWorldState>>,
+    // Generation counter prevents an older move timer from cancelling a newer move.
+    move_gen: Arc<AtomicU64>,
 }
 
 impl AvatarRig {
     /// `kill` is shared with the computer actions, so that one switch stops both.
     pub fn new(backend: Arc<dyn AvatarBackend>, kill: KillSwitch, bus: Bus) -> Self {
-        Self { backend, kill, bus, enabled: true, speech: Default::default() }
+        Self {
+            backend,
+            kill,
+            bus,
+            enabled: true,
+            speech: Default::default(),
+            vrchat: Default::default(),
+            move_gen: Default::default(),
+        }
     }
 
     /// Used to turn the avatar off from the config.
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
+    }
+
+    /// Starts a background UDP listener on `addr` when non-empty.
+    pub fn with_osc_listener(self, addr: &str) -> Result<Self> {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            vrchat::spawn_osc_listener(trimmed, self.vrchat.clone())?;
+        }
+        Ok(self)
+    }
+
+    /// Snapshot of the latest incoming VRChat OSC world state.
+    pub fn vrchat_world_state(&self) -> VrchatWorldState {
+        self.vrchat.lock().unwrap().clone()
+    }
+
+    /// Concise VRChat state summary for prompts, or empty if no packets have arrived.
+    pub fn vrchat_prompt_summary(&self) -> String {
+        self.vrchat.lock().unwrap().prompt_summary()
+    }
+
+    fn arm_move_watchdog(&self, duration_ms: u64) {
+        let move_id = self.move_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let rig = self.clone();
+        let mut kill_rx = self.kill.trips();
+        tokio::spawn(async move {
+            if !rig.kill.is_tripped() {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(duration_ms)) => {}
+                    _ = kill_rx.changed() => {}
+                }
+            }
+            if rig.move_gen.load(Ordering::SeqCst) == move_id {
+                let _ = rig.stop_command(AvatarCmd::StopMove, "dead_man_watchdog").await;
+            }
+        });
     }
 
     /// Sends one command if it is allowed. A refusal is an `Ok` with `allowed: false`; an error
@@ -526,6 +689,16 @@ impl AvatarRig {
         }
         if let AvatarCmd::Gesture { name } = cmd { crate::moves::began(name); }
         let result = self.backend.send(cmd).await?;
+        match cmd {
+            AvatarCmd::Move { .. } => self.arm_move_watchdog(DEFAULT_MOVE_MAX_MS),
+            AvatarCmd::TimedMove { duration_ms, .. } => {
+                self.arm_move_watchdog((*duration_ms).clamp(1, MAX_TIMED_MOVE_MS));
+            }
+            AvatarCmd::StopMove => {
+                self.move_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
         let d = AvatarDecision { allowed: true, reason: "allowed".into(), result };
         self.bus.publish(Event::new(
             AVATAR_STATE,
@@ -609,6 +782,7 @@ impl AvatarRig {
             return Ok(());
         }
         if let Some(token) = active.take() { token.cancel(); }
+        self.move_gen.fetch_add(1, Ordering::SeqCst);
         let speech = self.silence("emergency_stop").await;
         let movement = self.stop_command(
             AvatarCmd::Move { forward: 0.0, strafe: 0.0, turn: 0.0 }, "emergency_stop",
@@ -771,5 +945,187 @@ mod tests {
                 idle_sway: 2.0,
             }
         );
+    }
+
+    #[test]
+    fn osc_decode_round_trip_and_malformed() {
+        let cases = [
+            ("/avatar/parameters/Expression", vec![OscArg::Int(3)]),
+            ("/avatar/parameters/VelocityX", vec![OscArg::Float(1.25)]),
+            ("/avatar/change", vec![OscArg::Str("avtr_test_1".into())]),
+            ("/avatar/parameters/Grounded", vec![OscArg::Bool(true)]),
+            ("/avatar/parameters/Seated", vec![OscArg::Bool(false)]),
+            (
+                "/chatbox/input",
+                vec![OscArg::Str("hi".into()), OscArg::Bool(true), OscArg::Int(-7), OscArg::Float(0.5)],
+            ),
+        ];
+        for (addr, args) in cases {
+            let pkt = encode_osc(addr, &args);
+            let (got_addr, got_args) = decode_osc(&pkt).unwrap();
+            assert_eq!(got_addr, addr);
+            assert_eq!(got_args, args);
+        }
+
+        // Malformed packets must fail cleanly.
+        assert!(decode_osc(b"").is_err());
+        assert!(decode_osc(b"no_slash\0\0\0\0,\0\0\0").is_err());
+        assert!(decode_osc(b"/a\0\0i\0\0\0").is_err());
+        assert!(decode_osc(b"/a\0\0,z\0\0").is_err());
+        assert!(decode_osc(b"/a\0\0,i\0\0\x00\x01").is_err());
+        assert!(decode_osc(b"/a\0\0,f\0\0\x00\x01").is_err());
+        assert!(decode_osc(b"/a\0\0,s\0\0abc").is_err());
+    }
+
+    #[test]
+    fn vrchat_world_state_updates_and_summary() {
+        let mut st = VrchatWorldState::default();
+        assert_eq!(st.prompt_summary(), "");
+
+        st.apply_osc("/avatar/change", &[OscArg::Str("avtr_nova".into())]);
+        st.apply_osc("/avatar/parameters/Grounded", &[OscArg::Bool(true)]);
+        st.apply_osc("/avatar/parameters/VelocityX", &[OscArg::Float(0.5)]);
+        st.apply_osc("/avatar/parameters/VelocityY", &[OscArg::Float(-0.25)]);
+        st.apply_osc("/avatar/parameters/VelocityZ", &[OscArg::Float(1.0)]);
+        st.apply_osc("/avatar/parameters/AngularY", &[OscArg::Float(0.75)]);
+        st.apply_osc("/avatar/parameters/Outfit", &[OscArg::Int(2)]);
+
+        assert_eq!(st.avatar_id, "avtr_nova");
+        assert_eq!(st.grounded, Some(true));
+        assert_eq!(st.velocity, [0.5, -0.25, 1.0]);
+        assert_eq!(st.angular_y, 0.75);
+        assert_eq!(st.params.get("Outfit"), Some(&json!(2)));
+
+        let summary = st.prompt_summary();
+        assert!(summary.contains("avtr_nova"));
+        assert!(summary.contains("grounded=true"));
+        assert!(summary.contains("Outfit=2"));
+    }
+
+    #[tokio::test]
+    async fn vrchat_listener_updates_from_udp() {
+        let dry = Arc::new(DryRunAvatar::new());
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+
+        let rig = AvatarRig::new(dry, KillSwitch::new(), Bus::new())
+            .with_osc_listener(&addr)
+            .unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pkt = encode_osc("/avatar/change", &[OscArg::Str("avtr_udp".into())]);
+        tx.send_to(&pkt, &addr).unwrap();
+
+        let mut ok = false;
+        for _ in 0..40 {
+            if rig.vrchat_world_state().avatar_id == "avtr_udp" {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(ok, "listener did not update avatar_id");
+        assert!(rig.vrchat_prompt_summary().contains("avtr_udp"));
+    }
+
+    #[test]
+    fn vrchat_gameplay_commands_and_trust() {
+        let jump = AvatarCmd::Jump;
+        assert_eq!(jump.kind(), "jump");
+        assert!(jump.requires_trust());
+        assert_eq!(
+            jump.to_osc_messages().unwrap(),
+            vec![
+                ("/input/Jump".into(), vec![OscArg::Int(1)]),
+                ("/input/Jump".into(), vec![OscArg::Int(0)]),
+            ]
+        );
+
+        let interact = AvatarCmd::Interact;
+        assert_eq!(interact.kind(), "interact");
+        assert!(interact.requires_trust());
+        assert_eq!(
+            interact.to_osc_messages().unwrap(),
+            vec![
+                ("/input/UseRight".into(), vec![OscArg::Int(1)]),
+                ("/input/UseRight".into(), vec![OscArg::Int(0)]),
+            ]
+        );
+
+        let left = AvatarCmd::SnapTurn { left: true };
+        assert_eq!(left.kind(), "snap_turn");
+        assert!(left.requires_trust());
+        assert_eq!(left.to_osc_messages().unwrap()[0].0, "/input/ComfortLeft");
+
+        let right = AvatarCmd::SnapTurn { left: false };
+        assert_eq!(right.to_osc_messages().unwrap()[0].0, "/input/ComfortRight");
+
+        let timed = AvatarCmd::TimedMove { forward: 2.0, strafe: -2.0, turn: 0.5, duration_ms: 400 };
+        assert_eq!(timed.kind(), "timed_move");
+        assert!(timed.requires_trust());
+        assert_eq!(
+            timed.to_osc_messages().unwrap(),
+            vec![
+                ("/input/MoveForward".into(), vec![OscArg::Float(1.0)]),
+                ("/input/MoveHorizontal".into(), vec![OscArg::Float(-1.0)]),
+                ("/input/LookHorizontal".into(), vec![OscArg::Float(0.5)]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_man_watchdog_expires_and_respects_generation() {
+        let dry = Arc::new(DryRunAvatar::new());
+        let rig = AvatarRig::new(dry.clone(), KillSwitch::new(), Bus::new());
+
+        // First move expires at 60 ms, superseded by second move at 20 ms that expires at 200 ms.
+        rig.apply(
+            &AvatarCmd::TimedMove { forward: 1.0, strafe: 0.0, turn: 0.0, duration_ms: 60 },
+            true,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        rig.apply(
+            &AvatarCmd::TimedMove { forward: 0.5, strafe: 0.0, turn: 0.0, duration_ms: 200 },
+            true,
+        )
+        .await
+        .unwrap();
+
+        // After first timer would have fired, StopMove must NOT have been emitted yet.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mid_stops = dry.recorded_commands().iter().filter(|c| **c == AvatarCmd::StopMove).count();
+        assert_eq!(mid_stops, 0, "older watchdog cancelled newer move");
+
+        // After second timer fires, StopMove must be emitted once.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let final_stops = dry.recorded_commands().iter().filter(|c| **c == AvatarCmd::StopMove).count();
+        assert_eq!(final_stops, 1);
+    }
+
+    #[tokio::test]
+    async fn dead_man_watchdog_fires_on_kill_switch() {
+        let dry = Arc::new(DryRunAvatar::new());
+        let kill = KillSwitch::new();
+        let rig = AvatarRig::new(dry.clone(), kill.clone(), Bus::new());
+
+        rig.apply(
+            &AvatarCmd::TimedMove { forward: 1.0, strafe: 0.0, turn: 0.0, duration_ms: 2000 },
+            true,
+        )
+        .await
+        .unwrap();
+        kill.trip();
+
+        let mut stopped = false;
+        for _ in 0..30 {
+            if dry.recorded_commands().contains(&AvatarCmd::StopMove) {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(stopped, "kill switch did not immediately trigger StopMove");
     }
 }

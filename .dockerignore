@@ -11,6 +11,7 @@
 !persona
 persona/*
 !persona/actor.md
+!persona/bio.md
 !persona/topics.md
 !skills
 skills/*
@@ -22,6 +23,8 @@ assets/animations/*
 !assets/animations/*.vrma
 !stage
 !stage/**
+!mcp
+!mcp/**
 !scripts
 scripts/*
 !scripts/mumble

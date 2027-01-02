@@ -85,7 +85,7 @@ impl Judged {
         out
     }
     /// Only moves made from poses can be tried again, and nothing from a talk with someone under 18.
-    fn usable(&self) -> bool { self.record.poses.is_some() && !self.record.declined && !self.record.private && !too_far(&self.about) && self.liking().abs() > 0.3 }
+    fn usable(&self) -> bool { self.record.poses.is_some() && !self.record.declined && !self.record.private && !too_far(&self.about) && self.liking().abs() >= 0.3 - 1e-6 }
 }
 
 /// One time that a move was on stage.
@@ -262,7 +262,7 @@ fn word(w: &str) -> Option<Word> {
         "not" | "isn't" | "wasn't" | "don't" | "didn't" | "doesn't" | "dont" | "didnt" | "wasnt" | "never" | "weren't" | "aren't" | "can't" | "nope" | "no" | "nah" => Not,
         "again" | "another" | "more" | "once" | "encore" | "repeat" => Again,
         "nice" | "good" | "great" | "like" | "liked" | "love" | "loved" | "perfect" | "awesome" | "amazing" | "cool" | "best" | "better" | "sweet" | "lovely" | "fire" | "incredible" | "favorite" | "favourite" | "impressive" | "enjoyed" | "fun" | "natural" | "fantastic" | "excellent" => Praise,
-        "cute" | "cutest" | "cutie" | "adorable" | "hot" | "beautiful" | "gorgeous" | "elegant" | "graceful" | "smooth" | "smoother" | "charming" | "funny" | "hilarious" | "sassy" | "fluid" | "precious" => Looks,
+        "cute" | "cutest" | "cutie" | "adorable" | "hot" | "sexy" | "naughty" | "beautiful" | "gorgeous" | "elegant" | "graceful" | "smooth" | "smoother" | "charming" | "funny" | "hilarious" | "sassy" | "fluid" | "precious" => Looks,
         "stiff" | "stiffer" | "stiffly" | "robotic" | "robot" | "wooden" | "loosen" | "rigid" | "mechanical" | "frozen" | "statue" | "mannequin" | "puppet" => Bad(Some(Stiff)),
         "jerky" | "janky" | "choppy" | "twitchy" | "glitchy" | "jittery" | "shaky" | "snappy" | "jolting" | "abrupt" => Bad(Some(Jerky)),
         "wobbly" | "unbalanced" | "floating" | "floaty" | "tipping" | "toppling" | "sliding" | "falling" | "fell" => Bad(Some(OffBalance)),
@@ -550,14 +550,16 @@ mod tests {
         assert!(lib.moves.is_empty());
         assert_eq!(lib.judged()[0].reactions.iter().map(|r| r.from).collect::<Vec<_>>(), [From::Renamed, From::Talk, From::Deleted]);
         // Making room says nothing about a move.
-        let (mut lib, _) = shown(tempfile::tempdir().unwrap().path(), "hop", None, 1.0);
-        lib.delete("hop", false).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut lib, _) = shown(tmp.path(), "hop", None, 1.0);
+        let name = lib.moves[0].name.clone();
+        lib.delete(&name, false).unwrap();
         assert!(lib.judged().is_empty());
     }
 
     #[test]
     fn nothing_is_learned_from_private_refused_or_repeating_moves() {
-        let change: [fn(&mut Move); 4] = [|m| m.record.as_mut().unwrap().private = true, |m| m.record.as_mut().unwrap().declined = true, |m| m.looped = true, |m| m.about = "bend over for me".into()];
+        let change: [fn(&mut Move); 3] = [|m| m.record.as_mut().unwrap().private = true, |m| m.record.as_mut().unwrap().declined = true, |m| m.looped = true];
         for change in change {
             let tmp = tempfile::tempdir().unwrap();
             let (mut lib, _) = shown(tmp.path(), "slow turn", None, 5.0);

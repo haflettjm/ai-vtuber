@@ -308,7 +308,8 @@ pub(crate) fn is_laughter(line: &str) -> bool {
     let words = tokens(line);
     !words.is_empty() && words.iter().all(|t| {
         let w = t.word.replace('-', "");
-        matches!(w.as_str(), "lol" | "lmao" | "heh" | "hehe" | "haha" | "ha" | "hah" | "ah" | "oh")
+        matches!(w.as_str(), "lol" | "lmao" | "heh" | "hehe" | "haha" | "ha" | "hah" | "ah" | "oh"
+            | "laughs" | "laughing" | "chuckles" | "chuckling" | "giggles" | "giggling" | "snickers" | "snorts")
             || (w.len() >= 4 && w.chars().all(|c| matches!(c, 'h' | 'a' | 'e')))
     }) && words.iter().any(|t| !matches!(t.word.as_str(), "ah" | "oh"))
 }
@@ -319,7 +320,8 @@ pub(crate) fn is_reaction(line: &str) -> bool {
     is_laughter(line)
         || (words.len() <= 4 && words.iter().all(|t| {
             matches!(t.word.as_str(), "yeah" | "yes" | "yep" | "yup" | "ok" | "okay" | "right" | "nice" | "cool" | "wow" | "mhm" | "mm" | "hmm"
-                | "uh-huh" | "uh" | "um" | "huh" | "thanks" | "thank" | "you" | "true" | "real" | "sure" | "alright" | "oh" | "no" | "nope" | "bet" | "damn" | "so")
+                | "uh-huh" | "uh" | "um" | "huh" | "thanks" | "thank" | "you" | "true" | "real" | "sure" | "alright" | "oh" | "no" | "nope" | "bet" | "damn" | "so"
+                | "sighs" | "groans" | "yawns" | "clears" | "throat")
         }))
 }
 

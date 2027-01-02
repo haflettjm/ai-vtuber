@@ -34,6 +34,7 @@ Files for these pages:
 
 | Method | Route | For |
 |---|---|---|
+| GET | `/favicon.png`, `/favicon.ico` | Nova browser icons |
 | GET | `/studio/studio.js` | Studio |
 | GET | `/studio/studio.css` | Studio |
 | GET | `/avatar.js` | Avatar page |
@@ -63,6 +64,8 @@ Files for these pages:
 | GET | `/conversation` | Saved turns of all sessions. `before` (an id) and `limit` (50, at most 200) |
 | GET | `/situation` | The kind of talk, chosen and worked out |
 | POST | `/situation` | Choose it. `mode`: `auto`, `direct`, `voice_call`, `video_call`, `livestream` |
+| GET | `/flirtiness` | Saved operator setting for Nova's speaking style. `level` defaults to 50. |
+| POST | `/flirtiness` | Save an integer `level` from 0 to 100 for the next reply. Level 0 is friendly, and 50 uses her usual style. |
 | GET | `/speakers` | Voices she knows |
 | POST | `/speakers/enroll` | Save the voice she just heard. `name`, `role` (`Host` and `owner` when left out) |
 
@@ -121,7 +124,7 @@ The stage page uses these.
 
 | Method | Route | Purpose and input |
 |---|---|---|
-| GET | `/avatar/model.vrm` | The avatar in use |
+| GET | `/avatar/model.vrm` | The avatar in use, or the catalog model selected by the optional `id` query |
 | GET | `/avatar/catalog` | All avatars and their outfits |
 | POST | `/avatar/select` | Change avatar. `id` |
 | POST | `/avatar/options` | Change the outfit. `values`, `osc` and `expected_active_id`. 409 when the avatar changed meanwhile |
@@ -132,11 +135,13 @@ The stage page uses these.
 | POST | `/avatar/telemetry` | An open avatar page reports its timings |
 | GET | `/avatar/stage` | The look of the stage |
 | POST | `/avatar/stage` | `set` changes the look (`scene`, `time`, `shot`, `light`, `wind`, `gaze`, `turn`) and is saved. `do` plays something once (`gesture`, `expression`, `clip`, `move`) |
-| GET | `/avatar/voice` | Live stream (SSE) for the stage: her sound, moves and the look |
+| GET | `/avatar/voice` | SSE feed for sound, moves and stage settings. Each connection starts with the saved stage settings (`t: "stage"`, `snapshot: true`) |
 | GET | `/avatar/animations` | The clips |
 | GET | `/avatar/animations/{name}` | One clip |
 | GET | `/avatar/desktop` | Desktop companion status (`running`, `mode`, `pid`, `binary_ready`, `display`) |
 | POST | `/avatar/desktop` | Spawn or close the desktop companion window (`on`: optional bool, defaults to toggle) |
+
+For Bow Room, `set` also accepts `bow_night` from `0` (day) to `1` (night). The `bow_key`, `bow_fill`, and `bow_practical` light levels range from `0` (off) to `2` (double), with a default of `1`.
 
 Moves made from a description. A stage page has to be open to finish one.
 

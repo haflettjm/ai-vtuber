@@ -1,0 +1,12 @@
+services:
+  nova-turso:
+    image: ghcr.io/tursodatabase/libsql-server:latest
+    container_name: nova-turso
+    ports:
+      - "127.0.0.1:8780:8080"
+    volumes:
+      - ./container-data/turso-db:/var/lib/sqld
+    environment:
+      SQLD_NODE: primary
+    userns_mode: "keep-id"
+    restart: unless-stopped

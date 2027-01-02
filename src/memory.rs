@@ -21,11 +21,18 @@ mod emotes;
 mod facts;
 mod history;
 mod lessons;
+pub mod rag;
 mod story;
 mod tidy;
+pub mod turso_http;
 mod undo;
 mod who;
+mod wipe;
 pub mod words;
+pub use rag::{
+    rag_prompt_block, RagDocInput, RagDocRow, RagHit, RagIngestResult, RagQueryOpts, RagStatus,
+    VisualMediaInput, VisualMediaRow, VisualMediaTag,
+};
 pub use facts::{alike, FactChange, Learned, Moment, NewFact, Past, Thread, HERSELF, KINDS};
 pub use history::{HistoryPage, PastTurn};
 pub use lessons::{card, Lesson};
@@ -36,6 +43,32 @@ pub use tidy::{by_rule, choose, Proposal};
 pub use undo::Undo;
 pub use who::{usable_name, Who, OWNER, WHO_KINDS};
 pub use book::{importance_of, one_line, FactRow, Shelf, DIARY_CHARS, FACT_CHARS};
+
+/// Three-tier memory visibility controlling where a stored memory may be recalled.
+pub const VISIBILITIES: [&str; 3] = ["sensitive", "neutral", "public"];
+
+/// Normalizes a visibility string to one of `"sensitive"`, `"neutral"`, or `"public"`.
+pub fn clean_visibility(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sensitive" | "private" | "1:1" | "direct" => "sensitive",
+        "public" | "stream" | "streamer" | "open" => "public",
+        _ => "neutral",
+    }
+}
+
+/// Returns the more restrictive of two visibility tiers (`sensitive` < `neutral` < `public`).
+pub fn stricter_visibility(a: &str, b: &str) -> &'static str {
+    let rank = |v: &str| match clean_visibility(v) {
+        "sensitive" => 0,
+        "neutral" => 1,
+        _ => 2,
+    };
+    if rank(a) <= rank(b) {
+        clean_visibility(a)
+    } else {
+        clean_visibility(b)
+    }
+}
 
 /// One saved line of a conversation, by someone or by Nova.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -54,7 +87,12 @@ pub struct TurnRow {
     /// Where it was said, such as `mic`, `typed` or `mumble`. Nova's own turns are stored as `mic`,
     /// whatever the call was; [`PastTurn::channel`] has the real place.
     pub channel: String,
+    /// Visibility tier: `"sensitive"`, `"neutral"`, or `"public"`.
+    #[serde(default = "default_neutral")]
+    pub visibility: String,
 }
+
+fn default_neutral() -> String { "neutral".into() }
 
 /// A diary entry: a short summary of a stretch of turns from one session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -68,6 +106,9 @@ pub struct EpisodeRow {
     pub summary: String,
     /// Things that were left unfinished in that talk.
     pub open_threads: Vec<String>,
+    /// Visibility tier derived from the summarized turns (`"sensitive"`, `"neutral"`, or `"public"`).
+    #[serde(default = "default_neutral")]
+    pub visibility: String,
 }
 
 /// What Nova thinks about a topic.
@@ -163,19 +204,21 @@ pub struct Memory {
     next_turn: std::sync::atomic::AtomicI64,
     /// The owner's last changes, only in RAM.
     undo: std::sync::Mutex<Vec<Undo>>,
+    /// Optional local/remote hosted Turso (`sqld`) HTTP client for DiskANN vector RAG.
+    turso_http: Option<std::sync::Arc<turso_http::TursoHttpClient>>,
 }
 
 /// The text form that Turso's `vector32()` reads.
-fn vec_lit(v: &[f32]) -> String {
+pub(super) fn vec_lit(v: &[f32]) -> String {
     let parts: Vec<String> = v.iter().map(|x| format!("{x}")).collect();
     format!("[{}]", parts.join(","))
 }
 
-fn e(err: turso::Error) -> anyhow::Error {
+pub(super) fn e(err: turso::Error) -> anyhow::Error {
     anyhow!("memory db: {err}")
 }
 
-fn as_f64(v: &Value) -> f64 {
+pub(super) fn as_f64(v: &Value) -> f64 {
     match v {
         Value::Real(x) => *x,
         Value::Integer(i) => *i as f64,
@@ -183,7 +226,7 @@ fn as_f64(v: &Value) -> f64 {
     }
 }
 
-fn as_i64(v: &Value) -> i64 {
+pub(super) fn as_i64(v: &Value) -> i64 {
     match v {
         Value::Integer(i) => *i,
         Value::Real(x) => *x as i64,
@@ -191,14 +234,14 @@ fn as_i64(v: &Value) -> i64 {
     }
 }
 
-fn as_text(v: &Value) -> String {
+pub(super) fn as_text(v: &Value) -> String {
     match v {
         Value::Text(s) => s.clone(),
         _ => String::new(),
     }
 }
 
-fn now_wall() -> f64 {
+pub(super) fn now_wall() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
@@ -239,8 +282,11 @@ impl Memory {
         let _ = conn.execute("ALTER TABLE turns ADD COLUMN interrupted INTEGER DEFAULT 0", ()).await;
         let _ = conn.execute("ALTER TABLE turns ADD COLUMN speaker_name TEXT DEFAULT ''", ()).await;
         let _ = conn.execute("ALTER TABLE turns ADD COLUMN channel TEXT DEFAULT 'mic'", ()).await;
+        let _ = conn.execute("ALTER TABLE turns ADD COLUMN visibility TEXT DEFAULT 'neutral'", ()).await;
+        let _ = conn.execute("ALTER TABLE episodes ADD COLUMN visibility TEXT DEFAULT 'neutral'", ()).await;
         let _ = conn.execute("ALTER TABLE speakers ADD COLUMN saved INTEGER DEFAULT 0", ()).await;
         Self::open_book(&conn).await?;
+        rag::open_rag_local(&conn).await?;
         let mut last = conn.query("SELECT COALESCE(MAX(id), 0) FROM turns", ()).await.map_err(e)?;
         let last = match last.next().await.map_err(e)? {
             Some(row) => as_i64(&row.get_value(0).map_err(e)?),
@@ -250,6 +296,7 @@ impl Memory {
             conn: tokio::sync::Mutex::new(conn),
             next_turn: (last + 1).into(),
             undo: Default::default(),
+            turso_http: None,
         })
     }
 
@@ -334,8 +381,42 @@ impl Memory {
         Ok(())
     }
 
-    /// Reads id, session, wall, speaker, text, interrupted, speaker_name and channel, in that order.
+    /// Saves a turn with who said it, where, and its visibility tier (`sensitive`, `neutral`, `public`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_turn_meta_vis(
+        &self,
+        session: &str,
+        speaker: &str,
+        speaker_name: &str,
+        channel: &str,
+        text: &str,
+        script: Option<&str>,
+        emb: Option<&[f32]>,
+        interrupted: bool,
+        visibility: &str,
+    ) -> Result<i64> {
+        let id = self.reserve_turn();
+        let vis = clean_visibility(visibility);
+        let script = script.map(Value::from).unwrap_or(Value::Null);
+        let intr = if interrupted { 1i64 } else { 0i64 };
+        let conn = self.conn.lock().await;
+        match emb {
+            Some(v) => conn.execute(
+                "INSERT INTO turns (id, session, wall, speaker, speaker_name, channel, text, script, emb, interrupted, visibility) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, vector32(?9), ?10, ?11)",
+                (id, session, now_wall(), speaker, speaker_name, channel, text, script, vec_lit(v), intr, vis),
+            ).await.map_err(e)?,
+            None => conn.execute(
+                "INSERT INTO turns (id, session, wall, speaker, speaker_name, channel, text, script, interrupted, visibility) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (id, session, now_wall(), speaker, speaker_name, channel, text, script, intr, vis),
+            ).await.map_err(e)?,
+        };
+        self.next_turn.fetch_max(id + 1, std::sync::atomic::Ordering::Relaxed);
+        Ok(id)
+    }
+
+    /// Reads id, session, wall, speaker, text, interrupted, speaker_name, channel, and optional visibility.
     fn turn_row(r: &turso::Row) -> Result<TurnRow> {
+        let visibility = r.get_value(8).ok().map(|v| as_text(&v)).filter(|s| !s.is_empty()).unwrap_or_else(default_neutral);
         Ok(TurnRow {
             id: as_i64(&r.get_value(0).map_err(e)?),
             session: as_text(&r.get_value(1).map_err(e)?),
@@ -345,6 +426,7 @@ impl Memory {
             interrupted: as_i64(&r.get_value(5).map_err(e)?) != 0,
             speaker_name: as_text(&r.get_value(6).map_err(e)?),
             channel: as_text(&r.get_value(7).map_err(e)?),
+            visibility,
         })
     }
 
@@ -402,6 +484,36 @@ impl Memory {
             (vec_lit(emb), k),
         ).await.map_err(e)?;
         Self::hits(rows, false).await
+    }
+
+    /// Past turns from other sessions closest in meaning to `emb`, filtered by allowed visibility tiers.
+    pub async fn search_turns_vis(&self, emb: &[f32], k: i64, exclude_session: &str, allowed: &[&str]) -> Result<Vec<Hit>> {
+        let conn = self.conn.lock().await;
+        let rows = conn.query(
+            "SELECT id, text, vector_distance_cos(emb, vector32(?1)) AS d, speaker, wall, COALESCE(visibility, 'neutral') FROM turns
+             WHERE emb IS NOT NULL AND session != ?2 ORDER BY d LIMIT ?3",
+            (vec_lit(emb), exclude_session, k.saturating_mul(3).max(k)),
+        ).await.map_err(e)?;
+        let mut out = vec![];
+        let mut rows = rows;
+        while let Some(r) = rows.next().await.map_err(e)? {
+            let vis = as_text(&r.get_value(5).map_err(e)?);
+            if !allowed.is_empty() && !allowed.contains(&vis.as_str()) {
+                continue;
+            }
+            out.push(Hit {
+                id: as_i64(&r.get_value(0).map_err(e)?),
+                text: as_text(&r.get_value(1).map_err(e)?),
+                distance: as_f64(&r.get_value(2).map_err(e)?),
+                speaker: Some(r.get_value(3).map(|v| as_text(&v)).unwrap_or_default()),
+                wall: r.get_value(4).ok().map(|v| as_f64(&v)),
+                about: None, first_hand: false, why: None,
+            });
+            if out.len() >= k.max(0) as usize {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Reads id, text and distance, and for turns also the speaker and the time, in that order.
@@ -506,12 +618,13 @@ impl Memory {
         Self::episode_rows(rows).await
     }
 
-    /// Reads id, session, wall, start_turn, end_turn, summary and open_threads, in that order.
+    /// Reads id, session, wall, start_turn, end_turn, summary, open_threads, and optional visibility.
     async fn episode_rows(mut rows: turso::Rows) -> Result<Vec<EpisodeRow>> {
         let mut out = vec![];
         while let Some(r) = rows.next().await.map_err(e)? {
             let threads_str = as_text(&r.get_value(6).map_err(e)?);
             let open_threads: Vec<String> = serde_json::from_str(&threads_str).unwrap_or_default();
+            let visibility = r.get_value(7).ok().map(|v| as_text(&v)).filter(|s| !s.is_empty()).unwrap_or_else(default_neutral);
             out.push(EpisodeRow {
                 id: as_i64(&r.get_value(0).map_err(e)?),
                 session: as_text(&r.get_value(1).map_err(e)?),
@@ -520,6 +633,7 @@ impl Memory {
                 end_turn: as_i64(&r.get_value(4).map_err(e)?),
                 summary: as_text(&r.get_value(5).map_err(e)?),
                 open_threads,
+                visibility,
             });
         }
         Ok(out)

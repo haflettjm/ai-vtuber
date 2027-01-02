@@ -4,6 +4,7 @@
 <script>if (new URLSearchParams(location.search).get('embed') === 'studio') document.documentElement.classList.add('studio-embed');</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="/favicon.png">
 <title>Nova Console</title>
 <link rel="stylesheet" href="/nova.css">
 <script src="/feed.js"></script>
@@ -77,6 +78,9 @@ aside>*{flex:none}
 .card label.field{display:grid;gap:4px;font-size:12.5px;color:var(--mute);margin-top:10px}
 label.check{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px}
 .card select{width:100%}
+.flirtiness-range{display:grid;grid-template-columns:minmax(0,1fr) 3ch;align-items:center;gap:10px}
+.flirtiness-range input{width:100%;margin:0;accent-color:var(--accent)}
+.flirtiness-range output{text-align:right;font-variant-numeric:tabular-nums}
 .actions{display:flex;gap:8px;margin-top:10px}
 .actions button{flex:1}
 details summary{cursor:pointer;font-size:13px;font-weight:600;padding:3px 0;border-radius:4px}
@@ -283,10 +287,12 @@ dt{color:var(--mute)}dd{margin:0;font-variant-numeric:tabular-nums;text-align:ri
   </div>
   <div class="sound" role="group" aria-label="Sound controls">
     <p class="sound-for">Controls for<b id="route-name">Checking</b></p>
-    <button id="mute" type="button" aria-pressed="false" disabled><svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5a3 3 0 0 1 6 0v5M5 11a7 7 0 0 0 12 5m2-5v1m-7 6v4m-4 0h8"/></svg><span>Hearing <b id="hear-state">...</b></span></button>
+    <button id="mute" type="button" aria-pressed="false" disabled><svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5a3 3 0 0 1 6 0v5M5 11a7 7 0 0 0 12 5m2-5v1m-7 6v4m-4 0h8"/></svg><span>Local <b id="hear-state">...</b></span></button>
+    <button id="call-mute" type="button" aria-pressed="false" disabled><svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0M4 13v5h4v-6H4m16 1v5h-4v-6h4"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0M4 13v5h4v-6H4m16 1v5h-4v-6h4M3 3l18 18"/></svg><span><span id="call-hear-label">Call</span> <b id="call-hear-state">...</b></span></button>
     <button id="voice-mute" type="button" aria-pressed="false" disabled><svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16 9q3 3 0 6m3-9q5 6 0 12"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16 9l6 6m0-6-6 6"/></svg><span>Voice <b id="talk-state">...</b></span></button>
     <button id="deafen" type="button" aria-pressed="false" disabled title="Nova stops hearing every source and stops replying. You can still type to her."><svg class="on" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0M4 13v5h4v-6H4m16 1v5h-4v-6h4"/></svg><svg class="off" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0M4 13v5h4v-6H4m16 1v5h-4v-6h4M3 3l18 18"/></svg><span id="deafen-label">Deafen</span></button>
     <button id="stop" type="button" title="Stop what Nova is saying or thinking now"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg>Interrupt</button>
+    <button id="service-power" type="button" title="Turn the Nova backend service off or on">Turn service off</button>
   </div>
 </header>
 <div id="notices" role="alert"></div>
@@ -336,7 +342,7 @@ dt{color:var(--mute)}dd{margin:0;font-variant-numeric:tabular-nums;text-align:ri
     <div class="card">
       <details data-keep="mutes">
         <summary>Mutes for each source</summary>
-        <p class="sub">Set mutes before joining a call.</p>
+        <p class="sub">Mute desktop and call hearing separately at any time.</p>
         <div class="mutes">
           <b>Mute</b><b>Hearing</b><b>Voice</b>
           <span>Local mic</span><input type="checkbox" data-mute-route="local_input" aria-label="Mute hearing from the local mic"><span class="sub">see below</span>
@@ -365,6 +371,18 @@ dt{color:var(--mute)}dd{margin:0;font-variant-numeric:tabular-nums;text-align:ri
           <option value="livestream">Livestream</option>
         </select>
       </label>
+    </div>
+    <div class="card">
+      <label class="field" style="margin:0" for="flirtiness">Flirtiness</label>
+      <div class="flirtiness-range">
+        <input id="flirtiness" type="range" min="0" max="100" value="50" aria-describedby="flirtiness-note" disabled>
+        <output id="flirtiness-value" for="flirtiness" aria-hidden="true">50</output>
+      </div>
+      <p class="sub" id="flirtiness-note" role="status">Applies to her next reply.</p>
+      <div id="age-safety-banner" class="actions" style="margin-top:8px;display:none">
+        <span class="sub bad" id="age-safety-label">Under-18 safe mode active</span>
+        <button id="age-safety-reset" type="button" class="quiet">Reset 18+ mode</button>
+      </div>
     </div>
     <div class="card">
       <div class="card-head"><h2>Recognize your voice</h2></div>
@@ -540,7 +558,9 @@ function pickRoute(){
   else if(discordState==='connected')route='discord';
   else if(mumbleState!=='restarting'&&discordState!=='restarting')route='local'; // Mid switch, keep the last one.
 }
-const cannotHear=()=>mutes?!!(mutes.deafened||mutes[route+'_input']):meterMuted;
+const localMuted=()=>mutes?!!(mutes.deafened||mutes.local_input):meterMuted;
+const callMuted=()=>!!mutes&&!!(mutes.deafened||(route==='local'?(mutes.mumble_input&&mutes.discord_input):mutes[route+'_input']));
+const cannotHear=()=>route==='local'?localMuted():(localMuted()&&callMuted());
 const cannotTalk=()=>!!mutes&&!!(mutes.local_output||mutes[route+'_output']);
 
 // ---- Conversation ----
@@ -712,12 +732,13 @@ function sourceOfTurn(t){
   if(t.channel&&t.channel!=='typed')return sourceOf(t.channel);
   return placeOf.get(t.session)||(t.session===liveSession?route:'local');
 }
+const vocalBadgeFromText=t=>/\(laughs\)/.test(t)?'laughing':/\(coughs\)/.test(t)?'coughing':/\(clears throat\)/.test(t)?'clearing throat':/\(sneezes\)/.test(t)?'sneezing':/\(sighs\)|\(groans\)/.test(t)?'sighing':/\(gasps\)/.test(t)?'gasping':'';
 /** A saved turn, drawn like the live message it was. */
 function drawSaved(t){
   const src=sourceOfTurn(t),lines=t.lines.map(l=>l.text);let look;
   if(t.role==='nova')look={who:'Nova',cls:'nova',detail:t.to==null?'spoke up on her own':t.channel==='typed'?'to you':t.to?'to '+t.to:'',badge:t.lines[0].emotion};
   else if(t.channel==='typed')look={who:'You',tint:'var(--ink)',detail:'typed'};
-  else{const who=t.name||(src==='chat'?'viewer':'Host');look={who,tint:colour(who,src!=='chat'),detail:src==='local'?'Local mic':src==='chat'?PLATFORMS.chat:SOURCES[src]};}
+  else{const who=t.name||(src==='chat'?'viewer':'Host');look={who,tint:colour(who,src!=='chat'),detail:src==='local'?'Local mic':src==='chat'?PLATFORMS.chat:SOURCES[src],badge:vocalBadgeFromText(lines.join(' '))};}
   const el=drawTurn({...look,lines,wall:t.wall});
   Object.assign(el.said,{id:t.id,session:t.session});
   el.dataset.src=src;el.wall=t.wall;el.hidden=!shows(src);
@@ -947,7 +968,7 @@ function onEvent(e){
     $('heard-who').textContent=who;$('heard-who').style.setProperty('--who',colour(who));
     $('heard').textContent='“'+str(d.text)+'”';touched('gate');
     setLive('');$('m-rtf').textContent=fmt(d.rtf,'x');if(activity==='Listening')setActivity('Idle');
-    addTurn({who,tint:colour(who),detail:src==='local'?'Local mic':SOURCES[src]+(spk.place?' · '+spk.place:''),lines:[d.text],src,wall:e.wall,
+    addTurn({who,tint:colour(who),detail:src==='local'?'Local mic':SOURCES[src]+(spk.place?' · '+spk.place:''),badge:str(d.vocal_tone)||vocalBadgeFromText(str(d.text)),lines:[d.text],src,wall:e.wall,
       title:'Written down in '+fmt(d.asr_s)+(spk.similarity!=null?', voice match '+pct(spk.similarity):''),nums:[['whisper',fmt(d.asr_s)],['rtf',fmt(d.rtf,'x'),d.rtf>.5]]});
   }
   else if(e.type==='typed_text'){addTurn({who:'You',tint:'var(--ink)',detail:'typed',lines:[d.text],src:route,wall:e.wall});}
@@ -1032,17 +1053,22 @@ function showNotices(){
 // ---- Sound controls: always for the source in use ----
 function showRoute(){
   pickRoute();
-  const ready=known()&&link==='up',deaf=!!mutes?.deafened,hear=!cannotHear(),talk=!cannotTalk();
+  const ready=known()&&link==='up',deaf=!!mutes?.deafened,localHear=!localMuted(),callHear=!callMuted(),talk=!cannotTalk();
+  const callName=route==='discord'?'Discord':route==='mumble'?'Mumble':'Call';
   set($('route-name'),!known()?'Checking':waiting()?'Mumble call (waiting to rejoin)':PLACES[route]);
   const put=(id,off,label)=>{const b=$(id);b.setAttribute('aria-pressed',String(off));b.disabled=!ready||(!mutes&&id!=='mute');b.title=label;};
-  put('mute',!hear,(hear?'Stop Nova hearing the ':'Let Nova hear the ')+(route==='local'?'local mic':PLACES[route])+' (M)');
+  put('mute',!localHear,(localHear?'Mute':'Unmute')+' Nova hearing your desktop mic (M)');
+  put('call-mute',!callHear,(callHear?'Mute':'Unmute')+' Nova hearing people in the '+callName.toLowerCase());
   put('voice-mute',!talk,(talk?'Mute':'Turn on')+' Nova’s voice'+(route==='local'?'':' in the '+PLACES[route]));
   put('deafen',deaf,$('deafen').title);
-  set($('hear-state'),link!=='up'?'...':hear?'on':'off');set($('talk-state'),link!=='up'?'...':talk?'on':'off');
+  set($('hear-state'),link!=='up'?'...':localHear?'on':'off');
+  set($('call-hear-label'),callName);
+  set($('call-hear-state'),link!=='up'?'...':callHear?'on':'off');
+  set($('talk-state'),link!=='up'?'...':talk?'on':'off');
   set($('deafen-label'),deaf?'Deafened':'Deafen');
   $('enroll-btn').disabled=route!=='local'||link!=='up';
   set($('enroll-help'),route==='local'?'Say at least three full sentences, then save.':'Works only with the local mic, not in a call.');
-  const chip=$('local-chip');chip.className='chip'+(known()&&route==='local'?' on':'');set(chip,!known()?'Checking':route==='local'?'In use':'Off in calls');
+  const chip=$('local-chip');chip.className='chip'+(known()&&localHear?' on':'');set(chip,!known()?'Checking':localHear?'Listening':'Muted');
   showState();showNotices();showEmpty();showLive();
 }
 let muteEdit=0,muteQueue=Promise.resolve();
@@ -1059,11 +1085,43 @@ function setMutes(list){
     trouble=failed;muteEdit++;showMutes();
   });
 }
-const hearingOn=()=>mutes?[['deafened',false],[route+'_input',false]].filter(([r])=>mutes[r]):[[route+'_input',false]];
+const hearingOn=()=>{
+  if(!mutes)return [['local_input',false]];
+  const list=[];
+  if(route!=='local'&&mutes[route+'_input'])list.push([route+'_input',false]);
+  if(mutes.local_input)list.push(['local_input',false]);
+  if(mutes.deafened)list.push(['deafened',false]);
+  return list.length?list:[['local_input',false]];
+};
 const talkingOn=()=>[...new Set([route+'_output','local_output'])].filter(r=>mutes[r]).map(r=>[r,false]);
-function setHearing(on){return setMutes(on?hearingOn():[[route+'_input',true]]);}
+function setLocalHearing(on){
+  if(!mutes)return setMutes([['local_input',!on]]);
+  const list=[];
+  if(on&&mutes.deafened){
+    if(callMuted())list.push(['mumble_input',true],['discord_input',true]);
+    list.push(['local_input',false],['deafened',false]);
+  }else{
+    list.push(['local_input',!on]);
+  }
+  return setMutes(list);
+}
+function setCallHearing(on){
+  if(!mutes)return Promise.resolve();
+  const keys=route==='local'?['mumble_input','discord_input']:[route+'_input'];
+  const list=[];
+  if(on&&mutes.deafened){
+    if(localMuted())list.push(['local_input',true]);
+    for(const k of keys)list.push([k,false]);
+    list.push(['deafened',false]);
+  }else{
+    for(const k of keys)list.push([k,!on]);
+  }
+  return setMutes(list);
+}
+function setHearing(on){return route==='local'?setLocalHearing(on):setMutes(on?hearingOn():[[route+'_input',true],['local_input',true]]);}
 function setTalking(on){return setMutes(on?talkingOn():[[route+'_output',true]]);}
-$('mute').addEventListener('click',()=>setHearing(cannotHear()));
+$('mute').addEventListener('click',()=>setLocalHearing(localMuted()));
+$('call-mute').addEventListener('click',()=>setCallHearing(callMuted()));
 $('voice-mute').addEventListener('click',()=>setTalking(cannotTalk()));
 $('deafen').addEventListener('click',()=>setMutes([['deafened',!mutes.deafened]]));
 $('stop').addEventListener('click',async()=>{const r=await post('/interrupt');if(!r.ok){trouble='Could not interrupt. '+sentence(r.error);showNotices();}});
@@ -1270,29 +1328,67 @@ async function useVoice(p){
 }
 loadVoices();
 
-// ---- Brain ----
-let brainNow=null;
+// ---- Brain (separate Speaker, Thinker, and Vision selectors) ----
+let brainRoles={speaker:null,thinker:null,vision:null};
+let brainChoices=[];
+const BRAIN_ROLES=[
+  {key:'speaker',label:'Speaker (Voice and Script)'},
+  {key:'thinker',label:'Thinker (Long-Term Brain)'},
+  {key:'vision',label:'Vision (Eyes)',visionOnly:true},
+];
 async function loadBrains(){
   try{
     const r=await fetch('/brains');if(!r.ok)return;
-    const data=await r.json(),choices=data.choices||[],list=$('brain-list');brainNow=data.brain;
+    const data=await r.json(),choices=data.choices||[],list=$('brain-list');
+    brainChoices=choices;
+    brainRoles={
+      speaker:data.speaker||data.brain||null,
+      thinker:data.thinker||data.brain||null,
+      vision:data.vision||data.brain||null,
+    };
     $('brain-card').hidden=choices.length<2;list.textContent='';
-    for(const c of choices){
-      const row=make('div','voice'),choice=make('label'),radio=make('input'),name=make('span','',c.label);
-      radio.type='radio';radio.name='brain';radio.value=c.key;radio.checked=c.key===brainNow;
-      if(str(c.note))name.append(make('small','',c.note));
-      radio.addEventListener('change',()=>useBrain(c));choice.append(radio,name);row.append(choice);list.append(row);
+    for(const role of BRAIN_ROLES){
+      const opts=role.visionOnly?choices.filter(c=>c.vision):choices;
+      if(!opts.length)continue;
+      const wrap=make('div','voice'),field=make('label','field'),sel=make('select'),hint=make('small');
+      field.style.margin='0';field.style.width='100%';
+      sel.id='brain-select-'+role.key;
+      sel.dataset.role=role.key;
+      for(const c of opts){
+        const o=make('option','',c.label);
+        o.value=c.key;
+        sel.append(o);
+      }
+      const cur=brainRoles[role.key];
+      if(cur&&opts.some(c=>c.key===cur))sel.value=cur;
+      const active=opts.find(c=>c.key===sel.value);
+      set(hint,str(active?.note));
+      sel.addEventListener('change',()=>{
+        const picked=opts.find(c=>c.key===sel.value);
+        if(picked)useBrainRole(role,picked,sel,hint);
+      });
+      field.append(document.createTextNode(role.label),sel,hint);
+      wrap.append(field);
+      list.append(wrap);
     }
   }catch(_){} // Asked again when Nova is back.
 }
-async function useBrain(c){
-  const all=[...document.getElementsByName('brain')],note=$('brain-note');note.classList.remove('bad');
+async function useBrainRole(role,c,sel,hint){
+  const all=[...$('brain-list').querySelectorAll('select')],note=$('brain-note');note.classList.remove('bad');
   for(const el of all)el.disabled=true;
-  set(note,'Checking '+c.label);
-  const r=await post('/brain',{brain:c.key});note.classList.toggle('bad',!r.ok);
-  if(r.ok){brainNow=c.key;refreshStatus();}
-  for(const el of all){el.disabled=false;el.checked=el.value===brainNow;}
-  set(note,r.ok?'Nova now uses '+c.label+'.':'Her brain did not change. '+sentence(r.error));
+  set(note,'Checking '+c.label+' for '+role.key);
+  const r=await post('/brain',{role:role.key,brain:c.key});note.classList.toggle('bad',!r.ok);
+  if(r.ok){
+    brainRoles[role.key]=c.key;
+    set(hint,str(c.note));
+    refreshStatus();
+  }else{
+    sel.value=brainRoles[role.key]||'';
+    const prev=brainChoices.find(x=>x.key===sel.value);
+    set(hint,str(prev?.note));
+  }
+  for(const el of all)el.disabled=false;
+  set(note,r.ok?role.label+' now uses '+c.label+'.':'Could not change '+role.key+'. '+sentence(r.error));
 }
 loadBrains();
 
@@ -1309,6 +1405,68 @@ loadSituation();
 $('situation-select').addEventListener('change',async ev=>{
   const r=await post('/situation',{mode:ev.target.value});
   if(r.ok)showSituation(r.data);else{ev.target.value=situation;trouble='Could not change the conversation type. '+sentence(r.error);showNotices();}
+});
+const flirtinessSlider=$('flirtiness'),flirtinessNote=$('flirtiness-note');
+let savedFlirtiness=null,loadingFlirtiness=false,savingFlirtiness=false;
+function showFlirtiness(level){
+  savedFlirtiness=level;
+  flirtinessSlider.value=level;
+  set($('flirtiness-value'),String(level));
+}
+const validFlirtiness=level=>Number.isInteger(level)&&level>=0&&level<=100;
+async function loadFlirtiness(){
+  if(loadingFlirtiness||savingFlirtiness)return;
+  loadingFlirtiness=true;flirtinessSlider.disabled=true;
+  try{
+    const r=await fetch('/flirtiness');
+    if(!r.ok)throw new Error('The setting is unavailable');
+    const {level}=await r.json();
+    if(!validFlirtiness(level))throw new Error('Nova did not return a valid setting');
+    showFlirtiness(level);
+    flirtinessSlider.disabled=false;
+    flirtinessNote.classList.remove('bad');
+    set(flirtinessNote,'Applies to her next reply.');
+  }catch(_){
+    flirtinessNote.classList.add('bad');
+    set(flirtinessNote,'Could not read the flirtiness setting.');
+  }finally{loadingFlirtiness=false;}
+}
+loadFlirtiness();
+async function loadAgeSafety(){
+  const banner=$('age-safety-banner');if(!banner)return;
+  try{
+    const r=await fetch('/safety/age');if(!r.ok)return;
+    const d=await r.json();
+    banner.style.display=d.room_active?'flex':'none';
+    if(d.room_active){
+      const mins=Math.max(1,Math.round((d.room_remaining_s||0)/60));
+      set($('age-safety-label'),`Under-18 safe mode active (${mins} min left)`);
+    }
+  }catch{}
+}
+$('age-safety-reset')?.addEventListener('click',()=>once($('age-safety-reset'),async()=>{
+  const r=await post('/safety/age/clear',{});
+  if(r.ok){$('age-safety-banner').style.display='none';}
+}));
+loadAgeSafety();
+setInterval(loadAgeSafety,15000);
+flirtinessSlider.addEventListener('input',()=>set($('flirtiness-value'),flirtinessSlider.value));
+flirtinessSlider.addEventListener('change',async()=>{
+  const level=flirtinessSlider.valueAsNumber;
+  if(savingFlirtiness||loadingFlirtiness||savedFlirtiness===null||level===savedFlirtiness)return;
+  savingFlirtiness=true;flirtinessSlider.disabled=true;
+  flirtinessNote.classList.remove('bad');
+  set(flirtinessNote,'Saving...');
+  const r=await post('/flirtiness',{level});
+  if(r.ok&&validFlirtiness(r.data?.level)){
+    showFlirtiness(r.data.level);
+    set(flirtinessNote,'Applies to her next reply.');
+  }else{
+    showFlirtiness(savedFlirtiness);
+    flirtinessNote.classList.add('bad');
+    set(flirtinessNote,'Could not save. '+sentence(r.error||'Nova did not return the saved level'));
+  }
+  flirtinessSlider.disabled=false;savingFlirtiness=false;
 });
 $('enroll-btn').addEventListener('click',()=>once($('enroll-btn'),async()=>{
   const r=await post('/speakers/enroll',{name:'Host',role:'owner'});
@@ -1338,7 +1496,7 @@ function onMeter(m){
 let lostOnce=false;
 function connect(){
   const es=new EventSource('/events');
-  es.onopen=()=>{rig.reset();link='up';ended=false;setThinking(false);setLive('');setActivity('Idle');refreshCalls();refreshMutes();refreshStatus();loadSituation();if(lostOnce)retryStage();lostOnce=false;if(voicesFailed)loadVoices();loadBrains();showRoute();liveSession='';past?.sync().then(loadOlder);};
+  es.onopen=()=>{rig.reset();link='up';ended=false;setThinking(false);setLive('');setActivity('Idle');refreshCalls();refreshMutes();refreshStatus();loadSituation();if(lostOnce){retryStage();loadFlirtiness();loadAgeSafety();}lostOnce=false;if(voicesFailed)loadVoices();loadBrains();showRoute();liveSession='';past?.sync().then(loadOlder);};
   es.onerror=()=>{
     rig.reset('Disconnected');link='down';lostOnce=true;setThinking(false);setLive('');showRoute();
     if(es.readyState===2)setTimeout(connect,3000); // The browser gave up, so start again.
@@ -1350,6 +1508,33 @@ openTab(tab);connect();
 refreshCalls();setInterval(refreshCalls,1000);
 refreshMutes();setInterval(refreshMutes,1000);
 refreshStatus();setInterval(refreshStatus,10000);
+let serviceRunning=true,serviceBusy=false;
+const svcBtn=$('service-power');
+async function refreshService(){
+  if(!svcBtn)return;
+  try{
+    const r=await fetch('/__service/status',{cache:'no-store'});
+    if(!r.ok)return;
+    const d=await r.json();
+    serviceRunning=!!d.running;
+    svcBtn.textContent=d.busy?'Working…':serviceRunning?'Turn service off':'Turn service on';
+    svcBtn.disabled=!!d.busy;
+  }catch(_){}
+}
+if(svcBtn){
+  svcBtn.addEventListener('click',async()=>{
+    if(serviceBusy)return;
+    serviceBusy=true;svcBtn.disabled=true;
+    const action=serviceRunning?'stop':'start';
+    svcBtn.textContent=action==='stop'?'Stopping…':'Starting…';
+    try{
+      await fetch('/__service/power',{method:'POST',headers:{'content-type':'application/json','x-vtuber':'1'},body:JSON.stringify({action})});
+    }catch(_){}
+    serviceBusy=false;
+    setTimeout(refreshService,1200);
+  });
+  refreshService();setInterval(refreshService,5000);
+}
 }
 </script>
 </body>

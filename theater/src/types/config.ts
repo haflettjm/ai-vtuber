@@ -2,6 +2,8 @@
  * Project XiaoChun 全局配置类型定义 (Single Source of Truth)
  */
 
+import type { ShowSceneId } from '../core/scene/showSets/ids';
+
 export interface LightChannelConfig {
   base: number;
   enabled: boolean;
@@ -14,8 +16,15 @@ export interface LightConfig {
   globalMult: number;
 }
 
+export interface BowRoomLighting {
+  night: number;
+  key: number;
+  fill: number;
+  practical: number;
+}
+
 /** 场景背景主题。light/dark = 线稿世界; transparent = 透明桌宠; beach3d = 海滩 (纯 Three.js 3D 场景); void = 纯粹虚空 (新手向导专属)。 */
-export type SceneThemeId = 'light' | 'dark' | 'transparent' | 'beach3d' | 'void';
+export type SceneThemeId = 'light' | 'dark' | 'transparent' | 'beach3d' | 'bowroom' | 'void' | ShowSceneId;
 export type LineworkTheme = SceneThemeId;
 
 export interface SceneComponentConfig {

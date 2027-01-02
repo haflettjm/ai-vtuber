@@ -753,7 +753,7 @@ export class ChatDirector {
     ) => void,
     opts: { motion?: boolean; lipsync?: boolean; audible?: boolean; text?: string; playbackRate?: number; volume?: number; hostClock?: boolean; onAudibleStart?: () => void } = {},
   ): Promise<void> {
-    const useMotion = opts.motion !== false;
+    let useMotion = opts.motion !== false;
     const hostClock = opts.hostClock === true;
     // 宿主时钟模式不出声, 不受自动播放限制
     if (!hostClock && await this.audioBlocked()) {
@@ -813,18 +813,39 @@ export class ChatDirector {
 
     this.plan = { speech: opts.text ?? '', llm_provider: 'HOST_AUDIO' };
 
+    if (useMotion && emage.ready === false) {
+      const preload = emage.ensureLoaded?.();
+      void preload?.catch((err) => console.warn('[ChatDirector] speakAudio EMAGE preload notice:', err));
+      if (preload) {
+        useMotion = await Promise.race([
+          preload.then(() => true).catch(() => false),
+          new Promise<boolean>((r) => setTimeout(() => r(false), EMAGE_READY_GRACE_MS)),
+        ]);
+        if (gone()) return;
+      } else {
+        useMotion = false;
+      }
+      this.useMotionCurrent = useMotion;
+    }
     if (useMotion) {
       emage.loop = false;
       emage.playAudio = false;
       emage.holdLastFrame = false;
       emage.onMotionChunk = null;
-      await emage.startAudioStream({
-        continueFromPrevious: false,
-        profileStages: false,
-        emitPerWindow: true,
-        advanceFrames: APP_CONFIG.emage.motion.advanceFrames,
-      });
-      if (gone()) { emage.abortAudioStream(); return; }
+      try {
+        await emage.startAudioStream({
+          continueFromPrevious: false,
+          profileStages: false,
+          emitPerWindow: true,
+          advanceFrames: APP_CONFIG.emage.motion.advanceFrames,
+        });
+      } catch (e) {
+        useMotion = false;
+        this.useMotionCurrent = false;
+        emage.onMotionChunk = null;
+        console.warn('[ChatDirector] speakAudio EMAGE fallback:', e);
+      }
+      if (gone()) { if (useMotion) emage.abortAudioStream(); return; }
     }
 
     interface HostSegment { audioBuffer: AudioBuffer; motion: EmageMotionData }
@@ -849,7 +870,14 @@ export class ChatDirector {
         if (gone()) return; // 被抢占后绝不能再往 (可能已属于新会话的) EMAGE 流里灌 PCM
         const p16 = resampler.push(slice); // 新数组, 可 transfer
         if (p16.length > 0) emage.pushAudioChunk(p16);
-        motion = await emage.checkpointAudioStream();
+        try {
+          motion = await emage.checkpointAudioStream();
+        } catch (e) {
+          useMotion = false;
+          this.useMotionCurrent = false;
+          emage.onMotionChunk = null;
+          console.warn('[ChatDirector] speakAudio EMAGE fallback:', e);
+        }
       }
       if (gone()) return;
       if (hostClock) this.appendHostPcm(slice);

@@ -103,6 +103,37 @@ fn list_price_is_kept_apart_from_reported_cost() {
     assert!((t["estimate_usd"].as_f64().unwrap() - (600e-6 + 40e-6 + 100e-6)).abs() < 1e-12);
 }
 
+#[test]
+fn openscale_schema_24_modality_pricing_is_parsed() {
+    let list = json!({
+        "data": [{
+            "id": "deepseek/deepseek-v4.1-flash-abliterated:fast",
+            "input_modalities": [
+                {
+                    "type": "text",
+                    "pricing": [
+                        {"type": "prompt", "unit": "token", "cost_usd": "0.00000012"},
+                        {"type": "cached_prompt", "unit": "token", "cost_usd": "0.000000025"}
+                    ]
+                },
+                {"type": "image"}
+            ],
+            "output_modalities": [
+                {
+                    "type": "text",
+                    "pricing": [
+                        {"type": "completion", "unit": "token", "cost_usd": "0.00000045"}
+                    ]
+                }
+            ]
+        }]
+    });
+    let price = Price::from_models(&list, "deepseek/deepseek-v4.1-flash-abliterated:fast").unwrap();
+    let fig = Figures { input: Some(1_000_000), cached: Some(200_000), output: Some(100_000), ..Default::default() };
+    let expected = 800_000.0 * 0.00000012 + 200_000.0 * 0.000000025 + 100_000.0 * 0.00000045;
+    assert!((price.of(&fig).unwrap() - expected).abs() < 1e-12);
+}
+
 /// Every end a call can have, through the real client against a server that reports known usage.
 #[tokio::test]
 async fn counts_streams_failures_retries_and_calls_that_were_cut_off() {
@@ -201,6 +232,32 @@ async fn turn_decisions_count_also_when_they_come_too_late() {
     let s = METER.state.lock().unwrap();
     let (k, t) = s.session.0.iter().find(|(k, _)| k.host == host).unwrap();
     assert_eq!((k.job.as_str(), t.calls, t.unknown, t.input.sum), (TURNS, 2, 1, 42));
+}
+
+#[test]
+fn jev_decisions_compute_list_price_billing_and_summary() {
+    let m = Meter::new();
+    let k = Key { host: "api.typesafe.ai".into(), model: "jev-1.14.0".into(), job: TURNS.into(), unit: "tokens".into() };
+    // First call reports input_tokens and output_tokens (101 free output tokens).
+    m.note(k.clone(), Totals { calls: 1, input: Sum { n: 1, sum: 950 }, output: Sum { n: 1, sum: 101 }, ..Default::default() });
+    // Second call omits output_tokens entirely; output is free so estimate must still compute.
+    m.note(k.clone(), Totals { calls: 1, input: Sum { n: 1, sum: 1050 }, ..Default::default() });
+    // Third call timed out with no usage report.
+    m.note(k, Totals { calls: 1, cancelled: 1, unknown: 1, ..Default::default() });
+
+    let view = m.view(0);
+    let jev = &view["session"]["jev"];
+    let expected_cost = 2000.0 * (JEV_USD_PER_1M_INPUT / 1_000_000.0);
+    assert_eq!(jev["calls"], 3);
+    assert_eq!(jev["cancelled"], 1);
+    assert_eq!(jev["unknown"], 1);
+    assert_eq!(jev["input_tokens"], 2000);
+    assert_eq!(jev["output_tokens"], 101);
+    assert_eq!(jev["rate_per_1m_input_usd"], JEV_USD_PER_1M_INPUT);
+    assert_eq!(jev["cost_usd"], Value::Null);
+    assert!((jev["estimate_usd"].as_f64().unwrap() - expected_cost).abs() < 1e-12);
+    assert!((jev["effective_cost_usd"].as_f64().unwrap() - expected_cost).abs() < 1e-12);
+    assert_eq!(jev["avg_input_tokens"], 1000.0);
 }
 
 /// A new caller must not go around the count: outside this module and tests, nothing sends a request.

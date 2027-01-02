@@ -32,7 +32,12 @@ fn in_call(s: &AppState) -> bool { s.mumble.as_ref().is_some_and(|m| m.is_connec
 
 /// True when her own microphone is live, so a recording of the page would be the same sentence
 /// again.
-fn hears_already(s: &AppState) -> bool { !in_call(s) && !s.muted.load(Ordering::Relaxed) }
+fn hears_already(s: &AppState) -> bool {
+    if let Some(m) = s.mumble.as_ref().and_then(|m| m.mute_snapshot()) {
+        return !m.deafened && !m.local_input;
+    }
+    !in_call(s) && !s.muted.load(Ordering::Relaxed)
+}
 
 /// What works right now, and why she cannot see when she cannot.
 async fn able(State(s): State<AppState>) -> Json<Value> {

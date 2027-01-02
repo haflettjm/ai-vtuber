@@ -360,19 +360,46 @@ pub fn observe(e: &Event) {
                 }
             }
             events::OPERATOR_DECISION => {
-                if let Some(v) = d.get("latency_ms").and_then(Value::as_f64) {
+                let lat = d.get("latency_ms").and_then(Value::as_f64);
+                if let Some(v) = lat {
                     s.histograms.entry("operator_ms".into()).or_default().record(v, t);
                 }
                 let src = d.get("source").and_then(Value::as_str).unwrap_or("local");
                 let fb = d.get("fallback_reason").and_then(Value::as_str).unwrap_or("");
                 let key = if src == "jev" {
+                    if let Some(v) = lat {
+                        s.histograms.entry("jev_ms".into()).or_default().record(v, t);
+                    }
+                    if let Some(u) = d.get("usage") {
+                        let input_toks = u.get("input_tokens")
+                            .or_else(|| u.get("prompt_tokens"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let cost = u.get("cost")
+                            .or_else(|| u.get("cost_usd"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or_else(|| input_toks as f64 * (crate::usage::JEV_USD_PER_1M_INPUT / 1_000_000.0));
+                        *s.counters.entry("jev.input_tokens_total".into()).or_insert(0) += input_toks;
+                        let prev = s.gauges.get("jev.session_cost_usd").copied().unwrap_or(0.0);
+                        s.gauges.insert("jev.session_cost_usd".into(), ((prev + cost) * 1_000_000.0).round() / 1_000_000.0);
+                    }
+                    *s.counters.entry("jev.calls_total".into()).or_insert(0) += 1;
                     "operator.jev_ok"
                 } else if !fb.is_empty() && fb.contains("timeout") {
                     "operator.jev_timeout"
+                } else if !fb.is_empty() {
+                    "operator.jev_error"
                 } else {
                     "operator.local_only"
                 };
                 *s.counters.entry(key.into()).or_insert(0) += 1;
+                let ok = s.counters.get("operator.jev_ok").copied().unwrap_or(0);
+                let to = s.counters.get("operator.jev_timeout").copied().unwrap_or(0);
+                let er = s.counters.get("operator.jev_error").copied().unwrap_or(0);
+                let attempted = ok + to + er;
+                if attempted > 0 {
+                    s.gauges.insert("jev.hit_rate_pct".into(), round2(100.0 * ok as f64 / attempted as f64));
+                }
             }
             events::USER_TURN => {
                 s.next_trace += 1;
@@ -392,6 +419,14 @@ pub fn observe(e: &Event) {
             }
             events::REPLY => {
                 active_trace = s.active_turn_trace.clone();
+                if let Some(dropped) = d.get("validation").and_then(|v| v.get("removed_tags")).and_then(Value::as_array) {
+                    if !dropped.is_empty() {
+                        *s.counters.entry("script.dropped_tags".into()).or_insert(0) += dropped.len() as u64;
+                    }
+                }
+                if let Some(cues) = d.get("cues").and_then(Value::as_array) {
+                    *s.counters.entry("script.explicit_cues".into()).or_insert(0) += cues.len() as u64;
+                }
                 if let Some(tm) = d.get("timings") {
                     for (field, metric) in [
                         ("embed_ms", "embed_ms"),
@@ -451,6 +486,40 @@ pub fn observe(e: &Event) {
             }
             events::CHAT_MESSAGE => {
                 *s.counters.entry("stream.chat_in".into()).or_insert(0) += 1;
+            }
+            events::BODY_MOVE => {
+                *s.counters.entry("moves.body_events".into()).or_insert(0) += 1;
+                if let Some(secs) = d.get("thought_of_s").and_then(Value::as_f64) {
+                    s.histograms.entry("move_llm_ms".into()).or_default().record(secs * 1000.0, t);
+                }
+            }
+            events::AVATAR_STATE => {
+                if d.get("allowed").and_then(Value::as_bool) == Some(true) {
+                    match d["cmd"]["op"].as_str() {
+                        Some("gesture") => *s.counters.entry("emotes.dispatched".into()).or_insert(0) += 1,
+                        Some("expression") => *s.counters.entry("expressions.dispatched".into()).or_insert(0) += 1,
+                        _ => {}
+                    }
+                }
+            }
+            events::AVATAR_TELEMETRY => {
+                let smp = &d["sample"];
+                for (field, metric) in [
+                    ("fps", "stage_fps"),
+                    ("knee_bend_deg", "stage_knee_bend_deg"),
+                    ("smile_max", "stage_smile_max"),
+                    ("brow_span", "stage_brow_span"),
+                    ("foot_slide_cm", "stage_foot_slide_cm"),
+                ] {
+                    if let Some(v) = smp.get(field).and_then(Value::as_f64).filter(|&v| v > 0.0) {
+                        s.histograms.entry(metric.into()).or_default().record(v, t);
+                    }
+                }
+            }
+            events::REACTION => {
+                if let Some(k) = d.get("kind").and_then(Value::as_str) {
+                    *s.counters.entry(format!("reactions.{k}")).or_insert(0) += 1;
+                }
             }
             events::LLM_ERROR => {
                 *s.counters.entry("llm_errors".into()).or_insert(0) += 1;
@@ -525,6 +594,7 @@ fn compact_summary() -> Value {
         "speaker_total_ms": pick("speaker_total_ms"),
         "tts_ttfa_ms": pick("tts_ttfa_ms"),
         "operator_ms": pick("operator_ms"),
+        "jev_ms": pick("jev_ms"),
         "memory_retrieve_ms": pick("memory_retrieve_ms"),
         "pi_run_ms": pick("pi_run_ms"),
     })
@@ -578,6 +648,130 @@ pub fn snapshot(machine: Value) -> Value {
 pub fn trace(trace_id: &str) -> Option<StoredTrace> {
     let s = STATE.lock().unwrap();
     s.traces.iter().rev().find(|t| t.trace_id == trace_id).cloned()
+}
+
+/// Evaluates current histograms, stage telemetry, custom moves, and skill overrides into
+/// structured actionable findings (`severity`, `code`, `subsystem`, `metric`, `value`, `target`,
+/// `summary`, `suggested_action`).
+pub fn actionable_diagnostics(stage_latest: &Value, moves_summary: &Value, skill_overrides: &[String]) -> Vec<Value> {
+    let t = now_s();
+    let s = STATE.lock().unwrap();
+    let p95 = |k: &str| s.histograms.get(k).and_then(|h| h.summary(t, Some(WINDOW_S))["p95"].as_f64());
+    let mut findings = Vec::new();
+    let mut push = |severity: &str, code: &str, subsystem: &str, metric: &str, value: Value, target: &str, summary: String, action: &str| {
+        findings.push(json!({
+            "severity": severity,
+            "code": code,
+            "subsystem": subsystem,
+            "metric": metric,
+            "value": value,
+            "target": target,
+            "summary": summary,
+            "suggested_action": action,
+        }));
+    };
+
+    if !skill_overrides.is_empty() {
+        push(
+            "warn",
+            "shadowed_skill_overrides",
+            "skills",
+            "data_skills_shadowing_builtin",
+            json!(skill_overrides),
+            "0 overrides",
+            format!("{} file(s) in data/skills/ shadow built-in skills/*.md", skill_overrides.len()),
+            "Clear redundant overrides so updated built-in motion and persona rules apply immediately.",
+        );
+    }
+    if let Some(avg_st) = moves_summary["avg_stretch_ratio"].as_f64().filter(|&v| v > 1.35) {
+        push(
+            "warn",
+            "move_duration_stretch",
+            "moves",
+            "avg_stretch_ratio",
+            json!(avg_st),
+            "<= 1.35x",
+            format!("Saved custom moves average {avg_st:.2}x longer than requested duration"),
+            "Purge stale auto moves so new poses rebuild with the tuned animate.js timing solver.",
+        );
+    }
+    if let Some(slide) = moves_summary["max_foot_slide_cm"].as_f64().filter(|&v| v > 6.0) {
+        push(
+            "warn",
+            "move_foot_slide",
+            "moves",
+            "max_foot_slide_cm",
+            json!(slide),
+            "<= 6.0 cm",
+            format!("Worst cached custom move slides planted feet by {slide:.1} cm"),
+            "Purge bad auto moves and regenerate with updated feet.js planted-stance solver.",
+        );
+    }
+    if let Some(move_p95) = p95("move_llm_ms").filter(|&v| v > 4000.0) {
+        push(
+            "warn",
+            "slow_move_synthesis",
+            "moves",
+            "move_llm_ms_p95",
+            json!(round2(move_p95)),
+            "<= 4000 ms",
+            format!("Custom move LLM synthesis p95 is {:.1}s", move_p95 / 1000.0),
+            "Route move generation to a fast Speaker model with reasoning off.",
+        );
+    }
+    if let Some(spk_p95) = p95("speaker_total_ms").filter(|&v| v > 5000.0) {
+        push(
+            "warn",
+            "slow_speaker_llm",
+            "speaker",
+            "speaker_total_ms_p95",
+            json!(round2(spk_p95)),
+            "<= 5000 ms",
+            format!("Speaker response p95 is {:.1}s", spk_p95 / 1000.0),
+            "Switch Speaker role to a faster Flash preset or reduce context size.",
+        );
+    }
+    let jev_to = s.counters.get("operator.jev_timeout").copied().unwrap_or(0);
+    if jev_to > 0 {
+        push(
+            "warn",
+            "jev_timeouts",
+            "operator",
+            "operator.jev_timeout",
+            json!(jev_to),
+            "0 timeouts",
+            format!("Jev decision model timed out {jev_to} time(s) this session"),
+            "Check network latency to api.typesafe.ai or raise operator timeout.",
+        );
+    }
+    let llm_errs = s.counters.get("llm_errors").copied().unwrap_or(0);
+    if llm_errs > 0 {
+        push(
+            "error",
+            "llm_errors_present",
+            "llm",
+            "llm_errors",
+            json!(llm_errs),
+            "0 errors",
+            format!("{llm_errs} LLM error(s) recorded this session"),
+            "Inspect recent model calls in /studio/#performance or /debug traces.",
+        );
+    }
+    if let Some(ws) = stage_latest["warnings"].as_array() {
+        for w in ws.iter().filter_map(Value::as_str).take(6) {
+            push(
+                "warn",
+                "stage_telemetry_warning",
+                "stage",
+                "live_warning",
+                json!(w),
+                "no warnings",
+                w.to_string(),
+                "Check active clip, knee bend, foot slide, and face channel activity on /debug.",
+            );
+        }
+    }
+    findings
 }
 
 #[cfg(test)]

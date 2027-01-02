@@ -2,9 +2,28 @@
 
 Run `cargo run --release --locked --bin listen -- --no-window` from the repository root with your usual audio and brain settings. Open [Avatar studio](http://127.0.0.1:8765/avatar) or use **Open her stage** in the console. No CDN, Node server, or VR app is needed. For a silent smoke test without models for ASR or an API key, run `cargo run --release --locked --example avatar_preview` and open the URL it prints. It cycles synthetic vowels, not audio.
 
+With the 3D stage built, select **Bow Room** in the scene picker for the sculpted red bow and two modeled Hello Kitty props. Use **Far** to see the full set. In the **Stage** tab, **Day to night** blends the room into its night palette. **Key light** and **Fill light** adjust the studio lighting, and **Set lights** dims the illuminated props and their spill. Nova remembers these settings for Bow Room.
+
 ## OBS
 
 Add a Browser Source at 1920 x 1080, 60 FPS. Use `http://127.0.0.1:8765/avatar?transparent=1&cam=half`. `cam=bust` (default), `half`, and `full` are fixed framings. `hud=0` also enables transparent capture. Enable hardware acceleration in the browser source. The stage caps rendering at 60 FPS and pixel ratio at 1.5, with no shadow maps or postprocessing. Each open tab or OBS source renders independently.
+
+### 3D show sets
+
+With the motion stage built (`scripts/build-stage.sh`), use `http://127.0.0.1:8765/stage` as the Browser Source. Set the source and canvas to **1080 x 1920** for vertical TikTok or **1920 x 1080** for widescreen. Pick a set live in **Avatar Studio -> Stage -> Scene** or **Avatar & Stage** in the desktop console.
+
+| Set | On-air use | Scene ID |
+| --- | --- | --- |
+| Streamer Office | Chat and gaming from a desk setup with dual monitors and a boom microphone | `streameroffice` |
+| After Hours | Late-night chat set with a city view and velvet seating | `afterhours` |
+| Neon Arcade | Gaming intros and between-round segments, with neon and original arcade cabinets | `neonarcade` |
+| Moon Garden | Quiet chats or an intermission, with a moon gate and lanterns over water | `moongarden` |
+
+Use **Chest up** for a host close-up or **Far** to show more of the set. For one OBS source per set, use the URL below and change the value of `scene`. Each source keeps its set while following live camera controls, voice, and gestures.
+
+```text
+http://127.0.0.1:8765/embed/?nova=1&heavy=motion&lang=en&cameraIntro=0&controls=0&model=/avatar/model.vrm&scene=streameroffice&sceneLock=1
+```
 
 In studio, drag to orbit and scroll to zoom. Drop a self-contained VRM 0.x or 1.0 file or use the file picker. Drop a `.vrma` to loop its first animation; Stop returns to procedural motion. These changes are local to the tab, not uploads. Reload to restore the configured avatar.
 

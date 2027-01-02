@@ -13,7 +13,8 @@ renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(29, 1, 0.01, 100);
 // The control page shows Nova's real stage. ?old=1 keeps the earlier viewer.
-let showLook = () => {};
+let showLook = () => {}, refreshLook = () => {};
+let stageLook = {}, stageLookVersion = 0;
 let stageFrame = null;
 const live = studio && new URLSearchParams(location.search).get('old') !== '1';
 const controls = studio && !live ? new OrbitControls(camera, canvas) : null;
@@ -82,7 +83,7 @@ function pushTuning(patch) {
 
 function frame(name) {
   preset = name;
-  highlight('cameras', name);
+  if (!live) highlight('cameras', name);
   if (!vrm) return;
   const span = height * presets[name];
   const y = name === 'full' ? floor + height / 2 : floor + height * 1.035 - span / 2;
@@ -1212,15 +1213,15 @@ let lastWall = 0;
 const stale = .95;
 function moodLabelToExpr(lbl) {
   const s = (lbl || '').trim().toLowerCase();
-  if (/playful|cheeky|smug|sassy|sarcastic|wry|mischievous/.test(s)) return 'teasing';
-  if (/amused|happy|glad|warm|joy|cheer/.test(s)) return 'happy';
+  if (/flirty|playful|cheeky|smug|sassy|sarcastic|wry|mischievous|bratty|showoff/.test(s)) return 'teasing';
+  if (/amused|happy|glad|warm|joy|cheer|fond|pleased|delighted|hopeful/.test(s)) return 'happy';
   if (/hyped|excited|pumped|eager/.test(s)) return 'excited';
   if (/wistful|sad|melancholy|lonely|down|hurt/.test(s)) return 'sad';
-  if (/salty|annoyed|unimpressed|skeptical|dry|deadpan/.test(s)) return 'annoyed';
-  if (/angry|mad|furious|defensive/.test(s)) return 'angry';
-  if (/curious|surprised|alert|shocked|intrigued/.test(s)) return 'surprised';
+  if (/salty|annoyed|unimpressed|skeptical|dry|deadpan|impatient/.test(s)) return 'annoyed';
+  if (/angry|mad|furious|defensive|feisty/.test(s)) return 'angry';
+  if (/curious|surprised|alert|shocked|intrigued|confused|caught/.test(s)) return 'surprised';
   if (/shy|flustered|awkward/.test(s)) return 'shy';
-  if (/chill|calm|relaxed|attentive|ready/.test(s)) return 'calm';
+  if (/chill|calm|relaxed|attentive|ready|focused|determined|patient|easy|honest|candid|cooperative|opinionated/.test(s)) return 'calm';
   return null;
 }
 function logTalk(who, text) {
@@ -1296,21 +1297,22 @@ function receive({ type, data, wall }) {
     case 'avatar_state': command(data); break;
     case 'avatar_tuning': applyTuning(data); break;
     case 'avatar_changed':
-      if (data?.manifest) {
+      if (typeof data?.active_id === 'string') {
+        avatarVersion++;
         const nextId = data.active_id || currentAvatarId;
         const avatarChanged = nextId !== currentAvatarId;
         if (avatarChanged) discardQueuedWardrobeUpdate();
         currentAvatarId = nextId;
         currentManifest = data.manifest;
-        currentValues = { ...(data.manifest.defaults || {}), ...(data.values || {}) };
+        currentValues = { ...(data.manifest?.defaults || {}), ...(data.values || {}) };
         if (studio) {
           renderAvatarList();
           renderWardrobeUI({ force: avatarChanged });
         }
-        if (nextId && nextId === loadedAvatarId && vrm) {
+        if (nextId === loadedAvatarId && vrm && !loadAbort) {
           applyWardrobe(currentManifest, currentValues);
           const tierLabel = rigTier === 'arkit52' ? '52-blendshape rig' : rigTier === 'vroid-fcl' ? `VRoid ${meshMorphs.size}-morph rig` : 'VRM preset rig';
-          status(`${currentManifest.name || modelName} · ${tierLabel}`);
+          status(`${currentManifest?.name || modelName} · ${tierLabel}`);
         } else {
           load();
         }
@@ -1318,27 +1320,34 @@ function receive({ type, data, wall }) {
       break;
     case 'avatar_options':
       if (data?.values && (!data.active_id || data.active_id === currentAvatarId)) {
+        avatarVersion++;
         currentValues = { ...currentValues, ...data.values, ...wardrobeInFlightValues, ...wardrobePendingValues };
         applyWardrobe(currentManifest, currentValues);
         if (studio) renderWardrobeUI();
       }
       break;
     case 'speech_end': stopSpeech(false); break;
-    case 'speech_cancel': case 'turn_cancel': softInterrupt(); break;
+    case 'speech_cancel': case 'turn_cancel':
+      if (data?.reason === 'input_mute_changed' && (data?.silent === true || !speaking)) {
+        thinking = false;
+        listening = false;
+        break;
+      }
+      softInterrupt();
+      break;
     case 'session_end': reset(); break;
   }
 }
 events.onmessage = event => receive(JSON.parse(event.data));
 // After a lost connection, catch up on look changes that were missed.
-let feedLost = false, retryStage = () => {};
+let feedLost = false, retryStage = () => {}, avatarVersion = 0;
 events.addEventListener('error', () => { feedLost = true; });
-events.addEventListener('open', async () => {
+events.addEventListener('open', () => {
   if (!feedLost) return;
   feedLost = false;
   retryStage();
-  if (!currentAvatarId) return void loadCatalog();
-  const c = await fetch('/avatar/catalog', { cache: 'no-store' }).then(r => r.json()).catch(() => null);
-  if (c) receive({ type: 'avatar_options', data: { active_id: c.active_id, values: c.values } });
+  void loadCatalog();
+  void refreshLook();
 });
 
 function status(text, error = false) {
@@ -1844,6 +1853,7 @@ async function selectAvatarById(id) {
   try {
     if (!await flushWardrobeUpdate()) return;
     status(`Switching to ${catalogAvatars.find(a => a.id === id)?.name || id}`);
+    const version = avatarVersion;
     const res = await fetch('/avatar/select', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-vtuber': '1' },
@@ -1851,24 +1861,30 @@ async function selectAvatarById(id) {
     });
     if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || `Nova refused it (${res.status}).`);
     const data = await res.json();
-    currentAvatarId = data.active_id || id;
-    currentManifest = data.manifest || null;
-    currentValues = { ...(currentManifest?.defaults || {}), ...(data.values || {}) };
-    renderAvatarList();
-    renderWardrobeUI();
-    await load();
+    if (version === avatarVersion) receive({ type: 'avatar_changed', data });
     showSaveError(data);
   } catch (e) { status(`The avatar did not change. ${e instanceof TypeError ? 'Could not reach Nova.' : e.message}`, true); }
 }
 async function loadCatalog() {
   try {
+    const version = avatarVersion;
     const res = await fetch('/avatar/catalog', { cache: 'no-store' });
     if (!res.ok) throw new Error();
     const data = await res.json();
     catalogAvatars = data.avatars || [];
-    currentAvatarId = data.active_id || '';
+    if (version !== avatarVersion) { renderAvatarList(); return; }
+    const nextId = data.active_id || '';
+    if (nextId !== currentAvatarId) {
+      discardQueuedWardrobeUpdate();
+      if (loadAbort) {
+        generation++;
+        loadAbort.abort();
+        loadAbort = null;
+      }
+    }
+    currentAvatarId = nextId;
     currentManifest = data.manifest || null;
-    currentValues = { ...(currentManifest?.defaults || {}), ...(data.values || {}) };
+    currentValues = { ...(currentManifest?.defaults || {}), ...(data.values || {}), ...wardrobeInFlightValues, ...wardrobePendingValues };
     if (studio) {
       renderAvatarList();
       renderWardrobeUI();
@@ -2053,11 +2069,26 @@ async function load(file) {
 function highlight(id, value) {
   for (const button of $(id).children) button.setAttribute('aria-pressed', button.textContent === value);
 }
+const flashTimers = new Map();
+function flashButton(id, button, text, holdMs = 2200) {
+  for (const el of $(id)?.children ?? []) el.setAttribute('aria-pressed', el === button);
+  if (holdMs > 0) {
+    clearTimeout(flashTimers.get(id));
+    flashTimers.set(id, setTimeout(() => {
+      if (button.getAttribute('aria-pressed') === 'true') button.setAttribute('aria-pressed', 'false');
+    }, holdMs));
+  }
+  status(`Playing: ${text}`);
+}
 function buttons(id, items, run) {
   for (const name of Object.keys(items)) {
     const button = document.createElement('button');
     button.textContent = name;
-    button.onclick = () => run(name);
+    button.onclick = () => {
+      if (id === 'expressions') flashButton(id, button, name, 0);
+      else if (id === 'gestures') flashButton(id, button, name, 2200);
+      run(name);
+    };
     $(id).append(button);
   }
 }
@@ -2090,12 +2121,23 @@ if (studio) {
   };
 }
 async function steer(body) {
+  const version = ++stageLookVersion;
+  if (body.set) showLook({ ...stageLook, ...body.set });
   try {
     const r = await fetch('/avatar/stage', { method: 'POST', headers: { 'content-type': 'application/json', 'x-vtuber': '1' }, body: JSON.stringify(body) });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error);
-    showLook(d);
-  } catch (e) { status(e.message || 'Could not reach Nova.', true); }
+    if (!r.ok) throw new Error(d.error || `Nova refused it (${r.status}).`);
+    if (version === stageLookVersion) {
+      stageLook = d;
+      showLook(stageLook);
+    }
+  } catch (e) {
+    if (version === stageLookVersion) {
+      showLook(stageLook);
+      void refreshLook();
+    }
+    status(e instanceof TypeError ? 'Could not reach Nova.' : e.message, true);
+  }
 }
 // Moves made from a description. An open stage builds the file, so this page only asks and lists.
 function makeMoves() {
@@ -2251,36 +2293,76 @@ async function openStage() {
     else { note(''); if ($('talk-text').value.trim() === text) $('talk-text').value = ''; }
   };
   $('stage-sec').hidden = $('call-sec').hidden = $('emotes-sec').hidden = false;
-  const picks = { scene: { light: 'Light city', dark: 'Dark city', beach3d: 'Beach', void: 'Empty' },
+  const picks = { scene: { light: 'Light city', dark: 'Dark city', beach3d: 'Beach', bowroom: 'Bow Room', streameroffice: 'Streamer Office', afterhours: 'After Hours', neonarcade: 'Neon Arcade', moongarden: 'Moon Garden', void: 'Empty' },
     time: { auto: 'Auto', dawn: 'Dawn', noon: 'Noon', sunset: 'Sunset', night: 'Night' },
-    shot: { default: 'Normal', close_up: 'Close up', medium: 'Chest up', full: 'Whole body', wide: 'Far', dramatic_low: 'Low' } };
-  const start = { scene: 'light', time: 'auto', shot: 'default', light: 1, wind: 0, gaze: true, turn: true };
-  const box = { scene: 'scenes', time: 'times', shot: 'cameras' };
+    shot: { default: 'Normal', close_up: 'Close up', medium: 'Chest up', full: 'Whole body', wide: 'Far', dramatic_low: 'Low', custom: 'Custom' } };
+  const bowLighting = { bow_night: 0, bow_key: 1, bow_fill: 1, bow_practical: 1 };
+  const start = { scene: 'light', time: 'auto', shot: 'default', light: 1, wind: 0, gaze: true, turn: true, ...bowLighting };
+  const shot = document.createElement('select');
+  const shotLabel = document.createElement('label');
+  shotLabel.className = 'stage-pick';
+  shotLabel.append('Framing', shot);
+  $('cameras').replaceWith(shotLabel);
+  const selectors = { scene: $('scenes'), time: $('times'), shot };
   const add = (id, text, run) => {
     const b = document.createElement('button');
     b.textContent = text;
-    b.onclick = run;
+    b.onclick = () => {
+      if (id === 'emotes' || id === 'moves') flashButton(id, b, text, 2600);
+      run();
+    };
     $(id).append(b);
     return b;
   };
-  const made = {};
   for (const [key, names] of Object.entries(picks)) {
-    made[key] = Object.entries(names).map(([v, text]) => [v, add(box[key], text, () => steer({ set: { [key]: v } }))]);
+    const select = selectors[key];
+    for (const [value, label] of Object.entries(names)) select.add(new Option(label, value));
+    select.onchange = () => steer({ set: { [key]: select.value } });
   }
   for (const [v, text] of Object.entries({ push_in: 'Push in', orbit_subtle: 'Drift', arc_sweep: 'Sweep', hero_spiral_orbit: 'Spiral', pedestal_up: 'Rise' })) add('moves', text, () => steer({ do: { move: v } }));
-  for (const [v, text] of Object.entries({ singleHandWave: 'Wave', waving: 'Big wave', bowSalute: 'Bow', handHeart: 'Hand heart', cheerUp: 'Cheer', joyfulJump: 'Jump', catPaws: 'Cat paws', puppyPaws: 'Puppy paws', fistCute: 'Cute fists', pokeDimple: 'Poke cheek', pokeFingers: 'Fidget', poutHum: 'Pout', shhLean: 'Shh', gazeObserve: 'Look around', fistThinking: 'Think', impatientWait: 'Impatient', relaxStretch: 'Stretch', sleepyNod: 'Sleepy', modelPose: 'Pose', rumbaDance: 'Rumba' })) add('emotes', text, () => steer({ do: { clip: v } }));
+  const facings = [['Front', 0], ['Left 30°', 30], ['Right 30°', -30], ['Side L', 65], ['Side R', -65], ['Back', 180]];
+  for (const [text, deg] of facings) {
+    const b = add('facings', text, () => steer({ do: { turn_deg: deg } }));
+    b.dataset.deg = String(deg);
+  }
+  for (const [v, text] of Object.entries({ singleHandWave: 'Wave', waving: 'Big wave', bowSalute: 'Bow', handHeart: 'Hand heart', cheerUp: 'Cheer', joyfulJump: 'Jump', catPaws: 'Cat paws', puppyPaws: 'Puppy paws', fistCute: 'Cute fists', pokeDimple: 'Poke cheek', pokeFingers: 'Fidget', poutHum: 'Pout', shhLean: 'Shh', gazeObserve: 'Look around', fistThinking: 'Think', impatientWait: 'Impatient', relaxStretch: 'Stretch', sleepyNod: 'Sleepy', modelPose: 'Pose', rumbaDance: 'Rumba', bellyDanceWave: 'Belly dance', showFullBody: 'Showcase', angryJump: 'Tantrum', checkTime: 'Check time', airplaneGlide: 'Airplane' })) add('emotes', text, () => steer({ do: { clip: v } }));
   for (const key of ['light', 'wind']) $(`look-${key}`).onchange = e => steer({ set: { [key]: parseFloat(e.target.value) } });
+  const showBowLevel = (key, level) => { $(`level-${key}`).textContent = `${Math.round(level * 100)}%`; };
+  for (const key of Object.keys(bowLighting)) {
+    const slider = $(`look-${key}`);
+    slider.oninput = () => {
+      showBowLevel(key, slider.valueAsNumber);
+      stageFrame?.contentWindow?.postMessage({ type: 'nova-bow-room-light-preview', set: { [key]: slider.valueAsNumber } }, location.origin);
+    };
+    slider.onchange = () => steer({ set: { [key]: slider.valueAsNumber } });
+  }
   let look = start;
   for (const key of ['gaze', 'turn']) $(`look-${key}`).onclick = () => steer({ set: { [key]: !look[key] } });
   showLook = next => {
     look = { ...start, ...next };
-    for (const key in made) for (const [v, b] of made[key]) b.setAttribute('aria-pressed', v === look[key]);
+    for (const [key, select] of Object.entries(selectors)) select.value = Object.hasOwn(picks[key], look[key]) ? look[key] : start[key];
     for (const key of ['light', 'wind']) $(`look-${key}`).value = look[key];
+    for (const key of Object.keys(bowLighting)) {
+      $(`look-${key}`).value = look[key];
+      showBowLevel(key, look[key]);
+    }
     for (const key of ['gaze', 'turn']) $(`look-${key}`).setAttribute('aria-pressed', look[key]);
     $('times-row').hidden = look.scene !== 'beach3d';
+    $('bow-lighting').hidden = look.scene !== 'bowroom';
   };
   showLook({});
-  fetch('/avatar/stage', { cache: 'no-store' }).then(r => r.json()).then(showLook).catch(() => {});
+  refreshLook = async () => {
+    const version = stageLookVersion;
+    try {
+      const response = await fetch('/avatar/stage', { cache: 'no-store' });
+      if (!response.ok) return;
+      const settings = await response.json();
+      if (version !== stageLookVersion) return;
+      stageLook = settings;
+      showLook(stageLook);
+    } catch { /* The stage can send the current settings when it reconnects. */ }
+  };
+  void refreshLook();
   makeMoves();
   let on = false, refused = '';
   const call = async () => {
@@ -2553,6 +2635,14 @@ function resetFrameClock() {
 // and do not count time spent hidden as a rendering hitch on resume.
 window.addEventListener('message', event => {
   if (event.origin !== location.origin) return;
+  if (event.data?.type === 'nova-stage-look' && event.source === stageFrame?.contentWindow) {
+    const { settings, snapshot } = event.data;
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
+    stageLookVersion++;
+    stageLook = snapshot ? settings : { ...stageLook, ...settings };
+    showLook(stageLook);
+    return;
+  }
   if (event.data?.type === 'nova-stage-request-visibility' && event.source === stageFrame?.contentWindow) {
     sendStageVisibility();
     return;
@@ -2571,7 +2661,7 @@ window.addEventListener('message', event => {
 document.addEventListener('visibilitychange', resetFrameClock);
 function animate(ms) {
   request = requestAnimationFrame(animate);
-  if (!stageActive || document.hidden) return;
+  if (!stageActive) return;
   if (ms + .5 < next) return;
   const interval = 1000 / 60;
   next = (ms - next >= interval ? ms : next) + interval;

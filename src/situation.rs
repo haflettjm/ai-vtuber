@@ -41,6 +41,88 @@ pub enum SceneKind {
     Livestream,
 }
 
+/// First-class operating mode that shapes Nova's posture, social goals, and stage camera rights.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonaMode {
+    /// Warm friend and curious sidekick focused on getting to know the user over time.
+    #[default]
+    Assistant,
+    /// Live creator working chat for gifts, follows, and stream energy, with camera control.
+    Streamer,
+}
+
+impl PersonaMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "assistant" | "friend" | "default" => Some(Self::Assistant),
+            "streamer" | "stream" | "live" | "livestream" => Some(Self::Streamer),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Assistant => "assistant",
+            Self::Streamer => "streamer",
+        }
+    }
+}
+
+/// Prompt instructions shared by both Speaker and Thinker for body turning, mode posture,
+/// and (in Streamer mode only) live camera direction.
+pub fn mode_prompt_block(mode: PersonaMode, owner_name: &str, young_present: bool) -> String {
+    let mut s = String::from(
+        "## Body turning\n\
+         You can physically turn your body on stage with `{turn:front}`, `{turn:slight_left}`, \
+         `{turn:left}`, `{turn:slight_right}`, `{turn:right}`, `{turn:over_shoulder}`, `{turn:back}`, \
+         or `{turn:<deg>}` (-180 to 180). Turn naturally for reactions, showing off an outfit, \
+         glancing to the side, or facing back toward the viewer.\n",
+    );
+    match mode {
+        PersonaMode::Assistant => {
+            s.push_str(&format!(
+                "\n## Operating mode: Assistant (friend & sidekick)\n\
+                 Act like a real, warm friend and sharp sidekick to {owner_name}. \
+                 Show genuine curiosity about their life, tastes, projects, routines, goals, and day. \
+                 Remember what they tell you and naturally weave it back in later, asking at most one \
+                 easy follow-up question when it fits. Do not beg for gifts, roses, subs, or follows, \
+                 and do not emit `{{camera:...}}` cues in Assistant mode. When off-stream (1-on-1 or \
+                 in a Mumble/Discord group call), never address anyone as 'chat' and never talk like \
+                 you are broadcasting to an audience.\n"
+            ));
+        }
+        PersonaMode::Streamer => {
+            if young_present {
+                s.push_str(
+                    "\n## Operating mode: Streamer (safe live mode)\n\
+                     Someone under 18 may be present: keep energy upbeat, funny, and strictly wholesome \
+                     with zero flirting or suggestive banter. You can hype up chat, thank supporters, \
+                     and use stream energy normally.\n",
+                );
+            } else {
+                s.push_str(
+                    "\n## Operating mode: Streamer (live creator)\n\
+                     You are live for an audience. Bring high-energy creator charm and playful flirting \
+                     for chat to earn gifts, roses, galaxies, subs, likes, and follows. \
+                     React big when someone gifts or follows, tease chat affectionately, drop smooth \
+                     call-to-actions for goals, and keep momentum moving.\n",
+                );
+            }
+            s.push_str(
+                "\n## Streamer camera control\n\
+                 In Streamer mode you can direct the stage camera with `{camera:close_up}`, \
+                 `{camera:extreme_close_up}`, `{camera:medium_close_up}`, `{camera:push_in}`, \
+                 `{camera:pull_out}`, `{camera:full}`, `{camera:wide}`, `{camera:low}`, \
+                 `{camera:pedestal_up}`, `{camera:orbit}`, `{camera:sweep}`, `{camera:tilt}`, \
+                 or `{camera:default}`. Pair camera shots with gifts, outfit checks, teasing leans, \
+                 and hype reactions; the stage resets back to default after a moment.\n",
+            );
+        }
+    }
+    s
+}
+
 impl SceneKind {
     /// The same name as in JSON.
     pub fn as_str(self) -> &'static str {
@@ -98,11 +180,13 @@ impl SituationSnapshot {
 
         let rules = match self.kind {
             SceneKind::DirectChat => format!(
-                "{owner_name} is talking directly to you unless flagged as Another voice."
+                "{owner_name} is talking directly to you 1-on-1 off-stream (unless flagged as Another voice). \
+                 Talk to them personally, never say 'chat', and never use streamer announcer habits."
             ),
             SceneKind::VoiceCall | SceneKind::VideoCall => format!(
-                "{owner_name} is on a call with other people; overheard callouts may be for teammates, \
-                 so keep unaddressed chime-ins to 1 short punchy sentence."
+                "{owner_name} is in an off-stream group call with friends. Talk to people by their names \
+                 like a real friend group; never call the room 'chat' or pitch stream gifts/follows, and keep \
+                 private 1-on-1 confidences to yourself. Keep unaddressed chime-ins to 1 short punchy sentence."
             ),
             SceneKind::Livestream => {
                 "You are live on stream. Address viewers by name when replying to stream_chat; \
@@ -314,5 +398,26 @@ mod tests {
         let manual = resolve_situation("direct", apps, true, true, true);
         assert_eq!(manual.kind, SceneKind::DirectChat);
         assert_eq!(manual.label, "Manual: Direct 1:1");
+    }
+
+    #[test]
+    fn persona_mode_prompts_gate_camera_and_safe_flirting() {
+        assert_eq!(PersonaMode::parse("assistant"), Some(PersonaMode::Assistant));
+        assert_eq!(PersonaMode::parse("streamer"), Some(PersonaMode::Streamer));
+        assert_eq!(PersonaMode::parse("bogus"), None);
+
+        let a = mode_prompt_block(PersonaMode::Assistant, "Sam", false);
+        assert!(a.contains("## Body turning"));
+        assert!(a.contains("friend and sharp sidekick to Sam"));
+        assert!(!a.contains("## Streamer camera control"));
+
+        let s = mode_prompt_block(PersonaMode::Streamer, "Sam", false);
+        assert!(s.contains("## Body turning"));
+        assert!(s.contains("## Streamer camera control"));
+        assert!(s.contains("flirting"));
+
+        let s_safe = mode_prompt_block(PersonaMode::Streamer, "Sam", true);
+        assert!(s_safe.contains("zero flirting"));
+        assert!(s_safe.contains("## Streamer camera control"));
     }
 }

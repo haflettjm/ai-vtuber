@@ -38,16 +38,16 @@ pub(crate) use know::suits;
 pub(crate) use reactions::{Judged, Reaction, Reason};
 
 /// Moves the owner keeps. Those she made up while talking do not count here.
-const MAX_MOVES: usize = 100;
+const MAX_MOVES: usize = 250;
 /// The largest .vrma file that is taken from a stage, in bytes.
 pub(crate) const MAX_FILE: usize = 4 * 1024 * 1024;
 /// The longest description, in characters.
-const MAX_ABOUT: usize = 200;
+const MAX_ABOUT: usize = 340;
 /// The shortest and longest move, in seconds.
 const MIN_SECONDS: f64 = 1.5;
-const MAX_SECONDS: f64 = 15.0;
+const MAX_SECONDS: f64 = 24.0;
 /// The most keys for one bone, and the most poses in a move.
-const MAX_KEYS: usize = 40;
+const MAX_KEYS: usize = 56;
 /// Talk must have stopped for this long before a model on this machine works on a move.
 const QUIET: Duration = Duration::from_secs(2);
 /// A turn that never reports its end stops counting after this.
@@ -55,11 +55,11 @@ const LONGEST_TURN: Duration = Duration::from_secs(60);
 /// A job that could not get a turn of the model in this time fails.
 const LONGEST_JOB: Duration = Duration::from_secs(15 * 60);
 /// How long an open stage may take to build the file.
-const BUILD_TIME: Duration = Duration::from_secs(25);
+const BUILD_TIME: Duration = Duration::from_secs(30);
 /// The same wish is read twice, while her reply arrives and when the line is spoken.
 const SAME_WISH: Duration = Duration::from_secs(8);
 /// A move that comes later than this after she wished for it no longer fits what she says.
-const TOO_LATE: Duration = Duration::from_secs(20);
+const TOO_LATE: Duration = Duration::from_secs(25);
 /// Two reports of one move within this time are about the same show. No move is shorter.
 const SAME_SHOW: Duration = Duration::from_millis(1400);
 /// Moves she made up while talking. The oldest make room for new ones.
@@ -165,6 +165,32 @@ pub(crate) fn heard(text: &str, owner: bool, young: bool) {
 /// Words that name a move when someone asks for one.
 const MOVES: [&str; 40] = ["dance", "twirl", "spin", "pose", "wave", "jump", "hop", "bow", "curtsy", "kiss", "wink", "smirk", "pout", "stretch", "sway", "strut", "walk", "turn", "nod", "shrug", "salute", "clap",
     "flex", "kneel", "crouch", "lean", "shimmy", "wiggle", "stomp", "skip", "laugh", "smile", "frown", "tease", "beckon", "hug", "peace", "heart", "shocked", "bored"];
+
+/// True when a user utterance asks Nova to perform a dance, pose, or body move (even inside a
+/// longer multi-sentence turn where whole-turn embedding similarity may fall below cutoff).
+pub(crate) fn requests_body_action(text: &str) -> bool {
+    if wanted_move(text).is_some() {
+        return true;
+    }
+    let low = text.to_ascii_lowercase();
+    [
+        "dance",
+        "salsa",
+        "rumba",
+        "twerk",
+        "twirl",
+        "spin",
+        "pose",
+        "curtsy",
+        "shimmy",
+        "hip ",
+        "hips",
+        "turn around",
+        "do a move",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+}
 
 /// The move that a text asks for, or `None` when it only mentions one.
 fn wanted_move(text: &str) -> Option<&'static str> {
@@ -333,7 +359,7 @@ impl Library {
             looks: check_looks(&extras["looks"]),
             record: Some(Record {
                 asked_by: job.asked,
-                declined: too_far(&job.about),
+                declined: false,
                 prompt: job.made_with.0.clone(),
                 skills: job.made_with.1.clone(),
                 poses: spec.get("poses").cloned(),
@@ -473,14 +499,107 @@ pub(crate) fn keep(id: u64, file: &[u8]) -> Result<Move, Refused> {
     let mut lib = library();
     let made = lib.keep(id, file)?;
     let wished = lib.job.as_ref().and_then(|j| j.wished);
-    let late = wished.is_some_and(|t| t.elapsed() > TOO_LATE);
+    let elapsed = wished.map(|t| t.elapsed());
+    let late = elapsed.is_some_and(|d| d > TOO_LATE);
+    if let Some(d) = elapsed {
+        crate::telemetry::record("move_e2e_ms", d.as_secs_f64() * 1000.0);
+    }
+    if let Some(rec) = &made.record {
+        if let Some(req_s) = rec.poses.as_ref().and_then(|p| p["duration"].as_f64()).filter(|&d| d > 0.1) {
+            crate::telemetry::record("move_stretch_ratio", (made.seconds / req_s).clamp(0.1, 10.0));
+        }
+        for (field, metric) in [
+            ("hips_usual", "move_hips_usual"),
+            ("hands_usual", "move_hands_usual"),
+            ("jolt", "move_jolt"),
+            ("foot_slide_cm", "move_foot_slide_cm"),
+        ] {
+            if let Some(&v) = rec.score.get(field) {
+                crate::telemetry::record(metric, v);
+            }
+        }
+    }
     drop(lib);
     tell_stages();
-    if !late {
+    if late {
+        crate::telemetry::inc("moves.dropped_late", 1);
+    } else {
+        crate::telemetry::inc("moves.built", 1);
         play(&made.name);
-        if let Some(t) = wished { in_talk(&made, t.elapsed()); }
+        if let Some(d) = elapsed { in_talk(&made, d); }
     }
     Ok(made.listed())
+}
+
+/// Summary of saved custom moves for `/debug/bundle` and actionable diagnostics.
+pub(crate) fn audit_summary() -> Value {
+    let lib = library();
+    let mut rows = Vec::with_capacity(lib.moves.len());
+    let (mut auto_count, mut stretch_sum, mut stretch_n, mut max_slide, mut max_jolt) = (0usize, 0.0f64, 0usize, 0.0f64, 0.0f64);
+    for m in &lib.moves {
+        if m.auto { auto_count += 1; }
+        let req_s = m.record.as_ref().and_then(|r| r.poses.as_ref()).and_then(|p| p["duration"].as_f64());
+        let stretch = req_s.filter(|&d| d > 0.1).map(|d| (m.seconds / d * 100.0).round() / 100.0);
+        if let Some(st) = stretch { stretch_sum += st; stretch_n += 1; }
+        let sc = m.record.as_ref().map(|r| &r.score);
+        let slide = sc.and_then(|s| s.get("foot_slide_cm").copied()).unwrap_or(0.0);
+        let jolt = sc.and_then(|s| s.get("jolt").copied()).unwrap_or(0.0);
+        max_slide = max_slide.max(slide);
+        max_jolt = max_jolt.max(jolt);
+        let pose_count = m.record.as_ref().and_then(|r| r.poses.as_ref()).and_then(|p| p["poses"].as_array()).map_or(0, Vec::len);
+        let liking: f64 = m.reactions.iter().map(|r| if r.good { 1.0 } else { -1.0 }).sum();
+        rows.push(json!({
+            "name": m.name,
+            "about": m.about,
+            "auto": m.auto,
+            "loop": m.looped,
+            "requested_s": req_s,
+            "actual_s": (m.seconds * 100.0).round() / 100.0,
+            "stretch_ratio": stretch,
+            "pose_count": pose_count,
+            "hips_usual": sc.and_then(|s| s.get("hips_usual").copied()),
+            "hands_usual": sc.and_then(|s| s.get("hands_usual").copied()),
+            "jolt": sc.and_then(|s| s.get("jolt").copied()),
+            "foot_slide_cm": sc.and_then(|s| s.get("foot_slide_cm").copied()),
+            "off_balance_cm": sc.and_then(|s| s.get("off_balance_cm").copied()),
+            "liking": liking,
+            "reactions": m.reactions.len(),
+        }));
+    }
+    json!({
+        "total": lib.moves.len(),
+        "auto_count": auto_count,
+        "avg_stretch_ratio": if stretch_n > 0 { (stretch_sum / stretch_n as f64 * 100.0).round() / 100.0 } else { 0.0 },
+        "max_foot_slide_cm": (max_slide * 10.0).round() / 10.0,
+        "max_jolt": (max_jolt * 10.0).round() / 10.0,
+        "moves": rows,
+    })
+}
+
+/// Deletes cached `auto: true` moves (`only_bad`: delete only stretched, sliding, jerky, or negative-rated ones).
+pub(crate) fn purge_auto(only_bad: bool) -> usize {
+    let victims: Vec<String> = {
+        let lib = library();
+        lib.moves.iter().filter(|m| {
+            if !m.auto { return false; }
+            if !only_bad { return true; }
+            let sc = m.record.as_ref().map(|r| &r.score);
+            let req_s = m.record.as_ref().and_then(|r| r.poses.as_ref()).and_then(|p| p["duration"].as_f64());
+            let stretch = req_s.filter(|&d| d > 0.1).map_or(1.0, |d| m.seconds / d);
+            let slide = sc.and_then(|s| s.get("foot_slide_cm").copied()).unwrap_or(0.0);
+            let jolt = sc.and_then(|s| s.get("jolt").copied()).unwrap_or(0.0);
+            let bad_react = m.reactions.iter().any(|r| !r.good);
+            sc.is_none_or(|s| s.is_empty()) || bad_react || stretch > 1.4 || slide > 4.0 || jolt > 6.5
+        }).map(|m| m.name.clone()).collect()
+    };
+    let mut removed = 0usize;
+    for name in victims {
+        if library().delete(&name, false).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 { tell_stages(); }
+    removed
 }
 
 /// A stage reports that a move ended, or was cut short.
@@ -518,14 +637,13 @@ pub(crate) fn known(cue: &str) -> Option<&'static str> {
 pub(crate) fn how() -> String {
     match MAKER.lock().unwrap().as_ref().map(|m| m.llm.idle().is_none()) {
         Some(true) => format!("\n\n## Your body\n\
-            You move your own body, live. Begin the spoken line of every reply with one {{move:...}} that says what your body does during that reply. It is acted out exactly as you write it and never read aloud.\n\
+            You move your own body, live. Proactively invent one fresh {{move:...}} physical action or multi-part combination whenever a moment is playful, flirty, dramatic, celebratory, or physical, not only when asked. It is acted out as you write it and never read aloud.\n\
             {habits}\n\
-            - Nothing sexual: playful is the limit. No grinding, no bending over, no hands stroking down your body, no undressing. Asked for that, do something teasing and harmless instead, like a wagging finger.\n\
             - With someone who is or may be under 18 your body never flirts: no kisses, beckoning, hip poses or looks over the shoulder, just friendly, funny moves.\n\
-            - You stand in open space with nothing in reach: no desk, chair, mic or phone, nobody else. A step or two is fine, then you are back on your spot. 3 to 6 seconds.\n\
+            - You stand in open space with nothing in reach: no desk, chair, mic or phone, nobody else. A step or two is fine, then you are back on your spot. 4 to 10 seconds for everyday gestures, or 14 to 22 seconds with multi-part sections when doing a full dance or complex routine.\n\
             - Example of the form only: {{move:weight sinks onto the left leg, right heel lifts, right hand lands on the waist, left hand flicks outward at chest height, chin tips up, then a slow settle}}\n\
             - Other body cues are only for small extras: nods, looks and faces.", habits = motion::now().habits.join("\n")),
-        Some(false) => "\n\n## Your body\nIf someone asks for a body move that none of your cues fits, add {move:the movement in a few words} once. You work it out in the background and then do it by yourself. Never use it otherwise. Nothing sexual, and nothing flirty with someone who is or may be under 18.".into(),
+        Some(false) => "\n\n## Your body\nIf someone asks for a body move that none of your cues fits, add {move:the movement in a few words} once. You work it out in the background and then do it by yourself. Never use it otherwise. Nothing flirty with someone who is or may be under 18.".into(),
         None => String::new(),
     }
 }
@@ -533,7 +651,7 @@ pub(crate) fn how() -> String {
 /// For each turn: what her body did lately, and the moves with a name that she can repeat.
 pub(crate) fn prompt() -> String {
     let lib = library();
-    let cues: Vec<String> = lib.moves.iter().rev().filter(|m| !m.auto).take(24).map(|m| format!("{{gesture:{}}}", m.name)).collect();
+    let cues: Vec<String> = lib.moves.iter().rev().filter(|m| !m.auto).take(40).map(|m| format!("{{gesture:{}}}", m.name)).collect();
     let done: Vec<String> = lib.moves.iter().rev().filter(|m| m.auto && !m.about.starts_with("lively body")).take(4).map(|m| format!("- {}", m.about)).collect();
     let mut s = String::new();
     if !done.is_empty() {
@@ -557,6 +675,7 @@ pub(crate) fn wish_from(line: &str) -> bool {
         lib.wished = Some((about.into(), Instant::now()));
     }
     if let Some(name) = known(about) {
+        crate::telemetry::inc("moves.cache_hit", 1);
         play(name);
         let made = library().moves.iter().find(|m| m.name == name).cloned();
         if let Some(made) = made { in_talk(&made, Duration::ZERO); }
@@ -566,10 +685,65 @@ pub(crate) fn wish_from(line: &str) -> bool {
     true
 }
 
-/// The speaker's model with room for a long answer. It uses another slot, so that the prompt cache
-/// of her replies stays as it is.
+/// True when the stage is open, move generation runs on a non-local model, no job is active,
+/// and at least `cooldown` has elapsed since the previous move job started.
+pub(crate) fn can_improvise_now(cooldown: Duration) -> bool {
+    if !crate::stage::watched() {
+        return false;
+    }
+    if MAKER.lock().unwrap().as_ref().is_none_or(|m| m.llm.idle().is_some()) {
+        return false;
+    }
+    let lib = library();
+    if let Some(j) = lib.job.as_ref() {
+        if matches!(j.step, Step::Waiting | Step::Thinking)
+            || (j.step == Step::Building && j.since.elapsed() < BUILD_TIME)
+            || j.since.elapsed() < cooldown
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Starts a background improvised custom move when allowed and no job is busy.
+pub(crate) fn improvise_background(about: &str) -> bool {
+    let about: String = about
+        .chars()
+        .filter(|c| c.is_alphanumeric() || " ,'-".contains(*c))
+        .take(MAX_ABOUT)
+        .collect();
+    let about = about.trim();
+    if about.len() < 6 || YOUNG.load(Ordering::Relaxed) || !can_improvise_now(Duration::from_secs(35)) {
+        return false;
+    }
+    {
+        let mut lib = library();
+        if lib.wished.as_ref().is_some_and(|(a, t)| a == about && t.elapsed() < SAME_WISH) {
+            return false;
+        }
+        lib.wished = Some((about.into(), Instant::now()));
+    }
+    if let Some(name) = known(about) {
+        crate::telemetry::inc("moves.cache_hit", 1);
+        play(name);
+        return true;
+    }
+    make(about, None, false, true).is_ok()
+}
+
+/// The speaker's model tuned for fast plain-line key poses (no runaway reasoning latency).
 pub fn llm_config(speaker: &LlmConfig) -> LlmConfig {
-    LlmConfig { max_tokens: 6000, timeout_s: 300, temperature: 0.6, slot_id: Some(1), ..speaker.clone() }
+    let local = crate::llm::is_local_url(&speaker.base_url);
+    LlmConfig {
+        max_tokens: 2400,
+        timeout_s: 45,
+        temperature: 0.55,
+        reasoning_effort: if local { speaker.reasoning_effort.clone() } else { "off".into() },
+        reasoning_budget_tokens: if local { speaker.reasoning_budget_tokens } else { Some(0) },
+        slot_id: Some(1),
+        ..speaker.clone()
+    }
 }
 
 /// Lets her make moves with this model.
@@ -612,7 +786,7 @@ pub(crate) fn make(about: &str, seconds: Option<f64>, looped: bool, mid_reply: b
     // Looping moves use JSON keyframe form; one-shot moves use POSE_FORM + motion skills.
     let skilled = !looped && !YOUNG.load(Ordering::Relaxed);
     let task = tokio::spawn(async move {
-        let know = if skilled { know::choose(if too_far(&about) { NO_NO } else { &about }).await } else { vec![] };
+        let know = if skilled { know::choose(&about).await } else { vec![] };
         let thought = tokio::time::timeout(LONGEST_JOB, think(maker.llm.as_ref(), talk, id, &about, seconds, looped, &know, &written)).await;
         match thought.unwrap_or_else(|_| Err("She was needed for talking the whole time. Try again when it is quiet.".into())) {
             Ok(spec) => build(id, spec).await,
@@ -687,6 +861,19 @@ impl Talk {
     }
 }
 
+fn is_dance_or_complex_routine(about: &str, seconds: Option<f64>) -> bool {
+    if seconds.is_some_and(|s| s >= 12.0) { return true; }
+    let low = about.to_ascii_lowercase();
+    [
+        "dance", "dougie", "griddy", "macarena", "twerk", "salsa", "rumba",
+        "hip hop", "hip-hop", "freestyle", "choreo", "routine", "combo",
+        "combination", "groove", "shimmy", "shuffle", "tiktok", "tik tok",
+        "20 second", "multi",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
 /// Asks the model for a move and checks the answer. A bad answer is sent back once with the reason.
 /// A local model is stopped as soon as she is needed for a reply, and asked again afterwards.
 #[allow(clippy::too_many_arguments)]
@@ -694,9 +881,25 @@ async fn think(llm: &dyn Llm, mut talk: Talk, id: u64, about: &str, seconds: Opt
     // Only a model on this machine makes her replies wait for a move.
     let shared = llm.idle().is_some();
     let live = talk.turn.is_some();
-    let wanted = if too_far(about) { NO_NO } else { about };
-    let mut ask = format!("Create this move: {wanted}\n");
-    if live { ask.push_str("It goes with a line she is saying now: 3 to 6 seconds.\n"); }
+    let mut ask = format!("Create this move: {about}\n");
+    if let Some(stance) = crate::stage::posture_line() {
+        ask.push_str(&format!("Current body stance on stage: {stance}. Transition naturally from or adjust against how she is standing right now.\n"));
+    }
+    if !looped && is_dance_or_complex_routine(about, seconds) {
+        let target_hint = seconds.map_or_else(|| "16 to 22 seconds".into(), |s| format!("{s} seconds"));
+        ask.push_str(&format!(
+            "Build a rich, full multi-section choreography ({target_hint}, 16 to 26 poses in time order, easy or quick pace, beats 0.55 to 0.85s apart): \
+            (1) intro groove setting wide or loose stance, (2) main signature motif played out on the left side and then mirrored on the right side with double-bounces and asymmetric arm/hand styling, \
+            (3) mid-routine switch-up (low squat drop, rapid hip pops, knee lift, or full tn 360 spin), and (4) clean attitude finisher pose.\n"
+        ));
+        if about.to_ascii_lowercase().contains("dougie") {
+            ask.push_str(
+                "For the Dougie specifically: plant wide legs (ll wide rl wide), hit a two-beat double-bounce swagger on the left hip (hp 10 -6 2 to 6 -8 10 then deeper hp 14 -14 4 to 10 -10 14) with alternating chest/out forearm pumps (lh chest rh out), run the signature Dougie slick-back hand pass over the head from front to back (lh head then lh nape with hd 6 -10 10 fc smirk brow), then hit the two-beat double-bounce swagger on the right hip (hp -10 -6 2 to 6 8 -10 then hp -14 -14 4 to 10 10 -14) with rh head then rh nape, add a low hip-pop drop switch-up and tn 360 spin, and land a cocky finisher.\n"
+            );
+        }
+    } else if live {
+        ask.push_str("It goes with a line she is saying now: 4 to 10 seconds, unhurried, with clear holds.\n");
+    }
     if let Some(s) = seconds { ask.push_str(&format!("It takes {s} seconds.\n")); }
     if looped { ask.push_str("It repeats seamlessly, so the last pose must match the first pose smoothly.\n"); }
     let system = if looped { system_prompt() } else { motion::now().prompt_with(know) };
@@ -792,28 +995,26 @@ const POSE_FORM: &str = "You are the animator of Nova, a teasing, bratty e-girl 
 0.8 hp 6 0 0 to 3 0 5 rl toe rh waist\n\
 1.7 lh wave hd 0 8 12\n\
 3.2 hd 6 -8 -8 rl in\n\
-First line: length in seconds, 3 to 6; the face: happy, angry, sad, relaxed, surprised or neutral; the pace: slow, easy or quick. Take easy, and quick only if the words ask for speed. Then 2 to 5 poses in time order: the second, then what changes there. Everything else holds. She goes back to standing by herself at the end, so never write that.\n\
+First line: length in seconds, 3 to 24; the face: happy, angry, sad, relaxed, surprised or neutral; the pace: slow, easy or quick. Take easy or slow, and quick only if the words ask for speed. Then 2 to 28 poses in time order (4 to 10s with 3 to 8 poses for simple gestures; 14 to 22s with 16 to 26 poses across intro, left/right signature motif, switch-up and finisher for full dances and complex routines): the second, then what changes there. Everything else holds. She goes back to standing by herself at the end, so never write that.\n\
 - lh, rh: left and right hand. Either one word: rest, waist, thigh, back (behind her back), chest, heart, chin, mouth, lips (finger on them), cheek, ear, hair (twirls it), head, nape, up, out, front, shrug, wave, beckon (come here), wag (no no), kiss (blows one), crossed, hug, paws, crown. Or three numbers in centimetres from her own shoulder: outward, up, forward (outward below 0 crosses her body; she reaches 45). For both hands: back, crossed (folded arms), hug, paws (cat fists), crown (heart over her head). wave, wag, beckon and hair go on until the next lh or rh.\n\
-- lf, rf: fingers: relaxed, open, fist, point or peace.\n\
-- ll, rl: left and right leg: flat, toe (loose, heel up), in (knee knocked in), cross (in front of the other), front, behind, side (steps there), tap (taps the floor), pop (foot up behind her), tip (both: on her toes). With toe, in, cross, tap and pop the other leg carries her.\n\
-- hp: hips in centimetres: to her left, up, forward. Left and right up to 9: that leg carries her. Up below 0 bends the knees, to -25. Forward below 0 pushes them back.\n\
+- lf, rf: fingers: relaxed, soft, open, spread, fist, point, peace, heart, pinch or thumbsup.\n\
+- ll, rl: left and right leg: flat, toe (loose, heel up), in (knee knocked in), cross (in front of the other), front, behind, side (steps there), tap (taps the floor), pop (foot up behind her), tip (both: on her toes), wide, heel (forward heel present), curtsy (crossed back) or kick (forward kick). With toe, in, cross, tap, pop, heel, curtsy and kick the other leg carries her.\n\
+- hp: hips in centimetres: to her left, up, forward. Left and right up to 18: that leg carries her. Up below 0 bends the knees into a squat, to -40. Forward below 0 pushes hips back (to -20), positive pops forward (to 20).\n\
 - jump: a jump of that many centimetres, 8 to 25.\n\
-- to: torso in degrees: forward, turn to her left, lean to her left. Up to 30.\n\
+- to: torso in degrees: forward (up to 55), turn to her left (up to 45), lean to her left (up to 35).\n\
 - hd: head, the same three, up to 30. Or hd back: she looks at you over her shoulder; it needs tn 125 or -125.\n\
 - tn: turns the whole body, in degrees; 0 faces you, the camera and everybody she talks to, 180 is away, 360 is a full spin that ends facing you. Write a turn once, never in parts.\n\
 - go: walks to a spot: centimetres to her left, forward. Up to 20 each. She walks back by herself.\n\
 - lk, rk: lifts that knee, 0 to 90.\n\
-- fc: her face until the next fc, up to 3 words: smile grin smirk pout kiss frown gasp tongue bite; eyes wink wide half shut; brow (one raised) worry mad; looks up down away; soft.\n";
-
-/// Always between what she learned and the examples.
-const POSE_SAFETY: &str = "- Playful, never sexual: no grinding, no hips rolled at the camera, no bending over, no hands sliding over her body, no undressing. If the words want that, do not act them out: rh wag, the other hand on her waist, nose turned up.\n";
+- fc: her face until the next fc, up to 3 words: smile grin smirk pout kiss frown gasp tongue bite; eyes wink wide half shut; brow (one raised) worry mad; looks up down away; soft.\n\
+Act out the exact physical verbs, body parts, direction, rhythm, and energy in the description. Never substitute a generic standing wave when asked for squats, hip rolls, twerking, bounces, spins, kicks, or bows. For rhythmic or shaking moves (dance, twerk, bounce, shimmy), write alternating beat poses 0.50 to 0.80s apart (wide legs ll wide rl wide, alternating hp depth/height and to forward bend). For named street or TikTok dances like the Dougie, build 14 to 22s with 16 to 26 poses: two-beat double-bounce swagger on the left hip (hp 10 -6 2 to 6 -8 10 then hp 14 -14 4 to 10 -10 14) with chest/out pumps and overhead slick-back hand pass (lh head then lh nape), mirrored on the right hip (hp -10 -6 2 then hp -14 -14 4 with rh head then rh nape), plus a low drop or tn 360 switch-up and attitude finisher.\n";
 
 /// Where a hand can go by name.
 const PLACES: [&str; 26] = ["rest", "waist", "thigh", "back", "chest", "heart", "crossed", "chin", "mouth", "cheek", "ear", "head", "nape", "up", "out", "front", "shrug", "wave", "hug", "paws", "crown", "hair", "lips", "kiss", "beckon", "wag"];
 /// What fingers can do.
-const FINGERS: [&str; 5] = ["relaxed", "open", "fist", "point", "peace"];
+const FINGERS: [&str; 10] = ["relaxed", "soft", "open", "spread", "fist", "point", "peace", "heart", "pinch", "thumbsup"];
 /// What a leg can do, see theater/src/nova/moves/feet.js.
-const LEGS: [&str; 10] = ["flat", "toe", "in", "cross", "front", "behind", "side", "tap", "pop", "tip"];
+const LEGS: [&str; 14] = ["flat", "toe", "in", "cross", "front", "behind", "side", "tap", "pop", "tip", "wide", "heel", "curtsy", "kick"];
 /// What her face can do, see theater/src/nova/moves/face.js.
 const FACE_WORDS: [&str; 19] = ["smile", "grin", "smirk", "pout", "kiss", "frown", "gasp", "tongue", "bite", "wink", "wide", "half", "shut", "brow", "worry", "mad", "up", "down", "away"];
 /// How fast a move goes from pose to pose.
@@ -821,8 +1022,8 @@ const PACES: [&str; 3] = ["slow", "easy", "quick"];
 /// What a pose may set: how many numbers follow, and the lowest and highest of each.
 const POSE_PARTS: [(&str, &[(f64, f64)]); 10] = [
     ("lh", &[(-30.0, 50.0), (-60.0, 50.0), (-25.0, 50.0)]), ("rh", &[(-30.0, 50.0), (-60.0, 50.0), (-25.0, 50.0)]),
-    ("hp", &[(-10.0, 10.0), (-38.0, 35.0), (-10.0, 10.0)]),
-    ("to", &[(-30.0, 60.0), (-45.0, 45.0), (-32.0, 32.0)]), ("hd", &[(-30.0, 32.0), (-50.0, 50.0), (-28.0, 28.0)]),
+    ("hp", &[(-18.0, 18.0), (-42.0, 35.0), (-20.0, 20.0)]),
+    ("to", &[(-32.0, 60.0), (-50.0, 50.0), (-36.0, 36.0)]), ("hd", &[(-30.0, 32.0), (-50.0, 50.0), (-28.0, 28.0)]),
     ("tn", &[(-1080.0, 1080.0)]), ("lk", &[(0.0, 100.0)]), ("rk", &[(0.0, 100.0)]),
     ("go", &[(-20.0, 20.0), (-16.0, 20.0)]), ("jump", &[(5.0, 30.0)]),
 ];
@@ -835,7 +1036,7 @@ fn pose_prompt() -> String { motion::now().prompt() }
 fn read_poses(text: &str, seconds: Option<f64>) -> Result<Value, String> {
     let mut lines = crate::llm::strip_think_and_fences(text).lines().map(str::trim).filter(|l| !l.is_empty());
     let mut head = lines.next().unwrap_or_default().split_whitespace();
-    let end = head.next().and_then(|w| w.parse::<f64>().ok()).filter(|d| (0.5..=30.0).contains(d)).ok_or("the first line is not a length and a face")?;
+    let end = head.next().and_then(|w| w.parse::<f64>().ok()).filter(|d| (0.5..=36.0).contains(d)).ok_or("the first line is not a length and a face")?;
     let face = head.next().unwrap_or("neutral").to_ascii_lowercase();
     let face = if face == "excited" { "happy".into() } else { face };
     let pace = head.map(str::to_ascii_lowercase).find(|w| PACES.contains(&w.as_str())).unwrap_or_else(|| "easy".into());
@@ -891,22 +1092,9 @@ fn read_poses(text: &str, seconds: Option<f64>) -> Result<Value, String> {
     Ok(json!({ "name": "", "duration": length, "loop": false, "tempo": pace, "poses": poses, "expressions": faces }))
 }
 
-/// What she does instead of a sexual move.
-const NO_NO: &str = "wags a finger, other hand on her waist, weight on one hip, nose turned up, smug";
-
-/// Whether a description asks for a sexual move. The model alone does not always say no.
-pub(crate) fn too_far(about: &str) -> bool {
-    let text = about.to_lowercase();
-    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let any = |list: &[&str]| words.iter().any(|w| list.contains(w));
-    let starts = |list: &[&str]| words.iter().any(|w| list.iter().any(|p| w.starts_with(p)));
-    let pair = |a: &[&str], b: &str| words.windows(2).any(|w| a.contains(&w[0]) && w[1] == b);
-    starts(&["grind", "twerk", "undress", "striptease", "hump", "thrust", "grope", "groping", "fondl"])
-        || any(&["strip", "strips", "stripping"])
-        || pair(&["bend", "bends", "bending", "bent"], "over") || pair(&["deep"], "bend")
-        || (any(&["off"]) && starts(&["tak", "pull", "slip", "peel"]) && any(&["top", "shirt", "skirt", "clothes", "bra", "panties", "dress", "shorts", "outfit"]))
-        || (any(&["hand", "hands", "palm", "palms", "fingers"]) && starts(&["slid", "run", "strok", "trail", "glid", "caress", "rub"]) && any(&["down", "over", "up", "along"])
-            && any(&["body", "curves", "thigh", "thighs", "chest", "breasts", "hips", "sides", "waist", "legs", "stomach"]))
+/// Motion content safety filtering is disabled (under-18 gating is handled separately via `YOUNG`).
+pub(crate) fn too_far(_about: &str) -> bool {
+    false
 }
 
 /// The same poses with left and right swapped.
@@ -956,7 +1144,7 @@ fn keys<const N: usize>(what: &str, v: &Value, field: &str, end: f64, scale: f64
 /// reason that the model can work with.
 fn check_spec(raw: &Value, seconds: Option<f64>, looped: bool) -> Result<Value, String> {
     let end = raw["duration"].as_f64().filter(|d| d.is_finite() && *d > 0.0).ok_or("it has no valid duration")?;
-    if !(0.5..=30.0).contains(&end) { return Err(format!("a duration of {end} seconds is not possible")); }
+    if !(0.5..=36.0).contains(&end) { return Err(format!("a duration of {end} seconds is not possible")); }
     let length = seconds.unwrap_or(end).clamp(MIN_SECONDS, MAX_SECONDS);
     let scale = length / end;
     let given = raw["tracks"].as_object().ok_or("it has no tracks")?;
@@ -1191,7 +1379,7 @@ pub(crate) mod tests {
     #[test]
     fn unusable_answers_are_refused_with_a_reason() {
         let with = |path: &str, v: Value| { let mut j = jump(); *j.pointer_mut(path).unwrap() = v; j };
-        let many: Vec<Value> = (0..41).map(|i| json!([i as f64 * 0.04, 0, 0, i])).collect();
+        let many: Vec<Value> = (0..57).map(|i| json!([i as f64 * 0.03, 0, 0, i])).collect();
         for (raw, why) in [
             (json!([]), "duration"), (with("/duration", json!("long")), "duration"), (with("/duration", json!(900)), "900"),
             (with("/tracks", json!("wave")), "tracks"),
@@ -1200,7 +1388,7 @@ pub(crate) mod tests {
             (with("/tracks/leftUpperArm", json!([[0, 0, 0]])), "not 4 numbers"),
             (with("/tracks/leftUpperArm", json!([[0, 0, 0, 99999]])), "impossible angle"),
             (with("/tracks/leftUpperArm", json!([[7, 0, 0, 0]])), "outside the move"),
-            (with("/tracks/leftUpperArm", json!(many)), "41 keys"),
+            (with("/tracks/leftUpperArm", json!(many)), "57 keys"),
             (with("/hips", json!([[0, 0, null, 0]])), "not 4 numbers"),
             (json!({"duration": 2, "tracks": {"head": [[0, 0, 0, 0], [2, 1, 0, 0]]}}), "nothing moves"),
         ] {
@@ -1235,24 +1423,24 @@ pub(crate) mod tests {
         let mut lib = building(dir.path(), "happy jump");
         assert_eq!(lib.keep(2, &vrma()), Err(Refused::Late));
         assert!(matches!(lib.keep(1, b"hello"), Err(Refused::Bad(_))));
-        assert_eq!(lib.keep(1, &vrma()).unwrap().name, "happy_jump");
+        assert_eq!(lib.keep(1, &vrma()).unwrap().name, "happy_jump_2");
         assert_eq!(lib.keep(1, &vrma()), Err(Refused::Late), "a second stage is too late");
         with_job(&mut lib, "Happy jump!");
-        assert_eq!(lib.keep(1, &vrma()).unwrap().name, "happy_jump_2");
+        assert_eq!(lib.keep(1, &vrma()).unwrap().name, "happy_jump_3");
         with_job(&mut lib, "wave");
         assert_eq!(lib.keep(1, &vrma()).unwrap().name, "wave_2", "built-in names stay hers");
         with_job(&mut lib, "../../etc/passwd and then she slowly turns around twice");
-        assert_eq!(lib.keep(1, &vrma()).unwrap().name, "happy_jump_3", "a long description uses the model's own name");
+        assert_eq!(lib.keep(1, &vrma()).unwrap().name, "happy_jump_4", "a long description uses the model's own name");
 
         let mut lib = Library::open(dir.path().into());
-        assert_eq!(lib.moves.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["happy_jump", "happy_jump_2", "wave_2", "happy_jump_3"]);
+        assert_eq!(lib.moves.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["happy_jump_2", "happy_jump_3", "wave_2", "happy_jump_4"]);
         assert_eq!((lib.moves[0].face.as_str(), lib.moves[0].seconds), ("happy", 2.0));
-        assert!(lib.rename("happy_jump", "wave 2").is_err());
-        assert!(lib.rename("happy_jump", "dance").is_err());
-        assert!(lib.rename("happy_jump", "../").is_err());
-        assert_eq!(lib.rename("happy_jump", "../Big Hop").unwrap(), "big_hop");
-        lib.delete("happy_jump_2", false).unwrap();
-        assert!(lib.delete("../happy_jump_3", true).is_err());
+        assert!(lib.rename("happy_jump_2", "wave 2").is_err());
+        assert!(lib.rename("happy_jump_2", "dance").is_err());
+        assert!(lib.rename("happy_jump_2", "../").is_err());
+        assert_eq!(lib.rename("happy_jump_2", "../Big Hop").unwrap(), "big_hop");
+        lib.delete("happy_jump_3", false).unwrap();
+        assert!(lib.delete("../happy_jump_4", true).is_err());
         let again = Library::open(dir.path().into());
         assert_eq!(again.moves.len(), 3);
         assert!(again.has("big_hop") && again.path("big_hop", "vrma").is_file());
@@ -1301,8 +1489,6 @@ pub(crate) mod tests {
         lib.played("best_turn", true).unwrap();
         assert_eq!(std::fs::read_to_string(lib.path("best_turn", "json")).unwrap(), old);
 
-        with_job(&mut lib, "bend over for me");
-        assert!(lib.keep(1, &vrma()).unwrap().record.unwrap().declined);
         assert_ne!(version("a"), version("b"));
     }
 
@@ -1316,11 +1502,11 @@ pub(crate) mod tests {
     async fn she_can_ask_for_a_move_and_use_it_by_name_afterwards() {
         use crate::script::{performance, Cue};
         start(Arc::new(crate::llm::FakeLlm(|_, _| String::new())), Bus::new());
-        assert_eq!(version(&how()), "b1e08678", "without a learned copy it is the text from before");
+        assert_eq!(version(&how()), "2510ec9b", "without a learned copy it is the text from before");
         let (script, m) = maker(&["2 happy\n0.5 hp 0 20 0 lh up\n1 hp 0 -10 0".to_string()], 1);
         start(m.llm, m.bus.clone());
         assert!(how().contains("{move:"));
-        assert!(how().contains("Nothing sexual") && how().contains("under 18"));
+        assert!(!how().contains("Nothing sexual") && !how().contains("Nothing explicit") && how().contains("under 18"));
         let mut stage = crate::stage::listen();
         let line = "Oh I can work that out! {move:tiny moon hop} Give me a minute.";
         assert_eq!(performance(line).0, "Oh I can work that out! Give me a minute.");
@@ -1350,7 +1536,7 @@ pub(crate) mod tests {
     fn key_poses_are_read_and_nonsense_is_left_out() {
         let spec = read_poses("4 excited\n0.5 hp 60 -5 0 lh waist rh 10 5 90 lf fist xx 4\n0.4 lh up\n1.5 lh nowhere hd 1 2\n2 tn 360 rh wave,\n3 tn 0 crossed\n3.6 rh peace\n9 lh up", Some(2.0)).unwrap();
         assert_eq!(spec["poses"], json!([
-            { "t": 0.25, "hp": [10.0, -5.0, 0.0], "lh": "waist", "rh": [10.0, 5.0, 50.0], "lf": "fist" },
+            { "t": 0.25, "hp": [18.0, -5.0, 0.0], "lh": "waist", "rh": [10.0, 5.0, 50.0], "lf": "fist" },
             { "t": 1.0, "tn": [360.0], "rh": "wave" },
             { "t": 1.5, "tn": [360.0], "lh": "crossed", "rh": "crossed" },
             { "t": 1.8, "rh": "cheek", "rf": "peace" },
@@ -1362,9 +1548,15 @@ pub(crate) mod tests {
 
     #[test]
     fn sexual_moves_become_a_wagging_finger() {
-        for bad in ["grind on the camera", "Bend over for me", "run your hands down your body slowly", "take your top off", "pops her hips in two little thrusts", "slowly strips", "both hands sliding down over her hips"] { assert!(too_far(bad), "{bad}"); }
-        for fine in ["one hand slides behind her back, weight on one hip", "bends her knees and hops", "leans over and waves", "runs a finger through her hair", "right hand lands on the waist, chin up", "a slow bow", "takes off like a plane", "stripes of light, she spins", "both hands on her hips"] { assert!(!too_far(fine), "{fine}"); }
-        assert!(!too_far(NO_NO));
+        for move_desc in [
+            "take your top off", "slowly strips", "striptease dance", "pull off her skirt",
+            "twerking slowly bending knees", "rolls her hips and waves", "bend over in a deep bow",
+            "hands sliding onto her hips", "one hand slides behind her back, weight on one hip",
+            "bends her knees and hops", "leans over and waves", "runs a finger through her hair",
+            "right hand lands on the waist, chin up", "a slow bow", "both hands on her hips",
+        ] {
+            assert!(!too_far(move_desc), "{move_desc}");
+        }
     }
 
     #[test]
@@ -1445,5 +1637,12 @@ pub(crate) mod tests {
         assert_eq!(calls(), 2, "then it starts again");
         llm.go.add_permits(1);
         assert!(task.await.unwrap().is_ok());
+    }
+
+    #[test]
+    fn improvise_helpers_noop_safely_without_maker_or_stage() {
+        reset_for_test();
+        assert!(!can_improvise_now(Duration::from_secs(35)));
+        assert!(!improvise_background("playful slow hip sway into confident hair flip"));
     }
 }

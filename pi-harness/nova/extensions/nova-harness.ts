@@ -45,7 +45,9 @@ function isBlockedPath(target: string): boolean {
   const home = homedir();
   const piSessions = join(home, ".pi", "agent", "sessions");
   const piAuth = join(home, ".pi", "agent", "auth.json");
-  return norm.startsWith(piSessions) || norm === piAuth || norm.endsWith("/.env");
+  const novaAuth = resolve("data", "pi-agent", "auth.json");
+  const novaMcpAuth = resolve("data", "pi-agent", "mcp-auth.json");
+  return norm.startsWith(piSessions) || norm === piAuth || norm === novaAuth || norm === novaMcpAuth || norm.endsWith("/.env");
 }
 
 function isAllowedWritePath(target: string, cwd: string): boolean {
@@ -74,15 +76,17 @@ export default function (pi: ExtensionAPI) {
     }
     if (tool === "bash") {
       const cmd = String(input.command || "");
-      if (cmd.includes(".pi/agent/sessions") || cmd.includes(".pi/agent/auth.json")) {
+      if (cmd.includes(".pi/agent/sessions") || cmd.includes(".pi/agent/auth.json") || cmd.includes("data/pi-agent/auth.json") || cmd.includes("data/pi-agent/mcp-auth.json")) {
         return { block: true, reason: "Blocked by Nova policy: bash cannot inspect user Pi sessions or credentials." };
       }
     }
     return undefined;
   });
 
-  // Dynamic BM25-flavored skill routing for large skill catalogs.
+  // Dynamic BM25-flavored skill routing for large skill catalogs (defer to user skill-router.ts when synced).
   pi.on("before_agent_start", (event) => {
+    const hasUserSkillRouter = existsSync(join(process.env.PI_CODING_AGENT_DIR || "", "extensions", "skill-router.ts"));
+    if (hasUserSkillRouter) return;
     const opts = event.systemPromptOptions;
     if (!opts?.skills) return;
     allSkills = opts.skills as Array<{ name: string; description: string; filePath: string }>;
@@ -205,6 +209,117 @@ export default function (pi: ExtensionAPI) {
         ? hits.map((h) => `${h.s.name}: ${h.s.description} (${h.s.filePath})`).join("\n")
         : "No matching skills.";
       return { content: [{ type: "text", text }], details: { count: hits.length } };
+    },
+  });
+
+  // Tool 3: Hybrid vector search over Nova's local Turso DiskANN RAG index.
+  pi.registerTool({
+    name: "nova_rag_search",
+    label: "Search Nova RAG",
+    description: "Semantic and keyword search over Nova's Turso vector DB (lorebook, Pi research, battle recaps, viewer profiles, emote descriptions).",
+    parameters: Type.Object({
+      query: Type.String({ description: "Natural-language search query" }),
+      k: Type.Optional(Type.Number({ description: "Max hits to return (1 to 20, default 6)" })),
+      source: Type.Optional(Type.String({ description: "Optional source filter: pi_research, lorebook, battle_recap, stream_highlight, viewer_profile, visual_media, thinker, episode, fact" })),
+    }),
+    async execute(_id, params) {
+      try {
+        const res = await fetch(`${novaBase}/rag/search`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-vtuber": "1" },
+          body: JSON.stringify({ query: params.query, k: params.k ?? 6, source: params.source }),
+        });
+        if (!res.ok) {
+          return { content: [{ type: "text", text: `RAG search returned HTTP ${res.status}.` }], details: { ok: false } };
+        }
+        const data = await res.json();
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2).slice(0, 4000) }], details: { ok: true } };
+      } catch (err) {
+        return { content: [{ type: "text", text: `RAG search unavailable: ${String(err)}` }], details: { ok: false } };
+      }
+    },
+  });
+
+  // Tool 4: Save structured research notes into Nova's Turso DiskANN RAG index.
+  pi.registerTool({
+    name: "nova_rag_ingest",
+    label: "Save to Nova RAG",
+    description: "Store a research finding, doc note, or takeaway in Nova's hosted Turso vector DB so she can retrieve it in future turns.",
+    parameters: Type.Object({
+      title: Type.String({ description: "Short descriptive title" }),
+      text: Type.String({ description: "Content to chunk, embed, and index" }),
+      keywords: Type.Optional(Type.String({ description: "Optional comma-separated keywords" })),
+      importance: Type.Optional(Type.Number({ description: "Importance score from 1 to 10 (default 7)" })),
+      source: Type.Optional(Type.String({ description: "Optional source label (default pi_research)" })),
+    }),
+    async execute(_id, params) {
+      try {
+        const res = await fetch(`${novaBase}/rag/ingest`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-vtuber": "1" },
+          body: JSON.stringify({
+            title: params.title,
+            text: params.text,
+            keywords: params.keywords ?? "",
+            importance: params.importance ?? 7,
+            source: params.source ?? "pi_research",
+          }),
+        });
+        if (!res.ok) {
+          return { content: [{ type: "text", text: `RAG ingest returned HTTP ${res.status}.` }], details: { ok: false } };
+        }
+        const data = await res.json();
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], details: { ok: true } };
+      } catch (err) {
+        return { content: [{ type: "text", text: `RAG ingest unavailable: ${String(err)}` }], details: { ok: false } };
+      }
+    },
+  });
+
+  // Tool 5: Inspect Nova's own appearance, active scene, facing angle, and animation telemetry.
+  pi.registerTool({
+    name: "nova_inspect_self_and_scene",
+    label: "Inspect Nova self and scene",
+    description: "Read Nova's active VRM, outfit/hair, 3D scene, camera shot, body facing angle, operating mode, and live animation telemetry.",
+    parameters: Type.Object({}),
+    async execute() {
+      try {
+        const res = await fetch(`${novaBase}/avatar/self`, {
+          headers: { "x-vtuber": "1" },
+        });
+        if (!res.ok) {
+          return { content: [{ type: "text", text: `Self inspection returned HTTP ${res.status}.` }], details: { ok: false } };
+        }
+        const data = await res.json();
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2).slice(0, 4000) }], details: { ok: true } };
+      } catch (err) {
+        return { content: [{ type: "text", text: `Self inspection unavailable: ${String(err)}` }], details: { ok: false } };
+      }
+    },
+  });
+
+  // Tool 6: Capture a fresh JPEG frame from Nova's live 3D stage.
+  pi.registerTool({
+    name: "nova_look_at_stage",
+    label: "Look at Nova stage",
+    description: "Capture a fresh frame from Nova's live 3D stage and return metadata (and image size) for visual inspection.",
+    parameters: Type.Object({}),
+    async execute() {
+      try {
+        const res = await fetch(`${novaBase}/avatar/snapshot/capture`, {
+          method: "POST",
+          headers: { "x-vtuber": "1" },
+        });
+        if (!res.ok) {
+          return { content: [{ type: "text", text: `Stage snapshot returned HTTP ${res.status}.` }], details: { ok: false } };
+        }
+        const data = await res.json() as Record<string, unknown>;
+        const bytes = typeof data.data_url === "string" ? data.data_url.length : 0;
+        const summary = { ...data, data_url: bytes ? `<jpeg data_url ${bytes} chars>` : "" };
+        return { content: [{ type: "text", text: JSON.stringify(summary, null, 2) }], details: { ok: true, width: data.width, height: data.height } };
+      } catch (err) {
+        return { content: [{ type: "text", text: `Stage snapshot unavailable: ${String(err)}` }], details: { ok: false } };
+      }
     },
   });
 

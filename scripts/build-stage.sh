@@ -15,6 +15,8 @@ cp ../theater/runtime/wasm/* wasm/
 cp ../theater/LICENSE LICENSE-project-xiaochun.txt
 cp ../theater/packages/emage-onnx/LICENSE-APACHE-2.0 ../theater/packages/emage-onnx/NOTICE emage/
 cd ..
-rm -rf stage
-mv stage.new stage
+mkdir -p stage
+find stage -mindepth 1 -delete
+cp -a stage.new/. stage/
+rm -rf stage.new
 echo "Stage built: $(du -sh stage | cut -f1)"

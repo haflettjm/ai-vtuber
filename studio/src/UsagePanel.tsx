@@ -91,23 +91,47 @@ function SpeechRows({ rows }: { rows: Values[] }) {
   </section>;
 }
 
+function JevBilling({ jev }: { jev: Values }) {
+  const calls = number(jev.calls) ?? 0;
+  if (calls === 0) return null;
+  const rate = number(jev.rate_per_1m_input_usd) ?? 0.042;
+  const avg = number(jev.avg_input_tokens);
+  const failed = number(jev.failed) ?? 0;
+  const cancelled = number(jev.cancelled) ?? 0;
+  const notes = [failed ? `${count(failed)} failed` : '', cancelled ? `${count(cancelled)} timed out` : ''].filter(Boolean);
+  return <section className="usage-breakdown" aria-label="TypeSafe Jev billing">
+    <h3>TypeSafe Jev (Turn &amp; overlap decisions)</h3>
+    <dl className="usage-overview">
+      <Figure label="Jev decisions">{count(calls)}{notes.length > 0 && <small>{notes.join(' · ')}</small>}</Figure>
+      <Figure label="Input tokens">{count(jev.input_tokens)}{avg !== null && <small>{Math.round(avg)} avg/call</small>}</Figure>
+      <Figure label="Estimated cost">{money(jev.effective_cost_usd)}<small>${rate.toFixed(3)} / 1M input, output free</small></Figure>
+      <Figure label="Per 1k decisions">{money(jev.cost_per_1k_calls_usd)}</Figure>
+    </dl>
+  </section>;
+}
+
 /** Displays one period of the /usage response without treating unreported values as zero. */
 export function UsageSummary({ data, range }: { data: unknown; range: Range }) {
-  const root = record(data), period = record(root[range]), total = record(period.total);
+  const root = record(data), period = record(root[range]), total = record(period.total), jev = record(period.jev);
   const models = items(period.models), jobs = items(period.jobs), speech = items(period.speech), balance = record(root.balance);
   const calls = number(total.calls), missing = number(total.unknown), since = time(period.since), balanceTime = time(balance.at);
+  const hasReportedCost = number(total.cost_usd) !== null;
   return <>
     {since && <p className="usage-note">Since {since}</p>}
     <dl className="usage-overview">
       <Figure label="Calls">{count(total.calls)}</Figure>
       <Figure label="Input tokens">{count(total.input)}</Figure>
       <Figure label="Output tokens">{count(total.output)}</Figure>
-      <Figure label="Reported cost">{money(total.cost_usd)}</Figure>
+      <Figure label={hasReportedCost ? 'Reported cost' : 'Estimated cost'}>
+        {money(hasReportedCost ? total.cost_usd : total.estimate_usd)}
+        {hasReportedCost && number(total.estimate_usd) !== null && <small>{money(total.estimate_usd)} list price</small>}
+      </Figure>
       {Object.keys(balance).length > 0 && <Figure label="Account balance">
         {money(balance.remaining_usd)}
         {(balanceTime || text(balance.error, '')) && <small>{[balanceTime ? `As of ${balanceTime}` : '', text(balance.error, '')].filter(Boolean).join(' · ')}</small>}
       </Figure>}
     </dl>
+    <JevBilling jev={jev} />
     {missing !== null && missing > 0 && <p className="usage-note">{count(missing)} {missing === 1 ? 'call' : 'calls'} without a usage report. Totals may be higher.</p>}
     <details className="usage-detail usage-totals">
       <summary>Token and cost details</summary>

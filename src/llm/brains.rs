@@ -7,13 +7,29 @@ use super::{is_local_url, ChatReply, Llm, LlmConfig, Msg, OpenAiCompat};
 use crate::config::Config;
 use anyhow::{anyhow, bail, Result};
 use futures::future::BoxFuture;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The file beside the memory database that holds the key of the chosen model.
+/// Independent model slots that can each pick their own entry from `Brains`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrainRole {
+    Speaker,
+    Thinker,
+    Vision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedChoices {
+    speaker: String,
+    thinker: String,
+    vision: String,
+}
+
+/// The file beside the memory database that holds the chosen model keys.
 const FILE: &str = "brain-choice";
 /// The key of the model in `[llm]`.
 const FIRST: &str = "main";
@@ -34,14 +50,29 @@ pub struct BrainChoice {
     pub note: String,
     /// The model reasons before it answers, but only for her own thinking, never for a reply.
     pub thinks: bool,
+    /// Optional separate model id for the background thinker on the same endpoint.
+    #[serde(default)]
+    pub thinker_model: String,
+    /// Optional reasoning effort override for the background thinker.
+    #[serde(default)]
+    pub thinker_effort: String,
     pub llm: LlmConfig,
 }
 
-/// All models and which one is in use.
+impl BrainChoice {
+    /// Whether this model choice accepts image inputs.
+    pub fn has_vision(&self) -> bool {
+        let v = self.llm.vision.trim();
+        v.eq_ignore_ascii_case("on") || (!v.eq_ignore_ascii_case("off") && is_local_url(&self.llm.base_url))
+    }
+}
+
+/// All models and which one is in use for each role.
 pub struct Brains {
     list: Vec<BrainChoice>,
-    /// The place in `list` of the model in use.
-    at: AtomicUsize,
+    speaker_at: AtomicUsize,
+    thinker_at: AtomicUsize,
+    vision_at: AtomicUsize,
     file: PathBuf,
 }
 
@@ -49,14 +80,35 @@ pub struct Brains {
 fn host(url: &str) -> String { reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default() }
 
 impl Brains {
-    /// Reads the choices and the one picked last. An added model that cannot work is left out.
+    /// Reads the choices and the ones picked last. An added model that cannot work is left out.
     pub fn open(cfg: &Config) -> Arc<Self> {
-        let place = if is_local_url(&cfg.llm.base_url) { "On this computer.".to_string() } else { format!("Online, through {}.", host(&cfg.llm.base_url)) };
-        let mut list = vec![BrainChoice { key: FIRST.into(), label: cfg.llm.model.clone(), note: place, thinks: false, llm: cfg.llm.clone() }];
+        let is_openscale_two_speed = cfg.llm.base_url.to_ascii_lowercase().contains("openscale.so")
+            && !cfg.brain.thinker_effort.trim().is_empty()
+            && cfg.brain.thinker_effort.trim() != "off";
+        let (label, note) = if is_openscale_two_speed {
+            let spk = if cfg.llm.reasoning_effort.trim().is_empty() { "off" } else { cfg.llm.reasoning_effort.trim() };
+            let thk = cfg.brain.thinker_effort.trim();
+            (
+                format!("OpenScale {} ({spk} speaker + {thk} thinker)", cfg.llm.model),
+                format!("Online through {}: {spk}-thinking script writer/vision paired with {thk}-thinking long-term brain.", host(&cfg.llm.base_url)),
+            )
+        } else {
+            let place = if is_local_url(&cfg.llm.base_url) { "On this computer.".to_string() } else { format!("Online, through {}.", host(&cfg.llm.base_url)) };
+            (cfg.llm.model.clone(), place)
+        };
+        let mut list = vec![BrainChoice {
+            key: FIRST.into(),
+            label,
+            note,
+            thinks: is_openscale_two_speed,
+            thinker_model: String::new(),
+            thinker_effort: if is_openscale_two_speed { cfg.brain.thinker_effort.clone() } else { String::new() },
+            llm: cfg.llm.clone(),
+        }];
         if cfg.llm.backend == "api" {
             for b in &cfg.brains {
                 let taken = b.key.trim().is_empty() || list.iter().any(|l| l.key == b.key);
-                let bad = if taken { Some("its key is empty or used twice".to_string()) } else { OpenAiCompat::from_env(&b.llm).err().map(|e| e.to_string()) };
+                let bad = if taken { Some("its key is empty or used twice".to_string()) } else { OpenAiCompat::from_env_lazy(&b.llm).err().map(|e| e.to_string()) };
                 match bad {
                     Some(why) => eprintln!("Model \"{}\" left out: {why}", b.label),
                     None => list.push(b.clone()),
@@ -64,9 +116,21 @@ impl Brains {
             }
         }
         let file = std::path::Path::new(&cfg.brain.memory_db).with_file_name(FILE);
-        let picked = std::fs::read_to_string(&file).unwrap_or_default();
-        let at = list.iter().position(|b| b.key == picked.trim()).unwrap_or(0);
-        Arc::new(Self { list, at: at.into(), file })
+        let raw = std::fs::read_to_string(&file).unwrap_or_default();
+        let trimmed = raw.trim();
+        let first_vision = list.iter().position(BrainChoice::has_vision).unwrap_or(0);
+        let (speaker_at, thinker_at, vision_at) = if let Ok(saved) = serde_json::from_str::<SavedChoices>(trimmed) {
+            let find = |k: &str, fallback: usize| list.iter().position(|b| b.key == k.trim()).unwrap_or(fallback);
+            let s = find(&saved.speaker, 0);
+            let t = find(&saved.thinker, s);
+            let v = list.iter().position(|b| b.key == saved.vision.trim() && b.has_vision()).unwrap_or(first_vision);
+            (s, t, v)
+        } else {
+            let at = list.iter().position(|b| b.key == trimmed).unwrap_or(0);
+            let v = if list[at].has_vision() { at } else { first_vision };
+            (at, at, v)
+        };
+        Arc::new(Self { list, speaker_at: speaker_at.into(), thinker_at: thinker_at.into(), vision_at: vision_at.into(), file })
     }
 
     /// Makes these the choices the console shows.
@@ -78,27 +142,94 @@ impl Brains {
     /// Every choice. The first is the one from `[llm]`.
     pub fn list(&self) -> &[BrainChoice] { &self.list }
 
-    /// The model in use.
-    pub fn now(&self) -> &BrainChoice { &self.list[self.at.load(Relaxed)] }
-
-    /// One client per model, each with the settings of `job`. Calls go to the chosen one.
-    pub fn client(self: &Arc<Self>, job: impl Fn(&BrainChoice) -> LlmConfig) -> Result<Arc<dyn Llm>> {
-        let each = self.list.iter().map(|b| Ok(Arc::new(OpenAiCompat::from_env(&job(b))?) as Arc<dyn Llm>)).collect::<Result<_>>()?;
-        Ok(Arc::new(Switched { brains: self.clone(), each }))
+    fn slot(&self, role: BrainRole) -> &AtomicUsize {
+        match role {
+            BrainRole::Speaker => &self.speaker_at,
+            BrainRole::Thinker => &self.thinker_at,
+            BrainRole::Vision => &self.vision_at,
+        }
     }
 
-    /// Changes the model after its server said that it has it. Otherwise nothing changes.
-    pub async fn choose(&self, key: &str) -> Result<&BrainChoice> {
+    /// The speaker model in use.
+    pub fn now(&self) -> &BrainChoice { self.now_for(BrainRole::Speaker) }
+
+    /// The model in use for a specific role.
+    pub fn now_for(&self, role: BrainRole) -> &BrainChoice { &self.list[self.slot(role).load(Relaxed)] }
+
+    /// True when Speaker and Vision point to the same model choice.
+    pub fn same_speaker_and_vision(&self) -> bool {
+        self.speaker_at.load(Relaxed) == self.vision_at.load(Relaxed)
+    }
+
+    /// One client per model bound to the speaker slot.
+    pub fn client(self: &Arc<Self>, job: impl Fn(&BrainChoice) -> LlmConfig) -> Result<Arc<dyn Llm>> {
+        self.client_for(BrainRole::Speaker, job)
+    }
+
+    /// One client per model bound to `role`. Calls go to whichever model is active for `role`.
+    pub fn client_for(self: &Arc<Self>, role: BrainRole, job: impl Fn(&BrainChoice) -> LlmConfig) -> Result<Arc<dyn Llm>> {
+        let each = self.list.iter().map(|b| Ok(Arc::new(OpenAiCompat::from_env_lazy(&job(b))?) as Arc<dyn Llm>)).collect::<Result<_>>()?;
+        Ok(Arc::new(Switched { brains: self.clone(), role, each }))
+    }
+
+    fn save_choices(&self) -> Result<()> {
+        let saved = SavedChoices {
+            speaker: self.now_for(BrainRole::Speaker).key.clone(),
+            thinker: self.now_for(BrainRole::Thinker).key.clone(),
+            vision: self.now_for(BrainRole::Vision).key.clone(),
+        };
+        if let Some(parent) = self.file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&self.file, serde_json::to_string(&saved)?)?;
+        Ok(())
+    }
+
+    async fn check_model(&self, role: BrainRole, key: &str) -> Result<(usize, &BrainChoice)> {
         let i = self.list.iter().position(|b| b.key == key).ok_or_else(|| anyhow!("There is no such model."))?;
         let b = &self.list[i];
-        let models = tokio::time::timeout(PATIENCE, OpenAiCompat::from_env(&b.llm)?.models()).await;
+        if role == BrainRole::Vision && !b.has_vision() {
+            bail!("{} does not support vision.", b.label);
+        }
+        let models = tokio::time::timeout(PATIENCE, OpenAiCompat::from_env_lazy(&b.llm)?.models()).await;
         let Ok(Ok(models)) = models else {
-            if let Ok(Err(e)) = models { eprintln!("Model {}: {e:#}", b.label); }
+            if let Ok(Err(e)) = models {
+                let msg = format!("{e:#}");
+                eprintln!("Model {}: {msg}", b.label);
+                if msg.contains("runtime.env") || msg.contains("environment variable") {
+                    bail!("{msg}");
+                }
+            }
             bail!("{} did not answer. {}", b.label, if is_local_url(&b.llm.base_url) { "Check that its model server is running." } else { "Try again in a moment." });
         };
-        if !models.contains(&b.llm.model) { bail!("The server has no model named {}.", b.llm.model); }
-        std::fs::write(&self.file, &b.key)?;
-        self.at.store(i, Relaxed);
+        let wanted = if role == BrainRole::Thinker && !b.thinker_model.trim().is_empty() {
+            b.thinker_model.trim()
+        } else {
+            b.llm.model.as_str()
+        };
+        if !models.contains(&wanted.to_string()) && !models.contains(&b.llm.model) {
+            bail!("The server has no model named {}.", wanted);
+        }
+        Ok((i, b))
+    }
+
+    /// Changes speaker and thinker (and vision when capable) after the server confirms it has the model.
+    pub async fn choose(&self, key: &str) -> Result<&BrainChoice> {
+        let (i, b) = self.check_model(BrainRole::Speaker, key).await?;
+        self.speaker_at.store(i, Relaxed);
+        self.thinker_at.store(i, Relaxed);
+        if b.has_vision() {
+            self.vision_at.store(i, Relaxed);
+        }
+        self.save_choices()?;
+        Ok(b)
+    }
+
+    /// Changes only one role's model after its server confirms availability.
+    pub async fn choose_role(&self, role: BrainRole, key: &str) -> Result<&BrainChoice> {
+        let (i, b) = self.check_model(role, key).await?;
+        self.slot(role).store(i, Relaxed);
+        self.save_choices()?;
         Ok(b)
     }
 }
@@ -108,10 +239,10 @@ pub fn talking(first: &LlmConfig) -> LlmConfig { Brains::shared().map_or_else(||
 
 /// The `Llm` that [`Brains::client`] hands out. It picks the model at the start of every call.
 /// Every method of `Llm` must be passed on here, also those with a default.
-struct Switched { brains: Arc<Brains>, each: Vec<Arc<dyn Llm>> }
+struct Switched { brains: Arc<Brains>, role: BrainRole, each: Vec<Arc<dyn Llm>> }
 
 impl Switched {
-    fn now(&self) -> &Arc<dyn Llm> { &self.each[self.brains.at.load(Relaxed)] }
+    fn now(&self) -> &Arc<dyn Llm> { &self.each[self.brains.slot(self.role).load(Relaxed)] }
 }
 
 impl Llm for Switched {
@@ -161,5 +292,34 @@ mod tests {
             assert!(brains.choose(key).await.err().unwrap().to_string().contains(why));
         }
         assert_eq!((brains.now().key.as_str(), Brains::open(&cfg).now().key.as_str()), ("b", "b"));
+    }
+
+    #[tokio::test]
+    async fn separate_roles_switch_independently_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, v) = (server("a").await, server("b").await, server("v").await);
+        let cfg: Config = toml::from_str(&format!(
+            "[llm]\nbase_url='{a}'\nmodel='a'\nvision='off'\n[brain]\nmemory_db='{}'\n\
+             [[brains]]\nkey='b'\nlabel='B'\nthinks=true\n[brains.llm]\nbase_url='{b}'\nmodel='b'\nvision='off'\n\
+             [[brains]]\nkey='v'\nlabel='V'\n[brains.llm]\nbase_url='{v}'\nmodel='v'\nvision='on'\n",
+            dir.path().join("memory.db").display()
+        )).unwrap();
+        let brains = Brains::open(&cfg);
+        let speaker = brains.client_for(BrainRole::Speaker, |x| x.llm.clone()).unwrap();
+        let thinker = brains.client_for(BrainRole::Thinker, |x| x.llm.clone()).unwrap();
+        let vision = brains.client_for(BrainRole::Vision, |x| x.llm.clone()).unwrap();
+        let ask = |l: Arc<dyn Llm>| async move { l.chat(vec![Msg::user("hi")], false).await.unwrap().text };
+        assert_eq!(ask(speaker.clone()).await, "a");
+        assert_eq!(ask(vision.clone()).await, "v");
+        assert!(brains.choose_role(BrainRole::Vision, "b").await.err().unwrap().to_string().contains("does not support vision"));
+        brains.choose_role(BrainRole::Thinker, "b").await.unwrap();
+        assert_eq!(ask(speaker.clone()).await, "a");
+        assert_eq!(ask(thinker.clone()).await, "b");
+        assert_eq!(ask(vision.clone()).await, "v");
+        assert!(!brains.same_speaker_and_vision());
+        let reopened = Brains::open(&cfg);
+        assert_eq!(reopened.now_for(BrainRole::Speaker).key, "main");
+        assert_eq!(reopened.now_for(BrainRole::Thinker).key, "b");
+        assert_eq!(reopened.now_for(BrainRole::Vision).key, "v");
     }
 }

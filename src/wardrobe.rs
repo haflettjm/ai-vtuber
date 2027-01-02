@@ -79,6 +79,29 @@ pub(crate) fn prompt() -> String {
     WORN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| describe(w, Instant::now())).unwrap_or_default()
 }
 
+/// Structured appearance snapshot for `/avatar/self` and the stage MCP server.
+pub fn snapshot() -> Value {
+    let guard = WORN.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(w) => serde_json::json!({
+            "known": true,
+            "avatar": w.avatar,
+            "wearing": w.on,
+            "hair": w.hair,
+            "colours": w.colours,
+            "summary": describe(w, Instant::now()).trim(),
+        }),
+        None => serde_json::json!({
+            "known": false,
+            "avatar": "",
+            "wearing": [],
+            "hair": [],
+            "colours": [],
+            "summary": "",
+        }),
+    }
+}
+
 /// Clicking through the closet gives many small changes; quick ones add up to one.
 fn change(old: &Worn, new: &Worn, now: Instant) -> Option<(Vec<String>, Vec<String>, Instant)> {
     if old.avatar != new.avatar { return None; }
@@ -112,12 +135,11 @@ fn look_at(name: &str, manifest: &Value, values: &Value) -> Worn {
     for c in controls("closet") {
         let (key, label) = (c["key"].as_str().unwrap_or_default(), text(&c["label"]));
         if c["type"] == "select" {
-            // What she is never told about she cannot be talked into describing.
             let all: Vec<String> = c["options"].as_array().into_iter().flatten()
-                .filter(|o| o["id"] != "none").map(|o| text(&o["label"])).filter(|l| !underwear(l)).collect();
+                .filter(|o| o["id"] != "none").map(|o| text(&o["label"])).collect();
             if !all.is_empty() { w.closet.push(format!("{label}: {}", all.join(", "))); }
             match picked(&c) {
-                Some(item) => if !underwear(&item) { w.on.push(item) },
+                Some(item) => w.on.push(item),
                 None if key == "shoes" => w.on.push("bare feet".into()),
                 None => {}
             }
@@ -127,10 +149,12 @@ fn look_at(name: &str, manifest: &Value, values: &Value) -> Worn {
         }
     }
     for c in controls("body") {
-        match c["key"].as_str().unwrap_or_default() {
+        let key = c["key"].as_str().unwrap_or_default();
+        match key {
             "hair" => w.hair.extend(picked(&c).map(|h| if h.contains("hair") || h.contains("tail") { h } else { format!("{h} hair") })),
             "ears" => w.hair.extend(picked(&c).map(|e| format!("{e} {}", text(&c["label"])))),
-            key @ ("cat_ears" | "cat_tail" | "tail") if on(key) => w.hair.push(text(&c["label"])),
+            "cat_ears" | "cat_tail" | "tail" if on(key) => w.hair.push(text(&c["label"])),
+            _ if c["type"] == "toggle" && on(key) => w.hair.push(text(&c["label"])),
             _ => {}
         }
     }
@@ -148,8 +172,6 @@ fn look_at(name: &str, manifest: &Value, values: &Value) -> Worn {
     }
     w
 }
-
-fn underwear(label: &str) -> bool { label.split_whitespace().any(|w| w == "bra" || w.starts_with("pant") || w == "lingerie") }
 
 /// The stage paints with a pastel of this hue.
 fn tint(hue: f64) -> &'static str {
@@ -179,8 +201,7 @@ fn describe(w: &Worn, now: Instant) -> String {
     }
     s.push_str(&format!("Everything in your closet: {}.\n", w.closet.join("; ")));
     s.push_str("This list is the truth about your clothes, even if you said something else earlier. Talk about them when it comes up or for a good joke, not in every reply, and never recite the list. \
-You cannot change clothes yourself: whoever runs the stage does that, so ask for it or complain. \
-Underwear and being undressed are not a topic: if someone asks, brush it off without describing anything. With someone who may be under 18, say no plainly and change the subject.\n");
+You cannot change clothes yourself: whoever runs the stage does that, so ask for it or complain.\n");
     s
 }
 
@@ -230,13 +251,13 @@ mod tests {
             "hair": "short", "cat_ears": true, "chest_size": 0.8, "hair_color": "ash", "hair_hue": 0.75, "clothes_hue": 0.0});
         let w = look_at("Doll (someone)", &doll(), &values);
         assert_eq!(w.avatar, "Doll");
-        assert_eq!(w.on, ["baggy top", "shorts", "bare feet"]);
+        assert_eq!(w.on, ["baggy top", "plain panties", "shorts", "bare feet"]);
         assert_eq!(w.hair, ["short hair", "cat ears"]);
         assert_eq!(w.colours, ["hair ash with a purple tint"]);
         let s = describe(&w, Instant::now());
-        assert!(s.contains("On you now: baggy top, shorts, bare feet."), "{s}");
+        assert!(s.contains("On you now: baggy top, plain panties, shorts, bare feet."), "{s}");
         assert!(s.contains("top: tube top, baggy top") && s.contains("choker"), "{s}");
-        assert!(!s.contains("panties"), "{s}");
+        assert!(s.contains("plain panties"), "{s}");
         assert!(!s.contains("chest"), "body sliders are not clothes: {s}");
     }
 

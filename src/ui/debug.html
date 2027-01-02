@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Debug · Nova Studio</title>
+<link rel="icon" href="/favicon.png" type="image/png">
+<link rel="stylesheet" href="/nova.css">
+<style>
+  .dbg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .dbg-card { background: var(--glass); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 14px 16px; }
+  .dbg-card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; }
+  .dbg-score { font-size: 30px; font-weight: 700; line-height: 1; }
+  .dbg-ok { color: var(--success); } .dbg-warn { color: var(--warn); } .dbg-err { color: var(--danger); }
+  .dbg-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; align-items: center; }
+  .dbg-bar select { width: auto; min-height: 36px; }
+  .dbg-bar input[type=text] { width: auto; flex: 1 1 260px; min-height: 36px; }
+  .dbg-bar label.dbg-check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--text-xs); }
+  .dbg-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .dbg-table th, .dbg-table td { text-align: left; padding: 5px 7px; border-bottom: 1px solid var(--border); }
+  .dbg-table th { color: var(--muted); font-weight: 600; }
+  .dbg-finding { padding: 8px 10px; border-radius: var(--radius-sm); margin-bottom: 7px; border: 1px solid var(--accent-line); background: var(--accent-tint); font-size: 13px; }
+  .dbg-finding.error { border-color: var(--danger-line); background: var(--danger-tint); }
+  .dbg-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .dbg-kv { display: grid; grid-template-columns: 1fr auto; gap: 3px 10px; font-size: 12px; }
+  .dbg-kv span:nth-child(odd) { color: var(--muted); }
+  .dbg-snap { width: 100%; border-radius: var(--radius-sm); margin-top: 8px; border: 1px solid var(--border); }
+  pre.dbg-pre { font-size: 11px; max-height: 220px; overflow: auto; background: var(--field); padding: 8px; border-radius: var(--radius-sm); margin: 6px 0 0; white-space: pre-wrap; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<div class="shell">
+<nav class="rail" data-here="debug" aria-label="Nova"></nav>
+<main class="workspace page">
+  <header class="topbar">
+    <h1>Debug & Diagnostics</h1>
+    <p class="lead">Live motion, face rig, latency histograms, custom moves, and actionable health checks.</p>
+  </header>
+  <div class="dbg-bar">
+    <button id="btn-refresh">Refresh</button>
+    <button id="btn-copy">Copy Bundle JSON</button>
+    <button id="btn-snap">Capture Snapshot</button>
+    <button id="btn-purge-bad">Purge Bad Auto Moves</button>
+    <button id="btn-purge-all">Purge All Auto Moves</button>
+    <button id="btn-clear-skills">Clear Shadowed Skills</button>
+    <label class="dbg-check"><input type="checkbox" id="chk-auto" checked> Auto 2s</label>
+  </div>
+  <div id="dbg-error" class="notice" hidden></div>
+
+  <section class="dbg-grid">
+    <div class="dbg-card">
+      <h2>Health Score</h2>
+      <div id="health-score" class="dbg-score">--</div>
+      <div id="health-note" class="dbg-meta">Loading diagnostics...</div>
+    </div>
+    <div class="dbg-card">
+      <h2>Active Models & Modes</h2>
+      <div id="models-kv" class="dbg-kv"></div>
+    </div>
+    <div class="dbg-card">
+      <h2>Custom Moves Summary</h2>
+      <div id="moves-kv" class="dbg-kv"></div>
+    </div>
+  </section>
+
+  <section class="dbg-card" style="margin-bottom:16px">
+    <h2>Actionable Findings</h2>
+    <div id="findings-list" class="dbg-meta">Checking subsystems...</div>
+  </section>
+
+  <section class="dbg-card" style="margin-bottom:16px">
+    <h2>Live Motion & Expression Test Bench</h2>
+    <div class="dbg-bar">
+      <input id="move-prompt" type="text" placeholder="fast playful salsa hip pop dance with arm styling" style="min-width:300px;flex:1">
+      <button id="btn-build-move">Build Custom Move</button>
+      <select id="sel-emote">
+        <option value="rumba">rumba</option>
+        <option value="belly_dance">belly_dance</option>
+        <option value="showcase">showcase</option>
+        <option value="model_pose">model_pose</option>
+        <option value="dance">dance</option>
+        <option value="cat_paws">cat_paws</option>
+        <option value="heart">heart</option>
+        <option value="pout">pout</option>
+        <option value="tantrum">tantrum</option>
+        <option value="jump">jump</option>
+        <option value="cheer">cheer</option>
+        <option value="shh">shh</option>
+      </select>
+      <button id="btn-fire-emote">Fire Emote</button>
+      <select id="sel-expr">
+        <option value="happy">happy</option>
+        <option value="teasing">teasing</option>
+        <option value="excited">excited</option>
+        <option value="annoyed">annoyed</option>
+        <option value="angry">angry</option>
+        <option value="surprised">surprised</option>
+        <option value="shy">shy</option>
+        <option value="sad">sad</option>
+        <option value="calm">calm</option>
+      </select>
+      <button id="btn-fire-expr">Fire Face</button>
+    </div>
+    <div id="bench-status" class="dbg-meta"></div>
+  </section>
+
+  <section class="dbg-card" style="margin-bottom:16px">
+    <h2>3D Stage & ARKit-52 Face Inspector (Per Window)</h2>
+    <div id="stage-windows" class="dbg-grid" style="margin-bottom:0"></div>
+    <div id="stage-snap-wrap"></div>
+  </section>
+
+  <section class="dbg-card" style="margin-bottom:16px">
+    <h2>Pipeline Latency Histograms (5m window)</h2>
+    <table class="dbg-table">
+      <thead><tr><th>Metric</th><th>n</th><th>p50</th><th>p95</th><th>p99</th><th>max</th></tr></thead>
+      <tbody id="hist-body"></tbody>
+    </table>
+  </section>
+
+  <section class="dbg-card" style="margin-bottom:16px">
+    <h2>Custom Moves Audit</h2>
+    <table class="dbg-table">
+      <thead><tr><th>Name</th><th>Req s</th><th>Act s</th><th>Stretch</th><th>Poses</th><th>Hips</th><th>Hands</th><th>Jolt</th><th>Slide cm</th><th>Rating</th></tr></thead>
+      <tbody id="moves-body"></tbody>
+    </table>
+  </section>
+
+  <section class="dbg-grid">
+    <div class="dbg-card">
+      <h2>Recent Model Calls</h2>
+      <div id="calls-list" class="dbg-meta"></div>
+    </div>
+    <div class="dbg-card">
+      <h2>Recent Trace Waterfall</h2>
+      <div id="traces-list" class="dbg-meta"></div>
+      <pre id="trace-detail" class="dbg-pre" style="display:none"></pre>
+    </div>
+  </section>
+</main>
+</div>
+<script type="module" src="/nav.js"></script>
+<script type="module" src="/debug.js"></script>
+</body>
+</html>

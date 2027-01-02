@@ -68,6 +68,11 @@ export const ja: Trans = {
       dark: '深夜暗黒線画',
       transparent: '透明背景',
       beach3d: '日差しビーチ',
+      bowroom: 'リボンルーム',
+      streameroffice: '配信部屋',
+      afterhours: '深夜ラウンジ',
+      neonarcade: 'ネオンアーケード',
+      moongarden: '月明かりの庭',
       void: '無の虚空',
     },
     switchOutfit: {

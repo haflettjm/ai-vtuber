@@ -26,8 +26,9 @@ const FPS: u32 = 30;
 // Bits per second.
 const BITRATE: u32 = 2_500_000;
 /// Loading the avatar can take a while; a running one never pauses this long.
-const FIRST_PICTURE: Duration = Duration::from_secs(45);
-const NEXT_PICTURE: Duration = Duration::from_secs(8);
+const FIRST_PICTURE: Duration = Duration::from_secs(60);
+const NEXT_PICTURE: Duration = Duration::from_secs(30);
+const MAX_AUTO_RESTARTS: u32 = 3;
 
 /// The bridge's news about the stream.
 #[derive(Debug, Default, Deserialize)]
@@ -68,6 +69,27 @@ pub struct VideoLink {
     keyframe: AtomicBool,
     pipe: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
     browser: tokio::sync::Mutex<Option<Child>>,
+}
+
+fn spawn_camera_browser(program: &str, port: u16, token: &str) -> Result<Child> {
+    let profile = std::env::temp_dir().join("nova-camera");
+    Command::new(program)
+        // It only ever opens Nova's own page. The sandbox needs rights a container lacks.
+        .args([
+            "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--mute-audio", "--no-first-run",
+            "--disable-extensions", "--disable-background-networking", "--disable-sync",
+            "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows", "--disable-dbus",
+            "--autoplay-policy=no-user-gesture-required", "--ignore-gpu-blocklist",
+            "--use-gl=angle", "--use-angle=gl-egl", "--hide-scrollbars",
+        ])
+        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+        .arg(format!("--window-size={WIDTH},{HEIGHT}"))
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("http://127.0.0.1:{port}{}#camera={token}", crate::stage::page()))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .kill_on_drop(true).spawn()
+        .with_context(|| format!("starting the browser that draws her ({program})"))
 }
 
 // The page must show this, so that no other page can send pictures into the call.
@@ -126,18 +148,7 @@ impl VideoLink {
         let result = async {
             let start = json!({"width": WIDTH, "height": HEIGHT, "fps": FPS, "bandwidth": BITRATE});
             self.tell(b'S', start.to_string().as_bytes()).await?;
-            let profile = std::env::temp_dir().join("nova-camera");
-            let child = Command::new(&program)
-                // It only ever opens Nova's own page. The sandbox needs rights a container lacks.
-                .args(["--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--mute-audio", "--no-first-run",
-                    "--disable-extensions", "--disable-background-networking", "--disable-sync",
-                    "--autoplay-policy=no-user-gesture-required", "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl-egl", "--hide-scrollbars"])
-                .arg(format!("--window-size={WIDTH},{HEIGHT}"))
-                .arg(format!("--user-data-dir={}", profile.display()))
-                .arg(format!("http://127.0.0.1:{port}{}#camera={token}", crate::stage::page()))
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-                .kill_on_drop(true).spawn()
-                .with_context(|| format!("starting the browser that draws her ({program})"))?;
+            let child = spawn_camera_browser(&program, port, &token)?;
             *browser = Some(child);
             Ok::<(), anyhow::Error>(())
         }.await;
@@ -148,6 +159,7 @@ impl VideoLink {
         }
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut restarts = 0u32;
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(this) = this.upgrade() else { return };
@@ -156,7 +168,27 @@ impl VideoLink {
                     (s.status.on && s.token == token, s.last.elapsed(), s.pictures > 0)
                 };
                 if !mine { return; }
-                if waited > if seen { NEXT_PICTURE } else { FIRST_PICTURE } {
+                let limit = if seen { NEXT_PICTURE } else { FIRST_PICTURE };
+                if waited > limit {
+                    if restarts < MAX_AUTO_RESTARTS {
+                        restarts += 1;
+                        let mut browser = this.browser.lock().await;
+                        if let Some(mut old) = browser.take() { let _ = old.kill().await; }
+                        match spawn_camera_browser(&program, port, &token) {
+                            Ok(child) => {
+                                *browser = Some(child);
+                                let mut s = this.shared.lock().unwrap();
+                                if s.status.on && s.token == token {
+                                    s.last = Instant::now();
+                                    s.pictures = 0;
+                                    s.status.state = "starting";
+                                    s.status.message = format!("Restarting her camera (attempt {restarts}/{MAX_AUTO_RESTARTS})...");
+                                }
+                                continue;
+                            }
+                            Err(_) => {}
+                        }
+                    }
                     this.end("Her camera stopped: no picture from the avatar page".into()).await;
                     return;
                 }

@@ -128,6 +128,9 @@ test('embedSceneFromSearch: scene > transparent=1 > theme; 非法 / 缺省 → n
   assert.equal(embedSceneFromSearch('?scene=beach'), null); // 2D beach 已移除
   assert.equal(embedSceneFromSearch('?scene=beach3d'), 'beach3d');
   assert.equal(embedSceneFromSearch('?scene=beach3d&transparent=1'), 'beach3d'); // scene 优先; beach3d 不透明
+  for (const set of ['streameroffice', 'afterhours', 'neonarcade', 'moongarden']) {
+    assert.equal(embedSceneFromSearch(`?scene=${set}&transparent=1`), set);
+  }
   assert.equal(embedSceneFromSearch('?scene=Beach3D'), null); // 严格小写
   assert.equal(embedSceneFromSearch('?scene=dark&transparent=1'), 'dark'); // scene 优先
   assert.equal(embedSceneFromSearch('?transparent=1'), 'transparent');

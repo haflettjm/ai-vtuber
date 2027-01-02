@@ -324,3 +324,57 @@ async fn an_old_database_is_upgraded_and_again_and_still_opens_in_the_old_versio
     let m = Memory::open(path).await.unwrap();
     assert_eq!((m.facts(30.0).await.unwrap()[0].strength, m.facts(30.0).await.unwrap()[0].about), (1, None));
 }
+
+#[tokio::test]
+async fn three_tier_visibility_isolates_sensitive_neutral_and_public_memories() {
+    let (m, _d) = mem().await;
+    let e = emb("shared topic");
+    let learn_vis = |text: &str, vis: &str| {
+        let m = &m;
+        let text = text.to_string();
+        let vis = vis.to_string();
+        async move {
+            let ev = emb(&text);
+            match m.learn(&NewFact { text: &text, visibility: &vis, session: "s1", ..Default::default() }, &ev, 0.01).await.unwrap() {
+                Learned::New(id) | Learned::Stronger(id) | Learned::Changed(id) => id,
+                Learned::Skipped(why) => panic!("skipped {text}: {why}"),
+            }
+        }
+    };
+    let s_id = learn_vis("Host private health detail", "sensitive").await;
+    let n_id = learn_vis("Host loves cozy indie games", "neutral").await;
+    let p_id = learn_vis("Nova streams arcade nights", "public").await;
+    assert_ne!(s_id, n_id);
+    assert_ne!(n_id, p_id);
+
+    let ids = |hits: Vec<Hit>| {
+        let mut v: Vec<i64> = hits.into_iter().map(|h| h.id).collect();
+        v.sort();
+        v
+    };
+    let direct = m.recall(&Moment { emb: &e, max_distance: 2.0, k: 10, half_life_days: 30.0, allowed_visibilities: &["sensitive", "neutral", "public"], ..Default::default() }).await.unwrap();
+    assert_eq!(ids(direct), vec![s_id, n_id, p_id]);
+
+    let group = m.recall(&Moment { emb: &e, max_distance: 2.0, k: 10, half_life_days: 30.0, allowed_visibilities: &["neutral", "public"], ..Default::default() }).await.unwrap();
+    assert_eq!(ids(group), vec![n_id, p_id]);
+
+    let stream_before = m.recall(&Moment { emb: &e, max_distance: 2.0, k: 10, half_life_days: 30.0, allowed_visibilities: &["public"], ..Default::default() }).await.unwrap();
+    assert_eq!(ids(stream_before), vec![p_id]);
+
+    m.change_facts(&[n_id], &FactChange::Visibility("public".into())).await.unwrap();
+    let stream_after = m.recall(&Moment { emb: &e, max_distance: 2.0, k: 10, half_life_days: 30.0, allowed_visibilities: &["public"], ..Default::default() }).await.unwrap();
+    assert_eq!(ids(stream_after), vec![n_id, p_id]);
+
+    // Check story_for omits compacted older history and sensitive/neutral episodes when only public is allowed.
+    let t_sens = m.add_turn_meta_vis("ep1", "user", "Host", "typed", "private note", None, None, false, "sensitive").await.unwrap();
+    let t_pub = m.add_turn_meta_vis("ep2", "user", "Chat", "stream_chat", "public shoutout", None, None, false, "public").await.unwrap();
+    let (_, turns1) = m.pending_turns(10).await.unwrap();
+    m.close_turns(0, &turns1, Some(("private episode".into(), vec![], e.clone()))).await.unwrap();
+    let (_, turns2) = m.pending_turns(10).await.unwrap();
+    m.close_turns(t_sens, &turns2, Some(("public episode".into(), vec![], e.clone()))).await.unwrap();
+    assert!(t_pub > t_sens);
+    let pub_story = m.story_for(4000, &["public"]).await.unwrap();
+    assert!(pub_story.older.is_empty());
+    assert_eq!(pub_story.newest.len(), 1);
+    assert_eq!(pub_story.newest[0].summary, "public episode");
+}

@@ -61,6 +61,7 @@ pub struct Session {
     /// Who is talking in the call, to put names to what is heard.
     pub call_voices: Arc<crate::call_voices::CallVoices>,
     speaker_registry: Mutex<Option<Arc<crate::speaker_id::SpeakerRegistry>>>,
+    local_mic_device: Mutex<Option<String>>,
     smart_turn_path: Option<PathBuf>,
     reactions: Option<crate::reactions::ReactionConfig>,
 }
@@ -155,6 +156,7 @@ impl Session {
             ear: Default::default(),
             call_voices: Default::default(),
             speaker_registry: Mutex::new(None),
+            local_mic_device: Mutex::new(None),
             smart_turn_path: None,
             reactions: None,
         }
@@ -182,6 +184,19 @@ impl Session {
     /// Turns on telling voices apart. Call it before [`Self::run`].
     pub fn set_speaker_registry(&self, reg: Arc<crate::speaker_id::SpeakerRegistry>) {
         *self.speaker_registry.lock().unwrap() = Some(reg);
+    }
+
+    /// Saves the physical desktop mic device so it can stay independently captureable during calls.
+    pub fn set_local_mic_device(&self, device: impl Into<String>) {
+        let dev = device.into();
+        if !dev.trim().is_empty() {
+            *self.local_mic_device.lock().unwrap() = Some(dev);
+        }
+    }
+
+    /// The physical desktop microphone's mute gate.
+    pub fn local_input_gate(&self) -> Option<crate::mute::MuteGate> {
+        self.mutes.as_ref()?.input_gate(crate::mute::MuteRoute::LocalInput)
     }
 
     /// The startup-pinned route's gate; changing another route cannot interrupt it.
@@ -223,6 +238,7 @@ impl Session {
         let nova_flag = nova_speaking.clone();
         let gate = self.active_input_gate();
         let state_gate = gate.clone();
+        let state_local_gate = self.local_input_gate();
         let mut state_rx = bus.subscribe();
         let voices = self.speaker_registry.lock().unwrap().clone();
         let state_task = tokio::spawn(async move {
@@ -230,7 +246,9 @@ impl Session {
             loop {
                 match state_rx.recv().await {
                     Ok(e) => {
-                        if let Some(gate) = &state_gate {
+                        let is_local = e.data.get("mute_route").and_then(|v| v.as_str()) == Some("local");
+                        let check_gate = if is_local { state_local_gate.as_ref().or(state_gate.as_ref()) } else { state_gate.as_ref() };
+                        if let Some(gate) = check_gate {
                             if matches!(e.kind.as_str(), VOICE_START | VOICE_END | VOICE_DISCARD | crate::events::PARTIAL_TEXT | crate::events::FINAL_TEXT) {
                                 let state = gate.snapshot();
                                 let generation = e.data.get("mute_generation").and_then(|v| v.as_u64());
@@ -268,7 +286,11 @@ impl Session {
         if let Some(gate) = &gate { transcriber.set_input_gate(gate.clone()); }
         let mut gate_rx = gate.as_ref().map(|g| g.subscribe());
         let mut seg = Segmenter::new(cfg.vad.clone(), vad).with_speaking_flag(nova_speaking.clone());
-        let mut ears = self.reactions.as_ref().and_then(|cfg| crate::reactions::Ears::start(cfg, bus.clone()));
+        let shared_tagger = self.reactions.as_ref().and_then(crate::reactions::Tagger::shared);
+        let mut ears = if let (Some(rcfg), Some(tagger)) = (self.reactions.as_ref(), shared_tagger.clone()) {
+            transcriber.set_reaction_tagger(tagger.clone(), rcfg.min_score);
+            crate::reactions::Ears::start_with_tagger(rcfg, tagger, bus.clone())
+        } else { None };
         let smart_worker = if let Some(path) = self.smart_turn_path.as_ref() {
             seg = seg.with_smart_turn();
             Some(SmartTurnWorker::start(path.clone(), bus.clone()))
@@ -296,11 +318,49 @@ impl Session {
         let audio_dir = log_path.with_extension("");
         let recorder = cfg.audio.record_session.then(|| Recorder::start(audio_dir.join("session.wav")));
         let mut finals: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let uid_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut uid = 0u64;
         let mut perf = Perf { window_start: events::now(), ..Default::default() };
         let silence_wait_s = cfg.vad.end_ms as f64 / 1000.0;
         let mut stats = UttStats::default();
         let mut was_muted = initial_gate.is_some_and(|s| s.muted);
+
+        let aux_cancel = crate::harness::CancelToken::new();
+        let aux_local_task = if remote {
+            let local_gate = self.local_input_gate();
+            let local_dev = self.local_mic_device.lock().unwrap().clone().filter(|d| !d.trim().is_empty());
+            if let (Some(local_gate), Some(local_dev)) = (local_gate, local_dev) {
+                match crate::vad::SileroVad::new() {
+                    Ok(local_vad) => {
+                        let local_transcriber = transcriber.fork_for_local_mic(local_gate.clone());
+                        let local_ears = self.reactions.as_ref().zip(shared_tagger.clone()).and_then(|(rcfg, tagger)| {
+                            crate::reactions::Ears::start_with_tagger(rcfg, tagger, bus.clone()).map(|e| e.with_mute_route("local"))
+                        });
+                        Some(tokio::spawn(run_aux_local_mic(
+                            cfg.clone(),
+                            local_dev,
+                            local_gate,
+                            local_transcriber,
+                            Box::new(local_vad),
+                            local_ears,
+                            nova_speaking.clone(),
+                            uid_seq.clone(),
+                            bus.clone(),
+                            audio_dir.clone(),
+                            aux_cancel.clone(),
+                        )))
+                    }
+                    Err(e) => {
+                        bus.publish(Event::new(ERROR, json!({"where":"local_mic", "message": format!("Auxiliary local mic VAD unavailable: {e:#}")})));
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         bus.publish(Event::new(SESSION_START, json!({
             "asr_model": cfg.asr.model_path, "asr_threads": cfg.asr.threads,
@@ -328,7 +388,7 @@ impl Session {
                     frames = None;
                     child = None;
                     for final_task in finals.drain(..) { final_task.abort(); }
-                    if uid != 0 {
+                    if seg.speaking() && uid != 0 {
                         bus.publish(Event::new(VOICE_DISCARD, json!({
                             "utterance_id": uid, "reason": "input_mute_changed", "mute_generation": state.generation,
                         })));
@@ -403,8 +463,15 @@ impl Session {
                 if muted {
                     // Close any sentence in progress with what was heard before muting.
                     match seg.flush() {
-                        Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, 0.0, &stats, &audio_dir, service.as_deref(), capture_generation)),
-                        Some(Segment::Discard { audio_s, confident_frames }) => discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation),
+                        Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, 0.0, &stats, &audio_dir, service.as_deref(), capture_generation, None)),
+                        Some(Segment::Discard { audio_s, confident_frames }) => {
+                            let burst = std::mem::take(&mut *utter.lock().unwrap());
+                            if transcriber.has_reaction_tagger() && burst.len() >= 2880 {
+                                transcriber.inspect_discarded_burst(uid, burst, audio_s, confident_frames, service.clone(), capture_generation);
+                            } else {
+                                discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation, None);
+                            }
+                        }
                         _ => {}
                     }
                     seg.reset();
@@ -418,11 +485,11 @@ impl Session {
                 r.push(&frame.samples);
             }
             if let Some(ears) = &mut ears {
-                // On local speakers the microphone also picks up her own laugh.
-                if muted || (!remote && nova_speaking.load(Ordering::Relaxed)) {
+                // Keep the rolling buffer warm while Nova speaks; stricter cutoffs prevent self-triggering on open speakers.
+                if muted {
                     ears.clear();
                 } else {
-                    ears.push(&frame.samples, gate.clone().zip(capture_generation), |from| {
+                    ears.push_with_speaking(&frame.samples, !remote && nova_speaking.load(Ordering::Relaxed), gate.clone().zip(capture_generation), |from| {
                         service.as_deref().map(|s| crate::asr::remote_speaker(s, Some(&self.call_voices), Some(from)))
                     });
                 }
@@ -476,7 +543,7 @@ impl Session {
             }
             match out {
                 Some(Segment::Start) => {
-                    uid += 1;
+                    uid = uid_seq.fetch_add(1, Ordering::Relaxed) + 1;
                     stats = UttStats::default();
                     stats.add(seg.last_prob, level);
                     *utter.lock().unwrap() = seg.current_audio();
@@ -496,20 +563,31 @@ impl Session {
                     } else {
                         bus.publish(Event::new(ERROR, json!({"where":"smart_turn", "message":"Smart Turn worker unavailable or busy; using silence detection"})));
                         match seg.resolve_pause(id, true) {
-                            Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, silence_wait_s, &stats, &audio_dir, service.as_deref(), capture_generation)),
-                            Some(Segment::Discard { audio_s, confident_frames }) => discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation),
+                            Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, silence_wait_s, &stats, &audio_dir, service.as_deref(), capture_generation, None)),
+                            Some(Segment::Discard { audio_s, confident_frames }) => {
+                                let burst = std::mem::take(&mut *utter.lock().unwrap());
+                                if transcriber.has_reaction_tagger() && burst.len() >= 2880 {
+                                    transcriber.inspect_discarded_burst(uid, burst, audio_s, confident_frames, service.clone(), capture_generation);
+                                } else {
+                                    discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation, None);
+                                }
+                            }
                             _ => {}
                         }
                         utter.lock().unwrap().clear();
                     }
                 }
                 Some(Segment::End(audio)) => {
-                    finals.push(end_utterance(&bus, &mut transcriber, uid, audio, silence_wait_s, &stats, &audio_dir, service.as_deref(), capture_generation));
+                    finals.push(end_utterance(&bus, &mut transcriber, uid, audio, silence_wait_s, &stats, &audio_dir, service.as_deref(), capture_generation, None));
                     utter.lock().unwrap().clear();
                 }
                 Some(Segment::Discard { audio_s, confident_frames }) => {
-                    discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation);
-                    utter.lock().unwrap().clear();
+                    let burst = std::mem::take(&mut *utter.lock().unwrap());
+                    if transcriber.has_reaction_tagger() && burst.len() >= 2880 {
+                        transcriber.inspect_discarded_burst(uid, burst, audio_s, confident_frames, service.clone(), capture_generation);
+                    } else {
+                        discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation, None);
+                    }
                 }
                 None => {}
             }
@@ -518,14 +596,18 @@ impl Session {
         }
         // The end: close the input first, then finish the sentence in progress and wait for
         // Whisper.
+        aux_cancel.cancel();
+        if let Some(h) = aux_local_task {
+            let _ = h.await;
+        }
         drop(frames);
         drop(child);
         if let Some(r) = recorder {
             r.finish();
         }
         match seg.flush() {
-            Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, 0.0, &stats, &audio_dir, service.as_deref(), capture_generation)),
-            Some(Segment::Discard { audio_s, confident_frames }) => discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation),
+            Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, uid, audio, 0.0, &stats, &audio_dir, service.as_deref(), capture_generation, None)),
+            Some(Segment::Discard { audio_s, confident_frames }) => discard(&bus, &mut transcriber, uid, audio_s, confident_frames, capture_generation, None),
             _ => {}
         }
         transcriber.stop_partials();
@@ -533,19 +615,165 @@ impl Session {
             let _ = f.await;
         }
         perf.flush(&bus, true);
-        bus.publish(Event::new(SESSION_END, json!({"utterances": uid})));
+        bus.publish(Event::new(SESSION_END, json!({"utterances": uid_seq.load(Ordering::Relaxed)})));
         log.await??;
         Ok(state_task.await?)
     }
 }
 
+/// Captures the physical desktop microphone in parallel while Nova is connected to a call.
+/// Closes `pw-record` immediately whenever `local_input` (or `deafened`) is muted.
+#[allow(clippy::too_many_arguments)]
+async fn run_aux_local_mic(
+    cfg: Config,
+    device: String,
+    gate: crate::mute::MuteGate,
+    mut transcriber: Transcriber,
+    vad: Box<dyn SpeechProb>,
+    mut ears: Option<crate::reactions::Ears>,
+    nova_speaking: Arc<AtomicBool>,
+    uid_seq: Arc<std::sync::atomic::AtomicU64>,
+    bus: Bus,
+    audio_dir: PathBuf,
+    cancel: crate::harness::CancelToken,
+) {
+    let source = Source::Mic { device: device.clone() };
+    let mut gate_rx = gate.subscribe();
+    let initial = gate.snapshot();
+    let mut generation = initial.generation;
+    let mut seg = Segmenter::new(cfg.vad.clone(), vad).with_speaking_flag(nova_speaking.clone());
+    let utter = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let mut stats = UttStats::default();
+    let mut finals: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut local_uid = 0u64;
+    let silence_wait_s = cfg.vad.end_ms as f64 / 1000.0;
+    let (mut frames, mut child) = if initial.muted {
+        (None, None)
+    } else {
+        match source.start(cfg.audio.frame_samples) {
+            Ok((f, c)) => (Some(f), Some(c)),
+            Err(e) => {
+                bus.publish(Event::new(ERROR, json!({"where":"local_mic", "message": format!("Could not open local mic ({device}): {e:#}")})));
+                (None, None)
+            }
+        }
+    };
+    bus.publish(Event::new(MIC, json!({"muted": initial.muted, "mute_generation": generation, "mute_route": "local"})));
+
+    loop {
+        let frame: Frame = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            changed = gate_rx.changed() => {
+                if changed.is_err() { break; }
+                let state = *gate_rx.borrow_and_update();
+                frames = None;
+                child = None;
+                for h in finals.drain(..) { h.abort(); }
+                if seg.speaking() && local_uid != 0 {
+                    bus.publish(Event::new(VOICE_DISCARD, json!({
+                        "utterance_id": local_uid, "reason": "input_mute_changed",
+                        "mute_generation": state.generation, "mute_route": "local",
+                    })));
+                }
+                transcriber.discard(local_uid);
+                seg.reset();
+                if let Some(e) = &mut ears { e.clear(); }
+                utter.lock().unwrap().clear();
+                stats = UttStats::default();
+                generation = state.generation;
+                bus.publish(Event::new(MIC, json!({"muted": state.muted, "mute_generation": generation, "mute_route": "local"})));
+                if !state.muted {
+                    match source.start(cfg.audio.frame_samples) {
+                        Ok((f, c)) => { frames = Some(f); child = Some(c); }
+                        Err(e) => bus.publish(Event::new(ERROR, json!({"where":"local_mic", "message": format!("Could not reopen local mic ({device}): {e:#}")}))),
+                    }
+                }
+                continue;
+            }
+            f = async {
+                match frames.as_mut() {
+                    Some(frames) => frames.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match f {
+                Some(f) => f,
+                None => {
+                    frames = None;
+                    child = None;
+                    continue;
+                }
+            },
+        };
+        if !gate.permits(generation) { continue; }
+        if let Some(e) = &mut ears {
+            e.push_with_speaking(&frame.samples, nova_speaking.load(Ordering::Relaxed), Some((gate.clone(), generation)), |_| None);
+        }
+        let level = rms(&frame.samples);
+        if seg.speaking() {
+            utter.lock().unwrap().extend_from_slice(&frame.samples);
+        }
+        let out = seg.push(frame.samples);
+        if seg.speaking() || matches!(out, Some(Segment::End(_) | Segment::Discard { .. })) {
+            stats.add(seg.last_prob, level);
+        }
+        match out {
+            Some(Segment::Start) => {
+                local_uid = uid_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                stats = UttStats::default();
+                stats.add(seg.last_prob, level);
+                *utter.lock().unwrap() = seg.current_audio();
+                let event = Event::new(VOICE_START, json!({
+                    "utterance_id": local_uid, "mute_generation": generation, "mute_route": "local",
+                }));
+                gate.if_permitted(generation, || bus.publish(event));
+                transcriber.voice_start_guarded(local_uid, utter.clone(), None, Some(generation));
+            }
+            Some(Segment::Pause { id, .. }) => {
+                match seg.resolve_pause(id, true) {
+                    Some(Segment::End(audio)) => finals.push(end_utterance(&bus, &mut transcriber, local_uid, audio, silence_wait_s, &stats, &audio_dir, None, Some(generation), Some("local"))),
+                    Some(Segment::Discard { audio_s, confident_frames }) => {
+                        let burst = std::mem::take(&mut *utter.lock().unwrap());
+                        if transcriber.has_reaction_tagger() && burst.len() >= 2880 {
+                            transcriber.inspect_discarded_burst(local_uid, burst, audio_s, confident_frames, None, Some(generation));
+                        } else {
+                            discard(&bus, &mut transcriber, local_uid, audio_s, confident_frames, Some(generation), Some("local"));
+                        }
+                    }
+                    _ => {}
+                }
+                utter.lock().unwrap().clear();
+            }
+            Some(Segment::End(audio)) => {
+                finals.push(end_utterance(&bus, &mut transcriber, local_uid, audio, silence_wait_s, &stats, &audio_dir, None, Some(generation), Some("local")));
+                utter.lock().unwrap().clear();
+            }
+            Some(Segment::Discard { audio_s, confident_frames }) => {
+                let burst = std::mem::take(&mut *utter.lock().unwrap());
+                if transcriber.has_reaction_tagger() && burst.len() >= 2880 {
+                    transcriber.inspect_discarded_burst(local_uid, burst, audio_s, confident_frames, None, Some(generation));
+                } else {
+                    discard(&bus, &mut transcriber, local_uid, audio_s, confident_frames, Some(generation), Some("local"));
+                }
+            }
+            None => {}
+        }
+        finals.retain(|f| !f.is_finished());
+    }
+    drop(frames);
+    drop(child);
+    transcriber.stop_partials();
+    for h in finals { h.abort(); }
+}
+
 /// A clip that started like speech but was noise: logged, never transcribed.
-fn discard(bus: &Bus, t: &mut Transcriber, uid: u64, audio_s: f32, confident_frames: usize, generation: Option<u64>) {
+fn discard(bus: &Bus, t: &mut Transcriber, uid: u64, audio_s: f32, confident_frames: usize, generation: Option<u64>, mute_route: Option<&str>) {
     t.discard(uid);
     let mut payload = json!({
         "utterance_id": uid, "audio_s": round3(audio_s as f64), "confident_frames": confident_frames,
     });
     if let Some(generation) = generation { payload["mute_generation"] = json!(generation); }
+    if let Some(route) = mute_route { payload["mute_route"] = json!(route); }
     bus.publish(Event::new(VOICE_DISCARD, payload));
 }
 
@@ -584,6 +812,7 @@ fn end_utterance(
     audio_dir: &Path,
     service: Option<&str>,
     generation: Option<u64>,
+    mute_route: Option<&str>,
 ) -> tokio::task::JoinHandle<()> {
     let file = audio_dir.join(format!("utt-{uid:03}.wav"));
     let mut payload = json!({
@@ -596,6 +825,7 @@ fn end_utterance(
         "audio_file": file.display().to_string(),
     });
     if let Some(generation) = generation { payload["mute_generation"] = json!(generation); }
+    if let Some(route) = mute_route { payload["mute_route"] = json!(route); }
     bus.publish(Event::new(VOICE_END, payload));
     let copy = audio.clone();
     let err_bus = bus.clone();
@@ -604,7 +834,8 @@ fn end_utterance(
             err_bus.publish(Event::new(ERROR, json!({"where": "session.wav", "message": e.to_string()})));
         }
     });
-    t.voice_end_guarded(uid, audio, service.map(str::to_owned), generation)
+    let prob_avg = stats.prob_sum / stats.n.max(1) as f32;
+    t.voice_end_guarded_with_vad(uid, audio, service.map(str::to_owned), generation, Some(prob_avg))
 }
 
 /// Saves an utterance as 16 kHz mono 16-bit WAV (for replay, debugging and eval sets).

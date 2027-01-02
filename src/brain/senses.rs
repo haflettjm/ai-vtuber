@@ -52,24 +52,151 @@ impl Brain {
     /// The vector of a text, as facts and entries are stored with.
     pub async fn embed_text(&self, text: &str) -> Result<Vec<f32>> { self.embed(text).await }
 
-    // ---------- lore ----------
+    /// Wipes stored memories and clears in-memory session state ("Start fresh").
+    pub async fn wipe_all_memories(&self, keep_lore: bool, wipe_voiceprints: bool) -> Result<serde_json::Value> {
+        let summary = self.mem.wipe_all_memories(keep_lore, wipe_voiceprints).await?;
+        let _ = self.callers.clear().await;
+        let _ = self.emotes.reset(&self.mem).await;
+        {
+            let mut s = self.talk.live.lock().unwrap();
+            s.guests.clear();
+            s.heard.clear();
+            s.answering = None;
+            s.late = None;
+            s.started = None;
+        }
+        *self.sight.lock().unwrap() = Sight::default();
+        *self.stimuli.lock().unwrap() = crate::harness::StimulusQueue::new();
+        self.recent_skills.lock().unwrap().clear();
+        *self.interrupted_speech.lock().unwrap() = None;
+        *self.tidy.lock().unwrap() = Default::default();
+        *self.working.lock().unwrap() = WorkingMind::default();
+        self.bus.publish(Event::new("memory_wiped", summary.clone()));
+        Ok(summary)
+    }
 
-    /// Lore that fits what was just said, by anyone, in the last few lines.
-    pub(super) async fn lore_block(&self, query: &str, recent: &[TurnRow]) -> String {
+    // ---------- lore & progressive RAG ----------
+
+    /// Lore block plus the matched entry titles so vector RAG does not repeat them.
+    pub(super) async fn lore_block_with_titles(&self, query: &str, recent: &[TurnRow]) -> (String, Vec<String>) {
         let entries = match self.mem.lore().await {
             Ok(entries) if !entries.is_empty() => entries,
-            Ok(_) => return String::new(),
-            Err(e) => { self.error("lorebook", &e); return String::new() }
+            Ok(_) => return (String::new(), vec![]),
+            Err(e) => { self.error("lorebook", &e); return (String::new(), vec![]) }
         };
         let mut said: Vec<&str> = recent.iter().rev().take(3).map(|r| r.text.as_str()).collect();
         said.push(query);
-        crate::lorebook::block(&crate::lorebook::pick(&entries, &said.join("\n")))
+        let picked = crate::lorebook::pick(&entries, &said.join("\n"));
+        let titles = picked
+            .iter()
+            .map(|e| if e.title.trim().is_empty() { e.keys.first().cloned().unwrap_or_default() } else { e.title.trim().to_string() })
+            .filter(|t| !t.is_empty())
+            .collect();
+        (crate::lorebook::block(&picked), titles)
+    }
+
+    /// Index a document into local Turso + sidecar DiskANN RAG index.
+    pub async fn ingest_rag(&self, input: crate::memory::RagDocInput) -> Result<crate::memory::RagIngestResult> {
+        self.mem.ingest_rag_doc(self.embedder.as_ref(), input).await
+    }
+
+    /// Backfill existing lorebook, episodes, opinions, and facts into RAG + `nova-turso`.
+    pub async fn bootstrap_rag(&self) -> Result<usize> {
+        self.mem.bootstrap_rag(self.embedder.as_ref()).await
+    }
+
+    /// Retrieve hybrid DiskANN RAG context reusing the turn's already-computed embedding.
+    pub(super) async fn rag_block(&self, emb: &[f32], query: &str, exclude_lore_titles: &[String], allowed_visibilities: &[&str]) -> (String, usize, f64) {
+        if self.cfg.k_rag == 0 || query.trim().is_empty() {
+            return (String::new(), 0, 0.0);
+        }
+        let t0 = Instant::now();
+        let opts = crate::memory::RagQueryOpts {
+            k: self.cfg.k_rag,
+            max_distance: (self.cfg.max_memory_distance + 0.08).min(0.52),
+            half_life_days: self.cfg.memory_half_life_days,
+            // Exclude fact/episode because speaker_turn_context already includes recalled facts and diary entries.
+            sources: Some(vec![
+                "lorebook".into(),
+                "note".into(),
+                "pi_research".into(),
+                "curiosity_web".into(),
+                "battle_recap".into(),
+                "stream_highlight".into(),
+                "viewer_profile".into(),
+                "visual_media".into(),
+                "thinker".into(),
+            ]),
+            exclude_titles: exclude_lore_titles.to_vec(),
+            allowed_visibilities: allowed_visibilities.iter().map(|s| (*s).to_string()).collect(),
+        };
+        let hits = match self.mem.retrieve_rag(emb, query, &opts).await {
+            Ok(h) => h,
+            Err(e) => {
+                self.error("rag", &e);
+                return (String::new(), 0, t0.elapsed().as_secs_f64() * 1000.0);
+            }
+        };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let block = crate::memory::rag_prompt_block(&hits, 1400);
+        (block, hits.len(), ms)
     }
 
     // ---------- pictures ----------
 
-    /// Whether the model behind her can look at pictures, or why not.
-    pub async fn sees(&self) -> Result<(), String> { self.speaker.sees().await }
+    /// Whether the vision model (or speaker fallback) can look at pictures, or why not.
+    pub async fn sees(&self) -> Result<(), String> {
+        match &self.vision {
+            Some(v) => v.sees().await,
+            None => self.speaker.sees().await,
+        }
+    }
+
+    /// Reads the latest decoded incoming Mumble call video frame if fresh within `max_age_s`.
+    pub(super) fn read_mumble_incoming_frame(max_age_s: f64) -> Option<(String, Arc<str>)> {
+        let meta_raw = std::fs::read_to_string("data/mumble/incoming.json").ok()?;
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw).ok()?;
+        let frame_wall = meta["wall"].as_f64()?;
+        if (wall() - frame_wall) > max_age_s {
+            return None;
+        }
+        let sender = meta["sender"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("caller")
+            .to_string();
+        let bytes = std::fs::read("data/mumble/incoming-latest.jpg").ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let data_url = format!("data:image/jpeg;base64,{}", crate::computer::encode_base64(&bytes));
+        Some((sender, Arc::from(data_url)))
+    }
+
+    /// Asks the dedicated vision model for a short factual description of attached pictures.
+    pub(super) async fn describe_pictures(&self, query: &str, pictures: &[Arc<str>], source_label: &str) -> Option<String> {
+        let vision = self.vision.as_ref()?;
+        let user_text = if query.trim().is_empty() {
+            format!("Image source: {source_label}. What is in view right now?")
+        } else {
+            format!("Image source: {source_label}. User said: \"{query}\". What is visible in the image?")
+        };
+        let msgs = vec![
+            Msg::system("You are Nova's eyes. Describe factually and vividly in 2 short sentences what is visible in the attached image(s), focusing on anything relevant to what the user just asked. Respect the stated image source and never confuse Nova's own 3D avatar stage with the user's screen or caller video. Output plain text only, no JSON, no roleplay."),
+            Msg { role: "user".into(), content: user_text, pictures: pictures.to_vec() },
+        ];
+        match vision.chat(msgs, false).await {
+            Ok(reply) => {
+                let text = reply.text.trim();
+                (!text.is_empty()).then(|| text.to_string())
+            }
+            Err(e) => {
+                self.error("vision", &e);
+                None
+            }
+        }
+    }
 
     /// Puts pictures aside for the chat message that follows, and returns their number.
     pub fn hold_pictures(&self, pictures: Vec<String>) -> u64 {

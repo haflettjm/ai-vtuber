@@ -5,6 +5,15 @@ description = "Nova on your desktop"
 license = "MIT"
 edition = "2021"
 publish = false
+default-run = "project-nova-desktop"
+
+[[bin]]
+name = "project-nova-desktop"
+path = "src/main.rs"
+
+[[bin]]
+name = "nova-studio-desktop"
+path = "src/bin/studio.rs"
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = [] }

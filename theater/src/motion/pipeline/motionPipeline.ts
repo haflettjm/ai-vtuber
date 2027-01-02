@@ -105,6 +105,8 @@ export class MotionPipeline {
   private currentTransitionT = 1.0;
   /** Freeze Quintic at t=0 until the new Layer-1 source actually sampled into actionPose. */
   private waitingForActionSample = false;
+  private waitingSampleElapsed = 0;
+  private currentTurnState: TurnState = 'idle';
 
   private sampledThisFrame = false;
   private footIkMix = 0;
@@ -325,12 +327,18 @@ export class MotionPipeline {
     this.idle.traits = { ...DEFAULT_MOTION_TRAITS };
     this.vrma.traits = { ...DEFAULT_MOTION_TRAITS };
     this.emage.traits = { allowLocomotion: true, thinkSway: false, glanceChance: 0.40 };
+    this.waitingForActionSample = false;
+    this.waitingSampleElapsed = 0;
+    if (this.activeSource === 'emage') {
+      this.setMotionSource('idle', SOURCE_FADE_DURATION);
+    }
   }
 
   /**
    * 对话交互状态机统一动作响应 (SSOT TurnState -> Motion Blending)
    */
   onTurnStateChange(state: TurnState, vrm?: VRM | null, preserveMotion = false): void {
+    this.currentTurnState = state;
     const targetVrm = vrm ?? this.boundVrm;
     switch (state) {
       case 'thinking': {
@@ -350,7 +358,7 @@ export class MotionPipeline {
             makeClipSeamless(clip, catalogItem.fadeDuration);
             motionAssetManager.setClip(motionId, clip);
             motionAssetManager.setClip(catalogItem.url, clip);
-            if (this.activeSource === 'idle' && this.idle.traits.thinkSway) {
+            if (this.currentTurnState === 'thinking' && this.activeSource === 'idle' && this.idle.traits.thinkSway) {
               const fadeDur = catalogItem.fadeDuration ?? 0.65;
               const mask = (catalogItem.mask as 'all' | 'upperBody') ?? 'all';
               void this.playMotion(targetVrm, clip, { ...catalogItem, fadeDuration: fadeDur, mask });
@@ -368,6 +376,9 @@ export class MotionPipeline {
         break;
       }
       case 'listening': {
+        if (preserveMotion && this.universalMotion.isPlaying()) {
+          break;
+        }
         const motionId = selectMotionFromGroup('listening');
         const catalogItem = MOTION_CATALOG[motionId];
         const listeningClip = motionAssetManager.getClip(motionId) ?? motionAssetManager.getClip(catalogItem.url);
@@ -380,7 +391,11 @@ export class MotionPipeline {
             makeClipSeamless(clip, catalogItem.fadeDuration);
             motionAssetManager.setClip(motionId, clip);
             motionAssetManager.setClip(catalogItem.url, clip);
-            void this.playMotion(targetVrm, clip, catalogItem);
+            if (this.currentTurnState === 'listening') {
+              const fadeDur = catalogItem.fadeDuration ?? 0.75;
+              const mask = catalogItem.mask ?? 'all';
+              void this.playMotion(targetVrm, clip, { ...catalogItem, fadeDuration: fadeDur, mask });
+            }
           }).catch((err) => {
             console.warn('[MotionPipeline] 异步预热倾听动作失败:', err);
           });
@@ -388,6 +403,8 @@ export class MotionPipeline {
         break;
       }
       case 'idle': {
+        this.waitingForActionSample = false;
+        this.waitingSampleElapsed = 0;
         if (this.vrma.isPlaying()) {
           this.vrma.stop();
         }
@@ -395,6 +412,9 @@ export class MotionPipeline {
           if (!preserveMotion) {
             this.universalMotion.stop(SOURCE_FADE_DURATION);
           }
+        }
+        if (!preserveMotion && this.activeSource !== 'idle') {
+          this.setMotionSource('idle', SOURCE_FADE_DURATION);
         }
         this.resetChatMotion();
         break;
@@ -451,6 +471,7 @@ export class MotionPipeline {
     this.crossfadeElapsed = 0;
     this.isCrossfading = true;
     this.waitingForActionSample = source !== 'idle';
+    this.waitingSampleElapsed = 0;
   }
 
   getActiveSource(): PipelineMotionSource {
@@ -691,6 +712,11 @@ export class MotionPipeline {
         this.waitingForActionSample = false;
         this.sampledThisFrame = true;
       } else {
+        if (this.activeSource === 'emage' && !this.emage.isPlaying() && this.waitingSampleElapsed > 0.35) {
+          this.waitingForActionSample = false;
+          this.waitingSampleElapsed = 0;
+          this.setMotionSource('idle', SOURCE_FADE_DURATION, lookAtOffsets);
+        }
         if (this.activeSource === 'idle') {
           this.actionPose.copyFrom(this.basePose);
         }
@@ -728,6 +754,12 @@ export class MotionPipeline {
 
     let t = 1.0;
     if (this.isCrossfading) {
+      if (this.waitingForActionSample) {
+        this.waitingSampleElapsed += delta;
+        if (this.waitingSampleElapsed > 0.35) {
+          this.waitingForActionSample = false;
+        }
+      }
       if (this.waitingForActionSample) {
         t = 0;
       } else {
@@ -783,9 +815,9 @@ export class MotionPipeline {
       this.lowerPose.copyFrom(targetLowerBase);
     }
 
-    // 步态绝对接管：当 BodyTurn 处于迈步状态或步态权重 > 0 时，下半身直接与 locomotionPose 融合
-    // 包含 LOWER_BODY_MASK 全部下肢以及 hips 骨盆旋转与位移，消除骨盆残留动作歪斜
-    if (this.locomotionWeight > 0.0001) {
+    // Full-body clips (custom dances, spins, squats) own lower-body tracks; do not let bodyTurn overwrite them.
+    const fullBodyClipPlaying = writer === 'clip' && this.activeMask === 'all';
+    if (this.locomotionWeight > 0.0001 && !fullBodyClipPlaying) {
       this.lowerPose.blendMasked(this.locomotionPose, this.locomotionWeight, LOWER_BODY_MASK);
     }
 

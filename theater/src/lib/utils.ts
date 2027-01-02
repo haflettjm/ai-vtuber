@@ -4,6 +4,7 @@ import { APP_CONFIG } from '@/config';
 import { isEmbed, isMobile, isTauri } from '@/lib/platform';
 import { isNova } from '@/nova/mode';
 import { embedSceneFromSearch } from '@/embed/registry';
+import { isShowSceneId } from '@/core/scene/showSets/ids';
 import { ONBOARDING_STORAGE_KEY, POSTFX_STORAGE_KEY, SCENE_THEME_KEY } from '@/lib/constants';
 import type { LineworkTheme } from '@/types/config';
 
@@ -101,7 +102,7 @@ export function resolveInitialSceneTheme(): LineworkTheme {
 
   try {
     const stored = localStorage.getItem(SCENE_THEME_KEY) as LineworkTheme | null;
-    if (stored === 'light' || stored === 'dark' || stored === 'transparent' || stored === 'beach3d' || stored === 'void') {
+    if (stored === 'light' || stored === 'dark' || stored === 'transparent' || stored === 'beach3d' || stored === 'bowroom' || stored === 'void' || isShowSceneId(stored)) {
       if (typeof document !== 'undefined' && stored === 'transparent') {
         document.documentElement.classList.add('scene-transparent');
       }

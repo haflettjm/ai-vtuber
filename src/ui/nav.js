@@ -8,6 +8,7 @@ export const views = [
 export const pages = [
   { id: 'memory', name: 'Memory', glyph: '❖', href: '/memory', about: 'Memory: what Nova knows and remembers' },
   { id: 'learning', name: 'Learning', glyph: '✎︎', href: '/learning', about: 'Learning: changes Nova suggests to herself' },
+  { id: 'debug', name: 'Debug', glyph: '⌬', href: '/debug', about: 'Debug: live metrics, traces, face and motion test bench' },
   { id: 'theater', name: 'Theater', glyph: '▷', href: '/theater/', away: true, about: 'Theater, in a new tab' },
 ];
 /** A view of the Studio too, but it stands apart at the end of the rail, with its name. */
