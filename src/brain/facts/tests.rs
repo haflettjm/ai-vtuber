@@ -53,7 +53,9 @@ async fn a_fact_says_who_told_it_and_whom_it_is_about() {
     s.say("mogg", "I build stages for concerts, I am nervous about the harbor show on Friday. I have a yellow canoe").await;
     s.say("Tarvik", "Ewan breeds geese, Ewan Montero").await;
     s.think().await;
-    assert_eq!(s.facts().await, [row("Ewan breeds geese", "Tarvik", false), row("mogg owns a yellow canoe", "mogg", true), row("mogg: they build stages for concerts", "mogg", true)]);
+    assert_eq!(s.facts().await, [row("Ewan breeds geese", "Tarvik", false), row("mogg is gay", "Tarvik", false), row("mogg owns a yellow canoe", "mogg", true), row("mogg: they build stages for concerts", "mogg", true)]);
+    let all_facts = s.mem.facts(30.0).await.unwrap();
+    assert_eq!(all_facts.iter().find(|f| f.text == "mogg is gay").unwrap().visibility, "sensitive");
     let who = s.mem.who().await.unwrap();
     assert!(who.iter().any(|w| w.name == "Ewan" && w.names[0].0 == "Ewan Montero" && w.accounts.is_empty()));
     let mogg = who.iter().find(|w| w.name == "mogg").unwrap();
@@ -76,7 +78,7 @@ async fn a_caller_with_the_owners_name_is_not_the_owner() {
 
 #[tokio::test]
 async fn two_callers_in_one_turn_and_her_own_promise() {
-    let turn = |speaker: &str, name: &str, text: &str| TurnRow { id: 1, session: "s".into(), wall: 0.0, speaker: speaker.into(), text: text.into(), interrupted: false, speaker_name: name.into(), channel: "mumble".into() };
+    let turn = |speaker: &str, name: &str, text: &str| TurnRow { id: 1, session: "s".into(), wall: 0.0, speaker: speaker.into(), text: text.into(), interrupted: false, speaker_name: name.into(), channel: "mumble".into(), visibility: "neutral".into() };
     let turns = [turn("user", "Al", "x"), turn("user", "Bo", "Al: I collect stamps. Bo: I juggle knives.")];
     let v = voices(&turns, "Host");
     let note = |text: &str, by: &str| FactNote { text: text.into(), said_by: by.into(), ..Default::default() };

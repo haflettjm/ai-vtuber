@@ -38,6 +38,8 @@ pub const AGENT: &str = "Agent harness";
 const OTHER: &str = "Other";
 /// The host of a model that runs inside this program.
 const HERE: &str = "this computer";
+/// TypeSafe Jev published input token price (USD per 1M input tokens; output tokens are free).
+pub const JEV_USD_PER_1M_INPUT: f64 = 0.042;
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 const BALANCE_EVERY: Duration = Duration::from_secs(60);
@@ -160,6 +162,45 @@ impl From<Book> for Vec<Row> {
     fn from(b: Book) -> Self { b.0.into_iter().map(|(key, totals)| Row { key, totals }).collect() }
 }
 
+fn is_jev(host: &str, model: &str) -> bool {
+    let h = host.split(':').next().unwrap_or(host);
+    h == "api.typesafe.ai" || h.ends_with(".typesafe.ai") || model.starts_with("jev-")
+}
+
+fn builtin_price(host: &str, model: &str) -> Option<Price> {
+    is_jev(host, model).then_some(Price {
+        input: JEV_USD_PER_1M_INPUT / 1_000_000.0,
+        output: 0.0,
+        cached: None,
+    })
+}
+
+fn jev_summary(totals: &Totals) -> Value {
+    let input = totals.input.sum;
+    let avg_input = (totals.input.n > 0).then(|| (input as f64 / totals.input.n as f64 * 10.0).round() / 10.0);
+    let effective_cost = (totals.cost.n > 0)
+        .then_some(totals.cost.sum)
+        .or_else(|| (totals.estimate.n > 0).then_some(totals.estimate.sum));
+    let cost_per_1k = (totals.calls > 0)
+        .then(|| effective_cost.map(|c| c * 1000.0 / totals.calls as f64))
+        .flatten();
+    json!({
+        "calls": totals.calls,
+        "failed": totals.failed,
+        "cancelled": totals.cancelled,
+        "unknown": totals.unknown,
+        "input_tokens": totals.input.value(),
+        "cached_tokens": totals.cached.value(),
+        "output_tokens": totals.output.value(),
+        "cost_usd": totals.cost.value(),
+        "estimate_usd": totals.estimate.value(),
+        "effective_cost_usd": effective_cost,
+        "rate_per_1m_input_usd": JEV_USD_PER_1M_INPUT,
+        "avg_input_tokens": avg_input,
+        "cost_per_1k_calls_usd": cost_per_1k,
+    })
+}
+
 impl Book {
     fn add(&mut self, o: &Self) {
         for (k, t) in &o.0 { self.0.entry(k.clone()).or_default().add(t); }
@@ -168,13 +209,21 @@ impl Book {
     /// The figures for one stretch of time: by model, by job, in total, and apart from those the
     /// models that bill by character or second.
     fn view(&self, since: Option<u64>) -> Value {
-        let (mut models, mut jobs, mut total) = (BTreeMap::<_, Totals>::new(), BTreeMap::<_, Totals>::new(), Totals::default());
+        let (mut models, mut jobs, mut total, mut jev) = (
+            BTreeMap::<_, Totals>::new(),
+            BTreeMap::<_, Totals>::new(),
+            Totals::default(),
+            Totals::default(),
+        );
         let mut speech = vec![];
         for (k, t) in &self.0 {
             if k.unit == "tokens" {
                 models.entry((&k.host, &k.model)).or_default().add(t);
                 jobs.entry(&k.job).or_default().add(t);
                 total.add(t);
+                if is_jev(&k.host, &k.model) {
+                    jev.add(t);
+                }
             } else {
                 speech.push(json!({
                     "host": k.host, "model": k.model, "job": k.job, "unit": k.unit, "calls": t.calls, "failed": t.failed,
@@ -191,6 +240,7 @@ impl Book {
             "models": models.iter().map(|((h, m), t)| named(t.tokens(), &[("host", *h), ("model", *m)])).collect::<Vec<_>>(),
             "jobs": jobs.iter().map(|(j, t)| named(t.tokens(), &[("job", *j)])).collect::<Vec<_>>(),
             "total": total.tokens(),
+            "jev": jev_summary(&jev),
             "speech": speech,
         })
     }
@@ -201,22 +251,39 @@ impl Book {
 struct Price { input: f64, output: f64, cached: Option<f64> }
 
 impl Price {
-    /// Finds the price of `model` in the answer to GET /models. `None` when a price is missing.
+    /// Finds the price of `model` in the answer to GET /models. Supports both flat `pricing`
+    /// and OpenScale schema-2.4 modality pricing arrays. `None` when a price is missing.
     fn from_models(list: &Value, model: &str) -> Option<Self> {
-        let pricing = &list["data"].as_array()?.iter().find(|m| m["id"] == model)?["pricing"];
-        let usd = |k: &str| {
-            let v = &pricing[k];
+        let entry = list["data"].as_array()?.iter().find(|m| m["id"] == model)?;
+        let parse_usd = |v: &Value| {
             v.as_f64().or_else(|| v.as_str()?.parse().ok()).filter(|n: &f64| n.is_finite() && *n >= 0.0)
         };
-        Some(Self { input: usd("prompt")?, output: usd("completion")?, cached: usd("input_cache_read") })
+        let pricing = &entry["pricing"];
+        if let (Some(input), Some(output)) = (parse_usd(&pricing["prompt"]), parse_usd(&pricing["completion"])) {
+            return Some(Self { input, output, cached: parse_usd(&pricing["input_cache_read"]) });
+        }
+        let find_mod_price = |modalities: &Value, kind: &str| -> Option<f64> {
+            let text_mod = modalities.as_array()?.iter().find(|m| m["type"] == "text")?;
+            let item = text_mod["pricing"].as_array()?.iter().find(|p| p["type"] == kind)?;
+            parse_usd(&item["cost_usd"])
+        };
+        let input = find_mod_price(&entry["input_modalities"], "prompt")?;
+        let cached = find_mod_price(&entry["input_modalities"], "cached_prompt");
+        let output = find_mod_price(&entry["output_modalities"], "completion")?;
+        Some(Self { input, output, cached })
     }
 
-    /// The cost in USD. `None` when the input or output is not known. Cached input without a price
-    /// of its own counts at the full price.
+    /// The cost in USD. `None` when the input is not known, or when output is billed and unknown.
+    /// Cached input without a price of its own counts at the full price.
     fn of(&self, f: &Figures) -> Option<f64> {
         let (input, cached) = (f.input?, f.cached.unwrap_or(0));
         let cached = cached.min(input);
-        Some((input - cached) as f64 * self.input + cached as f64 * self.cached.unwrap_or(self.input) + f.output? as f64 * self.output)
+        let out_cost = if self.output == 0.0 {
+            0.0
+        } else {
+            f.output? as f64 * self.output
+        };
+        Some((input - cached) as f64 * self.input + cached as f64 * self.cached.unwrap_or(self.input) + out_cost)
     }
 }
 
@@ -317,7 +384,11 @@ impl Meter {
         let mut s = self.state.lock().unwrap();
         if t.input.n > 0 {
             let name = price_name(&key.host, &key.model);
-            let price = [&s.fresh, &s.writing, &s.saved].into_iter().find_map(|b| b.prices.get(&name)).copied();
+            let price = [&s.fresh, &s.writing, &s.saved]
+                .into_iter()
+                .find_map(|b| b.prices.get(&name))
+                .copied()
+                .or_else(|| builtin_price(&key.host, &key.model));
             let used = Figures {
                 input: Some(t.input.sum), output: (t.output.n > 0).then_some(t.output.sum),
                 cached: (t.cached.n > 0).then_some(t.cached.sum), ..Default::default()
@@ -517,7 +588,7 @@ impl Figures {
         if input.unwrap_or(0) == 0 && output.unwrap_or(0) == 0 { return None; }
         Some(Self {
             input, cached, cache_write, output, reasoning: n(&outd["reasoning_tokens"]),
-            cost: u["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0),
+            cost: u["cost"].as_f64().or_else(|| u["cost_usd"].as_f64()).filter(|c| c.is_finite() && *c >= 0.0),
         })
     }
 }

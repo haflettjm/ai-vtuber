@@ -15,10 +15,21 @@ if (typeof SharedWorkerGlobalScope !== 'undefined' && self instanceof SharedWork
     const source = feed.source = new EventSource(url);
     source.onopen = () => tell({ t: 'open' });
     source.onerror = () => {
+      feed.stage = null;
       tell({ t: 'error' });
       if (source.readyState === 2) feed.retry = setTimeout(() => listen(url, feed), 3000);
     };
-    for (const type of ['message', 'meter']) source.addEventListener(type, e => tell({ t: type, data: e.data }));
+    for (const type of ['message', 'meter']) source.addEventListener(type, e => {
+      // An additional tab can join an already-open stream. Retain settings for its first
+      // frame without replaying speech, motions or other one-shot actions.
+      if (url === '/avatar/voice' && type === 'message' && e.data.includes('"stage"')) {
+        const update = JSON.parse(e.data);
+        if (update.t === 'stage' && update.set) {
+          feed.stage = update.snapshot ? update.set : { ...feed.stage, ...update.set };
+        }
+      }
+      tell({ t: type, data: e.data });
+    });
   };
   self.onconnect = ({ ports: [port] }) => {
     let url;
@@ -28,7 +39,13 @@ if (typeof SharedWorkerGlobalScope !== 'undefined' && self instanceof SharedWork
       let feed = feeds.get(url);
       if (!feed) { feeds.set(url, feed = { ports: new Set() }); listen(url, feed); }
       feed.ports.add(port);
-      if (feed.source.readyState === 1) port.postMessage({ t: 'open' });
+      if (feed.source.readyState === 1) {
+        port.postMessage({ t: 'open' });
+        if (feed.stage) port.postMessage({
+          t: 'message',
+          data: JSON.stringify({ t: 'stage', snapshot: true, set: feed.stage }),
+        });
+      }
     };
   };
 } else if (typeof SharedWorker !== 'undefined' && !window.EventSource.shared) {

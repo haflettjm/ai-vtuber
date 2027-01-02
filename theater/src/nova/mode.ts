@@ -7,7 +7,12 @@ export function isNova(): boolean {
 }
 /** True in the desktop app, where she stands on the desktop with nothing behind her. */
 export function isNovaDesktop(): boolean {
-  return isNova() && isTauri() && isEmbed();
+  if (!isNova() || !isTauri() || !isEmbed()) return false;
+  try {
+    return window.self === window.top;
+  } catch {
+    return false;
+  }
 }
 export const NOVA_MODEL = '/avatar/model.vrm';
 

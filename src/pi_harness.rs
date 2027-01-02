@@ -141,13 +141,16 @@ impl PiHarness {
                 }
             }
             if self.cfg.inherit_user_models {
-                let src = user_pi.join("models.json");
-                let dst = dir.join("models.json");
-                if src.is_file() && !dst.exists() {
-                    let _ = std::fs::copy(&src, &dst);
+                for file in ["models.json", "settings.json", "models-store.json"] {
+                    let src = user_pi.join(file);
+                    let dst = dir.join(file);
+                    if src.is_file() && !dst.exists() {
+                        let _ = std::fs::copy(&src, &dst);
+                    }
                 }
             }
         }
+        ensure_pi_models(&dir.join("models.json"))?;
         Ok(dir)
     }
 
@@ -217,6 +220,12 @@ impl PiHarness {
             .arg("--mode")
             .arg("rpc")
             .arg("--no-session")
+            .arg("--thinking")
+            .arg("off")
+            .arg("--no-context-files")
+            .arg("--no-mcp")
+            .arg("--tools")
+            .arg("web_search,fetch_content,get_search_content,source_check,nova_create_skill,nova_memory_lookup,nova_search_skill,nova_rag_search,nova_rag_ingest,nova_inspect_self_and_scene,nova_look_at_stage")
             .env("PI_OFFLINE", "1")
             .env("PI_CODING_AGENT_DIR", &agent_dir)
             .env("NOVA_UI_PORT", self.ui_port.to_string())
@@ -234,7 +243,13 @@ impl PiHarness {
         {
             cmd.arg("--extension").arg(web_ext);
         }
-        if let Some(m) = req.model.as_deref().filter(|s| !s.is_empty()) {
+        let chosen_model = req
+            .model
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(default_pi_model);
+        if let Some(m) = chosen_model.as_deref() {
             cmd.arg("--model").arg(m);
         }
 
@@ -246,10 +261,14 @@ impl PiHarness {
         let mut reader = BufReader::new(stdout);
 
         let req_id = format!("nova-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let guided_prompt = format!(
+            "Tool rule: For web lookups, call web_search first with concise queries (never call get_search_content before web_search), do at most 2 searches, and reply concisely in plain text.\n\nTask: {}",
+            req.prompt
+        );
         let prompt_cmd = json!({
             "id": req_id,
             "type": "prompt",
-            "message": req.prompt,
+            "message": guided_prompt,
         });
         let mut wire = serde_json::to_vec(&prompt_cmd)?;
         wire.push(b'\n');
@@ -400,24 +419,114 @@ impl Drop for BusyGuard {
     }
 }
 
+fn default_pi_model() -> Option<String> {
+    if std::env::var("OPENSCALE_API_KEY").ok().is_some_and(|v| !v.trim().is_empty()) {
+        return Some("openscale/deepseek/deepseek-v4.1-flash".into());
+    }
+    if std::env::var("OU_API_KEY").ok().is_some_and(|v| !v.trim().is_empty()) {
+        return Some("uncensored-api/glm-5.3-flash-uncensored".into());
+    }
+    None
+}
+
+fn ensure_pi_models(path: &PathBuf) -> Result<()> {
+    let mut root = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({ "providers": {} }));
+    if !root.is_object() {
+        root = json!({ "providers": {} });
+    }
+    let providers = root
+        .as_object_mut()
+        .unwrap()
+        .entry("providers")
+        .or_insert_with(|| json!({}));
+    if !providers.is_object() {
+        *providers = json!({});
+    }
+    let pmap = providers.as_object_mut().unwrap();
+    pmap.entry("openscale").or_insert_with(|| {
+        json!({
+            "name": "OpenScale",
+            "baseUrl": "https://api.openscale.so/v1",
+            "api": "openai-completions",
+            "apiKey": "OPENSCALE_API_KEY",
+            "models": [{
+                "id": "deepseek/deepseek-v4.1-flash",
+                "name": "DeepSeek V4.1 Flash",
+                "reasoning": false,
+                "input": ["text"],
+                "contextWindow": 128000,
+                "maxTokens": 4096,
+                "compat": { "maxTokensField": "max_tokens" }
+            }]
+        })
+    });
+    let ou = pmap.entry("uncensored-api").or_insert_with(|| {
+        json!({
+            "name": "OpenUncensored",
+            "baseUrl": "https://api.openuncensored.com/v1",
+            "api": "openai-completions",
+            "apiKey": "OU_API_KEY",
+            "models": []
+        })
+    });
+    if let Some(obj) = ou.as_object_mut() {
+        obj.entry("apiKey").or_insert_with(|| json!("OU_API_KEY"));
+        obj.entry("api").or_insert_with(|| json!("openai-completions"));
+        let models = obj.entry("models").or_insert_with(|| json!([]));
+        if let Some(arr) = models.as_array_mut() {
+            let has_flash = arr
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some("glm-5.3-flash-uncensored"));
+            if !has_flash {
+                arr.push(json!({
+                    "id": "glm-5.3-flash-uncensored",
+                    "name": "GLM 5.3 Flash Uncensored",
+                    "reasoning": false,
+                    "input": ["text"],
+                    "contextWindow": 128000,
+                    "maxTokens": 4096,
+                    "compat": { "maxTokensField": "max_tokens" }
+                }));
+            }
+        }
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&root)?)?;
+    Ok(())
+}
+
 /// Deterministic check for whether an owner utterance explicitly asks Nova to research online
 /// or author a new dynamic skill.
 pub fn wants_agent_task(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
-    [
-        "search the web",
-        "look that up",
-        "look up ",
-        "google ",
-        "check online",
-        "latest patch",
-        "make a skill",
-        "create a skill",
-        "learn a skill",
-        "new skill for",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    let mentions_pi = ["on pi ", "on pi.", "on pi,", "on pi?", "pi harness"]
+        .iter()
+        .any(|p| low.contains(p))
+        || low.ends_with("on pi");
+    mentions_pi
+        || [
+            "search the web",
+            "search up",
+            "search stuff",
+            "search for ",
+            "look that up",
+            "look up ",
+            "look into ",
+            "research ",
+            "google ",
+            "check online",
+            "find some news",
+            "browse ",
+            "latest patch",
+            "make a skill",
+            "create a skill",
+            "learn a skill",
+            "new skill for",
+        ]
+        .iter()
+        .any(|p| low.contains(p))
 }
 
 #[cfg(test)]

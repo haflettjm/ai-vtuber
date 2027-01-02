@@ -21,7 +21,7 @@ const WINDOW: usize = RATE * 2;
 /// Live windows overlap, so a short laugh is whole in one of them.
 const HOP: usize = RATE;
 /// Below this loudness nobody is making a sound.
-const QUIET: f32 = 0.004;
+const QUIET: f32 = 0.0016;
 /// Laughter that goes on is one reaction, not many.
 const SAME_REACTION: Duration = Duration::from_secs(5);
 /// A laugh this soon after her line is about her line.
@@ -43,11 +43,11 @@ pub struct ReactionConfig {
 
 impl Default for ReactionConfig {
     fn default() -> Self {
-        Self { enabled: true, model_path: "models/ced-tiny-audio-tagging.onnx".into(), min_score: 0.4 }
+        Self { enabled: true, model_path: "models/ced-tiny-audio-tagging.onnx".into(), min_score: 0.26 }
     }
 }
-/// AudioSet classes: laughter, giggle, snicker, belly laugh, chuckle (baby laughter left out).
-const LAUGH: [usize; 5] = [16, 18, 19, 20, 21];
+/// AudioSet classes: laughter, giggle/high laugh, snicker, belly laugh, chuckle.
+const LAUGH: [usize; 6] = [16, 17, 18, 19, 20, 21];
 /// Whoop, cheering, applause.
 const CHEER: [usize; 3] = [10, 66, 67];
 const SIGH: [usize; 1] = [26];
@@ -92,7 +92,7 @@ impl Tagger {
     }
 
     fn score_piece(&mut self, piece: &[f32]) -> Result<Scores> {
-        let mut input = piece.to_vec();
+        let mut input = normalize_piece(piece);
         input.resize(WINDOW, 0.0);
         let input = ndarray::Array2::from_shape_vec((1, input.len()), input)?;
         let outputs = self.session.run(ort::inputs![Tensor::from_array(input)?])?;
@@ -101,6 +101,26 @@ impl Tagger {
         let sum = |ids: &[usize]| ids.iter().map(|&i| p[i]).sum::<f32>().min(1.0);
         Ok(Scores { laugh: sum(&LAUGH), cheer: sum(&CHEER), sigh: sum(&SIGH) })
     }
+}
+
+/// Peak-normalizes quiet mic clips toward 0.65 (capped at 24x gain) so CED-tiny hears soft laughs.
+fn normalize_piece(piece: &[f32]) -> Vec<f32> {
+    if piece.is_empty() {
+        return Vec::new();
+    }
+    let mut sum_sq = 0.0f32;
+    let mut peak = 0.0f32;
+    for &x in piece {
+        sum_sq += x * x;
+        let a = x.abs();
+        if a > peak { peak = a; }
+    }
+    let rms = (sum_sq / piece.len() as f32).sqrt();
+    if rms >= 0.0012 && (0.003..0.65).contains(&peak) {
+        let gain = (0.65 / peak).min(24.0);
+        return piece.iter().map(|&x| (x * gain).clamp(-1.0, 1.0)).collect();
+    }
+    piece.to_vec()
 }
 
 /// The windows live input would be judged in; the last one reaches back so it is never a sliver.
@@ -150,8 +170,9 @@ impl Ears {
                 };
                 let who = clip.speaker.as_ref().map(|s| s.id.clone()).unwrap_or_default();
                 last.retain(|(_, _, at)| at.elapsed() < SAME_REACTION);
-                for (kind, strength) in [("laugh", scores.laugh), ("cheer", scores.cheer)] {
-                    if strength < cfg.min_score { continue; }
+                let sigh_min = (cfg.min_score + 0.08).min(0.45);
+                for (kind, strength, cutoff) in [("laugh", scores.laugh, cfg.min_score), ("cheer", scores.cheer, cfg.min_score), ("sigh", scores.sigh, sigh_min)] {
+                    if strength < cutoff { continue; }
                     if let Some(old) = last.iter_mut().find(|(k, w, _)| *k == kind && *w == who) {
                         old.2 = Instant::now();
                         continue;
@@ -215,10 +236,18 @@ impl Audience {
         room.stopped = heard.then_some(now);
     }
 
-    /// Someone spoke words. A laugh after that is no longer about her line.
+    /// Someone spoke words. A laugh shortly after that is no longer about her line, unless a laugh
+    /// at her line was already heard moments ago (for instance Whisper transcribing "haha").
     pub fn someone_talked(&self) {
+        let now = Instant::now();
         let mut room = self.0.lock().unwrap();
-        room.talked_over |= !room.speaking;
+        let just_laughed = room
+            .heard
+            .iter()
+            .any(|(f, at)| f.contains("laughed at your last line") && now >= *at && now.duration_since(*at) < Duration::from_secs_f32(2.5));
+        if !just_laughed {
+            room.talked_over |= !room.speaking;
+        }
     }
 
     /// Notes a reaction. True the first time a line of hers lands.
@@ -226,6 +255,7 @@ impl Audience {
         let did = match kind {
             "laugh" => "laughed",
             "cheer" => "cheered",
+            "sigh" => "sighed",
             _ => return false,
         };
         // Two people at once: one may have laughed while the other talked.
@@ -279,6 +309,18 @@ mod tests {
     fn missing_model_turns_it_off() {
         let cfg = ReactionConfig { model_path: "/nonexistent/model.onnx".into(), ..Default::default() };
         assert!(Ears::start(&cfg, Bus::new()).is_none());
+    }
+
+    #[test]
+    fn quiet_mic_piece_is_peak_normalized_without_clipping() {
+        let quiet: Vec<f32> = vec![0.02, -0.02, 0.01, -0.01];
+        let norm = normalize_piece(&quiet);
+        let peak = norm.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert!(peak > 0.45 && peak <= 0.66, "unexpected peak: {peak}");
+        let loud: Vec<f32> = vec![0.8, -0.8, 0.4, -0.4];
+        assert_eq!(normalize_piece(&loud), loud);
+        let silence: Vec<f32> = vec![0.0002; 16];
+        assert_eq!(normalize_piece(&silence), silence);
     }
 
     #[test]

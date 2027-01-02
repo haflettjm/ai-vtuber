@@ -74,42 +74,54 @@ impl Default for OperatorConfig {
     }
 }
 
+/// One candidate move stocked by the Long-Term Brain for Jev to select from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CandidateOption {
+    /// Short snake_case slug sent as a Choice option key.
+    pub slug: String,
+    /// Brief plain-English description of what this move means.
+    pub meaning: String,
+}
+
 /// What the operator knows about the moment. It is sent to Jev as JSON, so the field names are part
 /// of the questions in [`Operator::build_request_body`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct OperatorState {
     pub nova_currently_speaking: bool,
     /// The line she is saying now; empty when she is silent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nova_current_line: String,
     /// The last exchanges, oldest first. Only the last three are sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_exchange: Vec<String>,
     /// The whole turn so far.
     pub user_utterance: String,
     /// None: she has not spoken yet.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds_since_nova_spoke: Option<f64>,
     /// Scene and mode from the situation probe, such as "direct_chat".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub situation: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub speaker_name: String,
     /// "owner", "friend", "guest" or "chat_viewer".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub speaker_role: String,
     /// "mic", "typed", "mumble", "discord" or "stream_chat".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub channel: String,
     /// The newest line alone; `user_utterance` can also hold earlier parts of the same turn.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub newest_line: String,
     /// The others in the call, when the call server tells.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<String>,
     /// Whom her last line was for; empty when it was for nobody in particular.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nova_spoke_to: String,
     /// What she last said, whoever it was for.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nova_last_line: String,
     /// Someone other than this speaker has talked since she last spoke.
     #[serde(default)]
@@ -120,6 +132,15 @@ pub struct OperatorState {
     /// An earlier line of this same turn was meant for her.
     #[serde(default)]
     pub turn_for_nova: bool,
+    /// Nova's active sticky stance (e.g. "chill_banter", "locked_in_game").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nova_stance: String,
+    /// Top unconsumed realization from her Long-Term Brain, omitted when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pending_drip: String,
+    /// Up to 4 candidate moves pre-stocked by her Long-Term Brain, omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_moves: Vec<CandidateOption>,
 }
 
 /// How sure the judge is of each answer, 0 (no) to 1 (yes).
@@ -135,6 +156,18 @@ pub struct OperatorScores {
     pub user_wants_floor: f64,
     /// The interruption is a short reaction to what she is saying.
     pub same_topic_interjection: f64,
+    /// The speaker claims that they themselves are currently under 18 years old.
+    #[serde(default)]
+    pub claims_minor: f64,
+    /// The utterance refers to something visual on screen, camera, or in-game UI.
+    #[serde(default)]
+    pub needs_visual_look: f64,
+    /// The utterance asks Nova to research online, use Pi, or carry out a pending research task.
+    #[serde(default)]
+    pub needs_pi_task: f64,
+    /// The pending Long-Term Brain drip still fits the active topic.
+    #[serde(default)]
+    pub drip_still_fits: f64,
 }
 
 /// What to do with a line that came while she was silent.
@@ -183,6 +216,9 @@ pub struct OperatorDecision {
     pub latency_ms: f64,
     /// Why the local rules stepped in. None when they were the plan or Jev answered.
     pub fallback_reason: Option<String>,
+    /// Shared commitment slug chosen from `candidate_moves` or default posture moves.
+    #[serde(default)]
+    pub committed_move: String,
 }
 
 /// Turns scores into an action for a line that came while she was silent.
@@ -327,12 +363,77 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         0.15
     };
 
+    let low_utter = state.user_utterance.to_ascii_lowercase();
+    let needs_visual_look = if [
+        "look at", "check this", "check out", "see this", "on screen", "my screen",
+        "webcam", "camera", "outfit", "wearing", "cards", "my hand", "poker", "hud",
+        "screenshot", "what do i look", "how do i look", "what does this", "this pic",
+    ]
+    .iter()
+    .any(|p| low_utter.contains(p))
+    {
+        0.82
+    } else {
+        0.10
+    };
+
+    let needs_pi_task = if crate::pi_harness::wants_agent_task(&state.user_utterance) { 0.90 } else { 0.0 };
+
+    let drip_still_fits = if state.pending_drip.trim().is_empty() {
+        0.0
+    } else {
+        let drip_low = state.pending_drip.to_ascii_lowercase();
+        let utter_words: std::collections::HashSet<&str> = low_utter
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 4)
+            .collect();
+        let overlap = drip_low
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 4 && utter_words.contains(w))
+            .count();
+        if overlap >= 1 { 0.72 } else { 0.25 }
+    };
+
     OperatorScores {
         turn_complete,
         addressed_to_nova,
         comedic_opening,
         user_wants_floor,
         same_topic_interjection,
+        claims_minor: if crate::age::says_minor(&state.user_utterance) { 1.0 } else { 0.0 },
+        needs_visual_look,
+        needs_pi_task,
+        drip_still_fits,
+    }
+}
+
+fn local_commit(state: &OperatorState) -> String {
+    let valid: Vec<&CandidateOption> = state
+        .candidate_moves
+        .iter()
+        .filter(|c| !c.slug.trim().is_empty() && !c.meaning.trim().is_empty())
+        .collect();
+    if valid.len() >= 2 {
+        return valid[0].slug.trim().to_string();
+    }
+    let low = state.user_utterance.to_ascii_lowercase();
+    if ["fold", "call", "raise", "all in", "peek", "push", "rotate", "ult", "boss", "win"]
+        .iter()
+        .any(|w| low.contains(w))
+    {
+        "play_focused".into()
+    } else if ["outfit", "fit", "cute", "pose", "dance", "emote", "spin", "hot"]
+        .iter()
+        .any(|w| low.contains(w))
+    {
+        "emote_show_off".into()
+    } else if ["sad", "stressed", "rough day", "sorry", "hurt", "miss you"]
+        .iter()
+        .any(|w| low.contains(w))
+    {
+        "warm_personal".into()
+    } else {
+        "banter_riff".into()
     }
 }
 
@@ -347,25 +448,36 @@ pub struct Operator {
 struct SystemOneResp {
     model: Option<String>,
     #[serde(default)]
-    answers: HashMap<String, NoulAnswer>,
+    answers: HashMap<String, SystemOneAnswer>,
     usage: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
-// "noul" is the service's word for a yes or no answer with a probability.
-struct NoulAnswer {
+// Supports both Noul (probability 0..1) and Choice (selected option + confidence).
+struct SystemOneAnswer {
     noul: Option<f64>,
+    choice: Option<String>,
+    #[allow(dead_code)]
+    confidence: Option<f64>,
 }
 
 impl Operator {
     /// Reads the key from the environment or `.env`, unless the backend is "local".
+    /// Falls back symmetrically between `TYPESAFE_API_KEY` and `JEV_API_KEY`.
     pub fn from_config(cfg: OperatorConfig) -> Self {
-        let api_key = if cfg.backend != "local" && !cfg.api_key_env.trim().is_empty() {
-            crate::config::env_var(&cfg.api_key_env)
+        let key_env = cfg.api_key_env.trim();
+        let api_key = if cfg.backend != "local" && !key_env.is_empty() {
+            crate::config::env_var(key_env).or_else(|| match key_env {
+                "TYPESAFE_API_KEY" => crate::config::env_var("JEV_API_KEY"),
+                "JEV_API_KEY" => crate::config::env_var("TYPESAFE_API_KEY"),
+                _ => None,
+            })
         } else {
             None
         };
         let http = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
             .timeout(Duration::from_millis(cfg.timeout_ms.max(1) + 50))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -384,56 +496,112 @@ impl Operator {
             recent = recent[recent.len() - 3..].to_vec();
         }
         let minimal = OperatorState { recent_exchange: recent, ..state.clone() };
+        let valid_moves: Vec<&CandidateOption> = state
+            .candidate_moves
+            .iter()
+            .filter(|c| !c.slug.trim().is_empty() && !c.meaning.trim().is_empty())
+            .take(4)
+            .collect();
+        let mut choice_criteria = serde_json::Map::new();
+        if valid_moves.len() >= 2 {
+            for c in valid_moves {
+                choice_criteria.insert(c.slug.trim().to_string(), json!(c.meaning.trim()));
+            }
+        } else {
+            choice_criteria.insert("banter_riff".into(), json!("Playful banter, teasing, jokes, or casual hanging out."));
+            choice_criteria.insert("play_focused".into(), json!("Locked in on a game decision, strategy, callout, or concrete task."));
+            choice_criteria.insert("emote_show_off".into(), json!("React physically with a pose, emote, dance, or showing off her look."));
+            choice_criteria.insert("warm_personal".into(), json!("Genuine warmth, listening, curiosity, or emotional support."));
+        }
+        let mut questions = serde_json::Map::new();
+        questions.insert("turn_complete".into(), json!({
+            "type": "noul",
+            "instructions": "Has the speaker in `user_utterance` finished expressing a complete thought or question?",
+            "criteria": {
+                "true": "The speaker completed a statement, question or reaction.",
+                "false": "The speaker stopped mid-clause, trailed off after a conjunction or filler word, or is still mid-sentence."
+            }
+        }));
+        questions.insert("addressed_to_nova".into(), json!({
+            "type": "noul",
+            "instructions": "Is `user_utterance` directed at Nova rather than at friends on voice/video call, teammates, or read aloud? Check `situation`, `speaker_role`, `channel`, and `people` (the others in the call).",
+            "criteria": {
+                "true": "The speaker names Nova, is in `direct_chat` with Nova as owner, or directly continues an active back-and-forth with Nova (check `seconds_since_nova_spoke`, `nova_spoke_to`, `others_since` and `recent_exchange`).",
+                "false": "The speaker is talking to friends in voice/video chat (Mumble/Discord), making game callouts, muttering to themselves, or a `stream_chat` viewer talking to chat generally."
+            }
+        }));
+        questions.insert("comedic_opening".into(), json!({
+            "type": "noul",
+            "instructions": "Even if `user_utterance` is NOT directed at Nova, is this a clear, natural comedic opening where a brief, punchy one-line quip or roast from Nova would genuinely land?",
+            "criteria": {
+                "true": "A funny blunder, roastable brag, absurd statement, or awkward moment where one quick joke lands.",
+                "false": "Routine side-talk, callouts, logistics, mumbles, or serious chat where jumping in uninvited would be annoying."
+            }
+        }));
+        questions.insert("user_wants_floor".into(), json!({
+            "type": "noul",
+            "instructions": "Does the speaker in `user_utterance` want Nova to stop talking and let them speak?",
+            "criteria": {
+                "true": "The speaker asks a new question, disagrees, corrects Nova, or asks Nova to wait or stop.",
+                "false": "The speaker gives a brief listener reaction such as yeah, uh-huh, nice, or laughs while Nova finishes `nova_current_line`."
+            }
+        }));
+        questions.insert("same_topic_interjection".into(), json!({
+            "type": "noul",
+            "instructions": "If the speaker interrupted Nova, is `user_utterance` a brief reaction, laugh, or banter quip on `nova_current_line` rather than telling Nova to stop or changing topics?",
+            "criteria": {
+                "true": "Brief same-topic banter, laugh, or quip where Nova should react and then finish her cut-off thought.",
+                "false": "Explicit stop, correction, or topic change where Nova should drop her previous line."
+            }
+        }));
+        questions.insert("claims_minor".into(), json!({
+            "type": "noul",
+            "instructions": "Does the speaker in `user_utterance` state that they themselves are currently under 18 years old (for example naming their own minor age, being underage, or being a middle-school or high-school student)?",
+            "criteria": {
+                "true": "The speaker says or clearly implies they themselves are a minor under 18.",
+                "false": "No personal minor age claim: ordinary numbers, game levels or scores, durations, talking about someone else, or adult talk."
+            }
+        }));
+        questions.insert("needs_visual_look".into(), json!({
+            "type": "noul",
+            "instructions": "Does `user_utterance` ask Nova to look at something visual or depend on seeing the screen, camera, game state, cards, outfit, or UI right now?",
+            "criteria": {
+                "true": "Phrases like look at this, check this out, what is on screen, what cards do I have, how do I look, or referencing a visual thing right in front of them.",
+                "false": "Purely conversational talk that can be answered from words and memory without seeing a fresh image."
+            }
+        }));
+        questions.insert("needs_pi_task".into(), json!({
+            "type": "noul",
+            "instructions": "Does `user_utterance` ask or expect Nova to look something up online, research games/news/topics, use her Pi search or skill harness, or carry out a research task from `recent_exchange` (including follow-ups like 'figure out the stuff I told you' or 'you pick, just do it')?",
+            "criteria": {
+                "true": "Requests to research, search, browse, find games/news/topics online, use Pi or her search harness, create/update a skill, or 'just do it' referring to a research request in `recent_exchange`.",
+                "false": "Normal conversation, opinions, banter, or stage/emote talk that needs no web search or skill creation."
+            }
+        }));
+        if !state.pending_drip.trim().is_empty() {
+            questions.insert("drip_still_fits".into(), json!({
+                "type": "noul",
+                "instructions": "Does `pending_drip` still connect naturally to `user_utterance` and `recent_exchange` right now?",
+                "criteria": {
+                    "true": "The conversation is still on that topic or a closely linked thread where bringing up `pending_drip` feels natural.",
+                    "false": "The room moved on to a different topic, so dropping `pending_drip` into this reply would feel late or awkward."
+                }
+            }));
+        }
+        questions.insert("turn_commitment".into(), json!({
+            "type": "choice",
+            "instructions": "Which single posture or move should Nova commit both her voice and her actions to for `user_utterance`, given `nova_stance` and `recent_exchange`?",
+            "criteria": choice_criteria
+        }));
         json!({
             "model": self.cfg.model,
             "state": minimal,
-            "questions": {
-                "turn_complete": {
-                    "type": "noul",
-                    "instructions": "Has the speaker in `user_utterance` finished expressing a complete thought or question?",
-                    "criteria": {
-                        "true": "The speaker completed a statement, question or reaction.",
-                        "false": "The speaker stopped mid-clause, trailed off after a conjunction or filler word, or is still mid-sentence."
-                    }
-                },
-                "addressed_to_nova": {
-                    "type": "noul",
-                    "instructions": "Is `user_utterance` directed at Nova rather than at friends on voice/video call, teammates, or read aloud? Check `situation`, `speaker_role`, `channel`, and `people` (the others in the call).",
-                    "criteria": {
-                        "true": "The speaker names Nova, is in `direct_chat` with Nova as owner, or directly continues an active back-and-forth with Nova (check `seconds_since_nova_spoke`, `nova_spoke_to`, `others_since` and `recent_exchange`).",
-                        "false": "The speaker is talking to friends in voice/video chat (Mumble/Discord), making game callouts, muttering to themselves, or a `stream_chat` viewer talking to chat generally."
-                    }
-                },
-                "comedic_opening": {
-                    "type": "noul",
-                    "instructions": "Even if `user_utterance` is NOT directed at Nova, is this a clear, natural comedic opening where a brief, punchy one-line quip or roast from Nova would genuinely land?",
-                    "criteria": {
-                        "true": "A funny blunder, roastable brag, absurd statement, or awkward moment where one quick joke lands.",
-                        "false": "Routine side-talk, callouts, logistics, mumbles, or serious chat where jumping in uninvited would be annoying."
-                    }
-                },
-                "user_wants_floor": {
-                    "type": "noul",
-                    "instructions": "Does the speaker in `user_utterance` want Nova to stop talking and let them speak?",
-                    "criteria": {
-                        "true": "The speaker asks a new question, disagrees, corrects Nova, or asks Nova to wait or stop.",
-                        "false": "The speaker gives a brief listener reaction such as yeah, uh-huh, nice, or laughs while Nova finishes `nova_current_line`."
-                    }
-                },
-                "same_topic_interjection": {
-                    "type": "noul",
-                    "instructions": "If the speaker interrupted Nova, is `user_utterance` a brief reaction, laugh, or banter quip on `nova_current_line` rather than telling Nova to stop or changing topics?",
-                    "criteria": {
-                        "true": "Brief same-topic banter, laugh, or quip where Nova should react and then finish her cut-off thought.",
-                        "false": "Explicit stop, correction, or topic change where Nova should drop her previous line."
-                    }
-                }
-            }
+            "questions": questions
         })
     }
 
-    // Fails when one of the three main answers is missing; the two about jokes count as 0 then.
-    async fn call_jev(&self, state: &OperatorState, key: &str) -> Result<(OperatorScores, String, Option<Value>)> {
+    // Fails when one of the three main answers is missing; optional questions default cleanly.
+    async fn call_jev(&self, state: &OperatorState, key: &str) -> Result<(OperatorScores, String, String, Option<Value>)> {
         let url = format!("{}/v1/systemone", self.cfg.base_url.trim_end_matches('/'));
         let body = self.build_request_body(state);
         let call = usage::Call::tokens(&self.cfg.base_url, &self.cfg.model).job(usage::TURNS);
@@ -452,15 +620,26 @@ impl Operator {
                 .and_then(|a| a.noul)
                 .ok_or_else(|| anyhow!("missing noul answer for {k}"))
         };
+        let det_minor = if crate::age::says_minor(&state.user_utterance) { 1.0 } else { 0.0 };
         let scores = OperatorScores {
             turn_complete: get("turn_complete")?,
             addressed_to_nova: get("addressed_to_nova")?,
             comedic_opening: parsed.answers.get("comedic_opening").and_then(|a| a.noul).unwrap_or(0.0),
             user_wants_floor: get("user_wants_floor")?,
             same_topic_interjection: parsed.answers.get("same_topic_interjection").and_then(|a| a.noul).unwrap_or(0.0),
+            claims_minor: parsed.answers.get("claims_minor").and_then(|a| a.noul).unwrap_or(0.0).max(det_minor),
+            needs_visual_look: parsed.answers.get("needs_visual_look").and_then(|a| a.noul).unwrap_or(0.0),
+            needs_pi_task: parsed.answers.get("needs_pi_task").and_then(|a| a.noul).unwrap_or(0.0),
+            drip_still_fits: parsed.answers.get("drip_still_fits").and_then(|a| a.noul).unwrap_or(0.0),
         };
+        let committed_move = parsed
+            .answers
+            .get("turn_commitment")
+            .and_then(|a| a.choice.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| local_commit(state));
         let model = parsed.model.unwrap_or_else(|| self.cfg.model.clone());
-        Ok((scores, model, parsed.usage))
+        Ok((scores, committed_move, model, parsed.usage))
     }
 
     /// Judges one line and publishes OPERATOR_DECISION. Never fails: when Jev does not answer in
@@ -469,19 +648,19 @@ impl Operator {
     pub async fn evaluate(&self, state: &OperatorState, bus: &Bus) -> OperatorDecision {
         let start = Instant::now();
         let wants_jev = self.cfg.backend == "jev" || (self.cfg.backend == "auto" && self.api_key.is_some());
-        let (source, model, usage, scores, fallback_reason) = if wants_jev {
+        let (source, model, usage, scores, committed_move, fallback_reason) = if wants_jev {
             if let Some(key) = &self.api_key {
                 let deadline = Duration::from_millis(self.cfg.timeout_ms.max(1));
                 match tokio::time::timeout(deadline, self.call_jev(state, key)).await {
-                    Ok(Ok((sc, model, usage))) => ("jev", model, usage, sc, None),
-                    Ok(Err(e)) => ("local", "local".into(), None, local_evaluate(state), Some(format!("{e:#}"))),
-                    Err(_) => ("local", "local".into(), None, local_evaluate(state), Some("timeout".into())),
+                    Ok(Ok((sc, commit, model, usage))) => ("jev", model, usage, sc, commit, None),
+                    Ok(Err(e)) => ("local", "local".into(), None, local_evaluate(state), local_commit(state), Some(format!("{e:#}"))),
+                    Err(_) => ("local", "local".into(), None, local_evaluate(state), local_commit(state), Some("timeout".into())),
                 }
             } else {
-                ("local", "local".into(), None, local_evaluate(state), Some("missing api key".into()))
+                ("local", "local".into(), None, local_evaluate(state), local_commit(state), Some("missing api key".into()))
             }
         } else {
-            ("local", "local".into(), None, local_evaluate(state), None)
+            ("local", "local".into(), None, local_evaluate(state), local_commit(state), None)
         };
 
         let mut turn_action = decide_turn(&self.cfg, scores);
@@ -503,6 +682,7 @@ impl Operator {
                 "model": model,
                 "usage": usage,
                 "scores": scores,
+                "committed_move": committed_move,
                 "action": action_label,
                 "latency_ms": latency_ms,
                 "fallback_reason": fallback_reason,
@@ -518,6 +698,7 @@ impl Operator {
             overlap_action,
             latency_ms,
             fallback_reason,
+            committed_move,
         }
     }
 }
@@ -594,41 +775,41 @@ mod tests {
 
         // Turn table
         assert_eq!(
-            decide_turn(&cfg, OperatorScores { turn_complete: 0.9, addressed_to_nova: 0.2, comedic_opening: 0.2, user_wants_floor: 0.1, same_topic_interjection: 0.0 }),
+            decide_turn(&cfg, OperatorScores { turn_complete: 0.9, addressed_to_nova: 0.2, comedic_opening: 0.2, user_wants_floor: 0.1, same_topic_interjection: 0.0, claims_minor: 0.0, needs_visual_look: 0.0, needs_pi_task: 0.0, drip_still_fits: 0.0 }),
             TurnAction::Ignore("not_addressed")
         );
         assert_eq!(
-            decide_turn(&cfg, OperatorScores { turn_complete: 0.9, addressed_to_nova: 0.2, comedic_opening: 0.80, user_wants_floor: 0.1, same_topic_interjection: 0.0 }),
+            decide_turn(&cfg, OperatorScores { turn_complete: 0.9, addressed_to_nova: 0.2, comedic_opening: 0.80, user_wants_floor: 0.1, same_topic_interjection: 0.0, claims_minor: 0.0, needs_visual_look: 0.0, needs_pi_task: 0.0, drip_still_fits: 0.0 }),
             TurnAction::ChimeIn
         );
         assert_eq!(
-            decide_turn(&cfg, OperatorScores { turn_complete: 0.70, addressed_to_nova: 0.30, comedic_opening: 0.0, user_wants_floor: 0.1, same_topic_interjection: 0.0 }),
+            decide_turn(&cfg, OperatorScores { turn_complete: 0.70, addressed_to_nova: 0.30, comedic_opening: 0.0, user_wants_floor: 0.1, same_topic_interjection: 0.0, claims_minor: 0.0, needs_visual_look: 0.0, needs_pi_task: 0.0, drip_still_fits: 0.0 }),
             TurnAction::ReplyNow
         );
         assert_eq!(
-            decide_turn(&cfg, OperatorScores { turn_complete: 0.30, addressed_to_nova: 0.85, comedic_opening: 0.0, user_wants_floor: 0.1, same_topic_interjection: 0.0 }),
+            decide_turn(&cfg, OperatorScores { turn_complete: 0.30, addressed_to_nova: 0.85, comedic_opening: 0.0, user_wants_floor: 0.1, same_topic_interjection: 0.0, claims_minor: 0.0, needs_visual_look: 0.0, needs_pi_task: 0.0, drip_still_fits: 0.0 }),
             TurnAction::WaitMore(cfg.hold_extra_ms)
         );
         assert_eq!(
-            decide_turn(&cfg, OperatorScores { turn_complete: 0.50, addressed_to_nova: 0.85, comedic_opening: 0.0, user_wants_floor: 0.1, same_topic_interjection: 0.0 }),
+            decide_turn(&cfg, OperatorScores { turn_complete: 0.50, addressed_to_nova: 0.85, comedic_opening: 0.0, user_wants_floor: 0.1, same_topic_interjection: 0.0, claims_minor: 0.0, needs_visual_look: 0.0, needs_pi_task: 0.0, drip_still_fits: 0.0 }),
             TurnAction::DefaultGap
         );
 
         // Overlap table (low addressed never cancels by itself)
         assert_eq!(
-            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.70, same_topic_interjection: 0.20 }),
+            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.70, same_topic_interjection: 0.20, claims_minor: 0.0, needs_visual_look: 0.0, needs_pi_task: 0.0, drip_still_fits: 0.0 }),
             OverlapAction::CancelAndYield
         );
         assert_eq!(
-            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.70, same_topic_interjection: 0.60 }),
+            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.70, same_topic_interjection: 0.60, claims_minor: 0.0, needs_visual_look: 0.0, needs_pi_task: 0.0, drip_still_fits: 0.0 }),
             OverlapAction::InterjectAndResume
         );
         assert_eq!(
-            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.35, same_topic_interjection: 0.0 }),
+            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.35, same_topic_interjection: 0.0, claims_minor: 0.0, needs_visual_look: 0.0, needs_pi_task: 0.0, drip_still_fits: 0.0 }),
             OverlapAction::UnduckAndContinue
         );
         assert_eq!(
-            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.50, same_topic_interjection: 0.0 }),
+            decide_overlap(&cfg, OperatorScores { turn_complete: 0.5, addressed_to_nova: 0.05, comedic_opening: 0.0, user_wants_floor: 0.50, same_topic_interjection: 0.0, claims_minor: 0.0, needs_visual_look: 0.0, needs_pi_task: 0.0, drip_still_fits: 0.0 }),
             OverlapAction::FallbackLexical
         );
     }
@@ -745,6 +926,9 @@ mod tests {
         assert_eq!(body["questions"]["comedic_opening"]["type"], "noul");
         assert_eq!(body["questions"]["user_wants_floor"]["type"], "noul");
         assert_eq!(body["questions"]["same_topic_interjection"]["type"], "noul");
+        assert_eq!(body["questions"]["needs_visual_look"]["type"], "noul");
+        assert_eq!(body["questions"]["turn_commitment"]["type"], "choice");
+        assert!(body["questions"].get("drip_still_fits").is_none());
 
         let ev = rx.recv().await.unwrap();
         assert_eq!(ev.kind, OPERATOR_DECISION);
@@ -752,6 +936,31 @@ mod tests {
         assert_eq!(ev.data["model"], "jev-1.14.0");
         assert_eq!(ev.data["usage"]["input_tokens"], 42);
         assert!(!ev.data.to_string().contains("secret-test-key"));
+    }
+
+    #[test]
+    fn batched_request_includes_drip_check_and_custom_candidate_moves_only_when_set() {
+        let op = Operator::from_config(OperatorConfig { backend: "local".into(), ..Default::default() });
+        let base = st("check this out on screen", false);
+        let b0 = op.build_request_body(&base);
+        assert!(b0["questions"].get("drip_still_fits").is_none());
+        assert!(b0["state"].get("pending_drip").is_none());
+        assert!(b0["questions"]["turn_commitment"]["criteria"]["banter_riff"].is_string());
+
+        let mut rich = base.clone();
+        rich.nova_stance = "locked_in_game".into();
+        rich.pending_drip = "Dia bluffed the river earlier".into();
+        rich.candidate_moves = vec![
+            CandidateOption { slug: "call_bluff".into(), meaning: "Call the bet and tease Dia".into() },
+            CandidateOption { slug: "fold_safe".into(), meaning: "Fold and protect chips".into() },
+        ];
+        let b1 = op.build_request_body(&rich);
+        assert_eq!(b1["questions"]["drip_still_fits"]["type"], "noul");
+        assert!(b1["questions"]["turn_commitment"]["criteria"]["call_bluff"].is_string());
+        assert!(b1["questions"]["turn_commitment"]["criteria"]["fold_safe"].is_string());
+        assert!(b1["questions"]["turn_commitment"]["criteria"].get("banter_riff").is_none());
+        assert!(local_evaluate(&base).needs_visual_look >= 0.70);
+        assert_eq!(local_commit(&rich), "call_bluff");
     }
 
     #[tokio::test]
@@ -780,5 +989,131 @@ mod tests {
         assert_eq!(dec.fallback_reason.as_deref(), Some("timeout"));
         assert_eq!(dec.turn_action, TurnAction::WaitMore(650));
         assert!(elapsed < Duration::from_millis(300), "took {elapsed:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "calls live TypeSafe Jev API via TYPESAFE_API_KEY"]
+    async fn live_jev_operator_probe() {
+        let cfg = OperatorConfig {
+            backend: "jev".into(),
+            timeout_ms: 5000,
+            ..Default::default()
+        };
+        let op = Operator::from_config(cfg);
+        assert!(op.api_key.is_some(), "TYPESAFE_API_KEY or JEV_API_KEY must be set in env or .env");
+        let bus = Bus::new();
+
+        let cases = [
+            (
+                "1_direct_complete_question",
+                OperatorState {
+                    nova_currently_speaking: false,
+                    recent_exchange: vec!["Host: hey Nova".into(), "Nova: yo, what's up?".into()],
+                    user_utterance: "Nova, what game should we play tonight?".into(),
+                    seconds_since_nova_spoke: Some(4.0),
+                    situation: "direct_chat".into(),
+                    speaker_name: "Host".into(),
+                    speaker_role: "owner".into(),
+                    channel: "mic".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "2_incomplete_trailing",
+                OperatorState {
+                    nova_currently_speaking: false,
+                    recent_exchange: vec!["Host: hey Nova".into(), "Nova: yo, what's up?".into()],
+                    user_utterance: "Nova I was thinking maybe we could".into(),
+                    seconds_since_nova_spoke: Some(4.0),
+                    situation: "direct_chat".into(),
+                    speaker_name: "Host".into(),
+                    speaker_role: "owner".into(),
+                    channel: "mic".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "3_group_side_talk",
+                OperatorState {
+                    nova_currently_speaking: false,
+                    recent_exchange: vec!["Alex: ready to queue?".into(), "Ben: almost".into()],
+                    user_utterance: "Ben, did you lock the front door?".into(),
+                    seconds_since_nova_spoke: Some(45.0),
+                    situation: "voice_call (Mumble)".into(),
+                    speaker_name: "Alex".into(),
+                    speaker_role: "friend".into(),
+                    channel: "mumble".into(),
+                    people: vec!["Alex".into(), "Ben".into(), "Nova".into()],
+                    others_since: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "4_group_comedic_blunder",
+                OperatorState {
+                    nova_currently_speaking: false,
+                    recent_exchange: vec!["Alex: watch me clear this room".into()],
+                    user_utterance: "I just died to the tutorial chicken, no way!".into(),
+                    seconds_since_nova_spoke: Some(45.0),
+                    situation: "voice_call (Mumble)".into(),
+                    speaker_name: "Alex".into(),
+                    speaker_role: "friend".into(),
+                    channel: "mumble".into(),
+                    people: vec!["Alex".into(), "Ben".into(), "Nova".into()],
+                    others_since: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "5_listener_backchannel",
+                OperatorState {
+                    nova_currently_speaking: true,
+                    nova_current_line: "So the trick with that boss is to dodge right after the windup.".into(),
+                    recent_exchange: vec!["Host: how do I beat this boss?".into()],
+                    user_utterance: "yeah".into(),
+                    seconds_since_nova_spoke: Some(0.0),
+                    situation: "direct_chat".into(),
+                    speaker_name: "Host".into(),
+                    speaker_role: "owner".into(),
+                    channel: "mic".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "6_genuine_barge_in",
+                OperatorState {
+                    nova_currently_speaking: true,
+                    nova_current_line: "So the trick with that boss is to dodge right after the windup.".into(),
+                    recent_exchange: vec!["Host: how do I beat this boss?".into()],
+                    user_utterance: "wait hold on, that is completely wrong".into(),
+                    seconds_since_nova_spoke: Some(0.0),
+                    situation: "direct_chat".into(),
+                    speaker_name: "Host".into(),
+                    speaker_role: "owner".into(),
+                    channel: "mic".into(),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (label, state) in cases {
+            let dec = op.evaluate(&state, &bus).await;
+            println!(
+                "case={label} source={} model={} latency_ms={} fallback={:?} usage={} turn_complete={:.3} addressed_to_nova={:.3} comedic_opening={:.3} user_wants_floor={:.3} same_topic_interjection={:.3} turn_action={:?} overlap_action={:?}",
+                dec.source,
+                dec.model,
+                dec.latency_ms,
+                dec.fallback_reason,
+                dec.usage.as_ref().map(|u| u.to_string()).unwrap_or_else(|| "null".into()),
+                dec.scores.turn_complete,
+                dec.scores.addressed_to_nova,
+                dec.scores.comedic_opening,
+                dec.scores.user_wants_floor,
+                dec.scores.same_topic_interjection,
+                dec.turn_action,
+                dec.overlap_action,
+            );
+            assert_eq!(dec.source, "jev", "case {label} fell back: {:?}", dec.fallback_reason);
+        }
     }
 }

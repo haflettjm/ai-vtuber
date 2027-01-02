@@ -83,28 +83,56 @@ function lastRun(l) {
   return `Last run ${when(l.started)}${l.idle ? ', by herself' : ''}: ${did} ${how}`.trim();
 }
 let shown = null;
+function toggleLearning(nextOn) {
+  const s = all.settings;
+  if (nextOn) {
+    const reviewer = all.service ? 'service' : (s.address && s.model ? 'local' : 'service');
+    return change('/learning/settings', { reviewer, address: s.address || '', model: s.model || '', idle: true, auto_apply: true }, 'Auto-learning is on.');
+  }
+  return change('/learning/settings', { reviewer: 'off', address: s.address || '', model: s.model || '', idle: false, auto_apply: s.auto_apply !== false }, 'Auto-learning is off.');
+}
 function drawRun() {
   const s = all.status;
   $('run').hidden = false;
   const line = s.line, counted = `${count(s.calls, 'question')} to the model, ${count(s.tokens, 'token')} so far`;
-  // Only the words change while it runs: a new Stop button under the pointer would lose the click.
   if (s.phase === 'running' && shown?.idle === s.idle_run) { shown.line.textContent = line; shown.counted.textContent = counted; return; }
   shown = null;
-  const box = $('run'), stop = el('button', { textContent: 'Stop', className: 'act', onclick: () => change('/learning/stop', {}, 'Stopped. What was finished before stays.') });
+  const box = $('run');
   const row = (...kids) => el('div', { className: 'row' }, ...kids);
   const gap = () => el('span', { className: 'gap' });
+  const sw = el('button', {
+    type: 'button',
+    className: 'switch act',
+    role: 'switch',
+    'aria-checked': String(!!s.on),
+    'aria-label': 'Auto-learning',
+    onclick: () => toggleLearning(!s.on),
+  }, el('span', { className: 'thumb' }));
+  const head = el('div', { className: 'toggle-row' },
+    el('div', { className: 'toggle-title' },
+      el('strong', { textContent: s.on ? 'Auto-learning is On' : 'Auto-learning is Off' }),
+      el('span', { className: 'quiet-text', textContent: s.on ? 'On by default. Runs quietly during breaks.' : 'Paused until you switch it back on.' })),
+    sw);
+  const explain = p('How it works: During quiet breaks when nobody is talking to her, Nova reviews recent chats where a reply missed or a move felt off, tests small skill updates against past conversations, and applies verified improvements automatically. Every applied change has an Undo button below, and motion updates let you preview both 3D clips side by side.', 'quiet');
   if (s.phase === 'running') {
-    shown = { idle: s.idle_run, line: p(line, 'quiet'), counted: el('span', { textContent: counted }) };
-    box.replaceChildren(p(s.idle_run ? 'She is learning by herself.' : 'She is learning.'), shown.line, row(shown.counted, gap(), stop));
+    const stop = el('button', { textContent: 'Stop check', className: 'quiet act', onclick: () => change('/learning/stop', {}, 'Stopped. What was finished before stays.') });
+    shown = { idle: s.idle_run, line: p(`Reviewing past chats right now: ${line}`, 'quiet'), counted: el('span', { textContent: counted }) };
+    box.replaceChildren(head, explain, shown.line, row(shown.counted, gap(), stop));
   } else if (s.phase === 'waiting') {
-    box.replaceChildren(p('Waiting. Someone talks with Nova, or did a moment ago. She goes on after a quiet minute.'), row(gap(), stop));
+    const stop = el('button', { textContent: 'Cancel check', className: 'quiet act', onclick: () => change('/learning/stop', {}, 'Cancelled.') });
+    box.replaceChildren(head, explain, p('Paused while you are talking (resumes after 1 quiet minute).', 'quiet'), row(gap(), stop));
   } else {
-    const start = s.on
-      ? el('button', { textContent: 'Learn now', className: 'act', onclick: () => change('/learning/run', {}, 'She looks through her past talks now.') })
-      : el('button', { textContent: 'Open Settings', onclick: () => { show('settings'); panel.focus(); } });
-    box.replaceChildren(p(s.on ? 'Learning is on.' : 'Learning is off. Choose in Settings which model reviews her past replies.'),
-      s.warning ? p(s.warning, 'worse') : '', p(s.last ? lastRun(s.last) : 'She has not learned from her talks yet.', 'quiet'),
-      s.last?.notes.length ? fold('notes', 'What came of it', el('ul', {}, ...s.last.notes.map((n) => el('li', { textContent: n })))) : '', row(gap(), start));
+    const action = s.on
+      ? el('button', { textContent: 'Run check now', className: 'quiet act', onclick: () => change('/learning/run', {}, 'Checking her past talks now.') })
+      : '';
+    box.replaceChildren(
+      head,
+      explain,
+      s.warning ? p(s.warning, 'worse') : '',
+      p(s.last ? lastRun(s.last) : (s.on ? 'Ready. Checks automatically during quiet breaks.' : 'Turn the toggle on to resume automatic learning.'), 'quiet'),
+      s.last?.notes.length ? fold('notes', 'What came of the last check', el('ul', {}, ...s.last.notes.map((n) => el('li', { textContent: n })))) : '',
+      action ? row(gap(), action) : '',
+    );
   }
 }
 
@@ -249,7 +277,9 @@ function ownNote(o) {
 function suggestions() {
   const waits = all.proposals.filter((c) => c.state === 'staged'), rest = all.proposals.filter((c) => c.state !== 'staged');
   return [
-    p('Small changes to her skills and to how she moves, which she tried out on past talks and moves. Nothing changes until you approve it, and you can undo it.'),
+    p(all.settings.auto_apply !== false
+      ? 'Verified skill improvements apply automatically and can be undone anytime below. Motion changes wait for your side-by-side preview.'
+      : 'Small changes to her skills and to how she moves, which she tried out on past talks and moves. Nothing changes until you approve it, and you can undo it.'),
     ...all.own.map(ownNote),
     ...(waits.length ? waits.map(card) : [el('div', { className: 'empty', textContent: 'Nothing waits for you. She looks at replies that you corrected or cut short, and at moves that you liked or did not like, tries a small change, and shows it here next to what she does now.' })]),
     rest.length ? el('h2', { textContent: 'Decided' }) : '', ...rest.map(card),
@@ -300,7 +330,13 @@ function settings() {
   const address = el('input', { value: s.address || '127.0.0.1:8080', maxLength: 200 }), model = el('input', { value: s.model, maxLength: 200 });
   const under = el('div', { className: 'under' }, el('label', {}, 'Address', address), el('label', {}, 'Name of the model', model));
   const idle = el('input', { type: 'checkbox', checked: s.idle });
-  function fields() { under.hidden = !radios.local.checked; idle.disabled = radios.off.checked; if (radios.off.checked) idle.checked = false; }
+  const autoApply = el('input', { type: 'checkbox', checked: s.auto_apply !== false });
+  function fields() {
+    under.hidden = !radios.local.checked;
+    idle.disabled = radios.off.checked;
+    autoApply.disabled = radios.off.checked;
+    if (radios.off.checked) { idle.checked = false; autoApply.checked = false; }
+  }
   const st = all.status;
   const form = el('form', { className: 'edit', onsubmit: (e) => {
     e.preventDefault();
@@ -308,7 +344,7 @@ function settings() {
     // A refused choice stays in the form, to be put right.
     if (busy) return;
     busy = true; lock(); say('');
-    ask('/learning/settings', { reviewer, address: address.value, model: model.value, idle: idle.checked })
+    ask('/learning/settings', { reviewer, address: address.value, model: model.value, idle: idle.checked, auto_apply: autoApply.checked })
       .then(load).then(() => say('Saved.'), (e) => say(e.message, true)).finally(() => { busy = false; lock(); refocus(panel.querySelector('button.act')); });
   } },
   el('h2', { id: 'which', textContent: 'Which model reviews her past replies?' }),
@@ -318,7 +354,10 @@ function settings() {
   choice('local', 'A model on this computer', 'Reviewing stays on this computer. The model has to be running.'), under),
   el('h2', { textContent: 'Learn by herself' }),
   el('label', { className: 'choice' }, idle, el('span', {}, 'Learn while nobody talks with her', el('small', {
-    textContent: `After a session, or after ${count(Math.round(all.idle_after_min), 'minute')} without talk, at most once every ${count(all.idle_every_h, 'hour')} and never in a call. It stops when someone talks. It may use ${count(st.idle_tokens_most, 'token')} in 24 hours; ${count(st.idle_tokens_today, 'token')} used so far. You still decide about each suggestion.`,
+    textContent: `After a session, or after ${count(Math.round(all.idle_after_min), 'minute')} without talk, at most once every ${count(all.idle_every_h, 'hour')} and never in a call. It stops when someone talks. It may use ${count(st.idle_tokens_most, 'token')} in 24 hours; ${count(st.idle_tokens_today, 'token')} used so far.`,
+  }))),
+  el('label', { className: 'choice' }, autoApply, el('span', {}, 'Apply verified improvements automatically (you can always Undo)', el('small', {
+    textContent: 'When a proposed change passes its checks, Nova applies it right away instead of waiting for a click. Every applied change stays listed above with Undo.',
   }))),
   el('div', { className: 'line' }, el('button', { type: 'submit', textContent: 'Save', className: 'act' })));
   fields();

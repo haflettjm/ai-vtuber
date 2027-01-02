@@ -155,6 +155,8 @@ pub struct OpenAiCompat {
     key: String,
     /// When the model last gave an answer. Tells how likely it is that a local one was unloaded.
     last_answer: std::sync::Mutex<Option<Instant>>,
+    /// Cached result of checking whether the configured model supports image inputs.
+    vision_cache: std::sync::Mutex<Option<Result<(), String>>>,
 }
 
 /// Whether an API address is on this computer. An address with a user name in it is not: what comes
@@ -209,7 +211,9 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
     if let Some(budget) = cfg.reasoning_budget_tokens {
         body["reasoning_budget_tokens"] = json!(budget);
     }
-    let local_qwen = is_local_url(&cfg.base_url) || cfg.model.to_ascii_lowercase().contains("qwen4");
+    let is_openscale = cfg.base_url.to_ascii_lowercase().contains("openscale.so");
+    let model_low = cfg.model.to_ascii_lowercase();
+    let local_qwen = is_local_url(&cfg.base_url) || (model_low.contains("qwen4") && !is_openscale);
     let effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
     if json_mode && !(local_qwen && effort != "off") {
         body["response_format"] = json!({"type": "json_object"});
@@ -235,8 +239,24 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
         if let Some(k) = kwargs {
             body["chat_template_kwargs"] = k;
         }
-    }
-    if !local_qwen && !effort.is_empty() {
+    } else if is_openscale && !effort.is_empty() {
+        let bool_only = ["glm-5.3", "kimi-k3.1-pro-abliterated", "ergo", "minimax-m4", "muse-ember"]
+            .iter()
+            .any(|p| model_low.contains(p));
+        let no_medium = ["deepseek-v4.1-flash-abliterated", "glm-5.3", "kimi-k3.1-pro-abliterated"]
+            .iter()
+            .any(|p| model_low.contains(p));
+        if effort == "off" {
+            if bool_only {
+                body["reasoning"] = json!({"enabled": false});
+            } else {
+                body["reasoning_effort"] = json!("none");
+            }
+        } else {
+            let mapped = if effort == "medium" && no_medium { "low" } else { effort.as_str() };
+            body["reasoning_effort"] = json!(mapped);
+        }
+    } else if !effort.is_empty() {
         body["reasoning_effort"] = json!(if effort == "off" { "none" } else { effort.as_str() });
     }
     for (name, value) in &cfg.extra_body {
@@ -262,7 +282,38 @@ impl OpenAiCompat {
             }
         };
         let http = reqwest::Client::builder().timeout(Duration::from_secs(cfg.timeout_s)).build()?;
-        Ok(Self { http, cfg: cfg.clone(), key, last_answer: Default::default() })
+        Ok(Self { http, cfg: cfg.clone(), key, last_answer: Default::default(), vision_cache: Default::default() })
+    }
+
+    /// Builds a client whose API key may be added later to `runtime.env`. Only rejects a remote
+    /// URL that has no `api_key_env` name configured at all.
+    pub fn from_env_lazy(cfg: &LlmConfig) -> Result<Self> {
+        let local = is_local_url(&cfg.base_url);
+        if !local && cfg.api_key_env.trim().is_empty() {
+            bail!("set [llm] api_key_env for remote API URL {}", cfg.base_url);
+        }
+        let key = if cfg.api_key_env.trim().is_empty() {
+            String::new()
+        } else {
+            crate::config::env_var(&cfg.api_key_env).unwrap_or_default()
+        };
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(cfg.timeout_s)).build()?;
+        Ok(Self { http, cfg: cfg.clone(), key, last_answer: Default::default(), vision_cache: Default::default() })
+    }
+
+    /// Resolves the bearer token, re-reading env files when unset at startup.
+    fn active_key(&self) -> Result<String> {
+        if !self.key.is_empty() {
+            return Ok(self.key.clone());
+        }
+        if is_local_url(&self.cfg.base_url) {
+            return Ok(String::new());
+        }
+        let name = self.cfg.api_key_env.trim();
+        if let Some(k) = crate::config::env_var(name) {
+            return Ok(k);
+        }
+        bail!("set {name} in container-data/runtime.env")
     }
 
     /// Sends the request, and waits up to 40 seconds for a local server that is still loading. An
@@ -270,14 +321,15 @@ impl OpenAiCompat {
     async fn send(&self, body: &Value) -> Result<usage::Reply> {
         let started = Instant::now();
         let cold = self.idle().is_some_and(|idle| idle >= crate::warm::COLD_AFTER);
+        let key = self.active_key()?;
         loop {
             let mut req = self.http.post(format!("{}/chat/completions", self.cfg.base_url)).json(body);
             if cold {
                 // Some servers hold the request while the model loads.
                 req = req.timeout(crate::warm::COLD_PATIENCE.max(Duration::from_secs(self.cfg.timeout_s)));
             }
-            if !self.key.is_empty() {
-                req = req.bearer_auth(&self.key);
+            if !key.is_empty() {
+                req = req.bearer_auth(&key);
             }
             let r = usage::send(usage::Call::tokens(&self.cfg.base_url, &self.cfg.model), req).await?;
             let loading = r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE && is_local_url(&self.cfg.base_url);
@@ -294,9 +346,10 @@ impl OpenAiCompat {
 
     /// Model ids this key can use (GET /models).
     pub async fn models(&self) -> Result<Vec<String>> {
+        let key = self.active_key()?;
         let mut req = self.http.get(format!("{}/models", self.cfg.base_url));
-        if !self.key.is_empty() {
-            req = req.bearer_auth(&self.key);
+        if !key.is_empty() {
+            req = req.bearer_auth(&key);
         }
         let r = usage::send_free(req).await?;
         let status = r.status();
@@ -310,8 +363,13 @@ impl OpenAiCompat {
 
     /// What is left on the provider's account, for providers that tell (GET /credits).
     pub async fn balance(&self) -> Result<Value> {
-        let req = self.http.get(format!("{}/credits", self.cfg.base_url)).bearer_auth(&self.key).timeout(Duration::from_secs(10));
-        let r = usage::send_free(req).await?.error_for_status()?;
+        let key = self.active_key()?;
+        let req = self.http.get(format!("{}/credits", self.cfg.base_url)).bearer_auth(&key).timeout(Duration::from_secs(10));
+        let r = usage::send_free(req).await?;
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            bail!("provider does not expose /credits");
+        }
+        let r = r.error_for_status()?;
         let d = &r.json::<Value>().await?["data"];
         if !d["remaining_usd"].is_number() { bail!("no balance in the answer"); }
         Ok(json!({ "remaining_usd": d["remaining_usd"], "balance_usd": d["balance_usd"], "pending_usd": d["pending_usage_usd"] }))
@@ -450,8 +508,36 @@ impl Llm for OpenAiCompat {
                 "off" => return Err("Pictures are switched off in config.toml ([llm] vision).".into()),
                 _ => {}
             }
+            if let Some(cached) = self.vision_cache.lock().unwrap().clone() {
+                return cached;
+            }
             let unsure = "Nova could not find out whether her model can look at pictures. If it can, set vision = \"on\" under [llm] in config.toml.";
             if !is_local_url(&self.cfg.base_url) {
+                let models_url = format!("{}/models", self.cfg.base_url.trim_end_matches('/'));
+                let mut req = self.http.get(models_url).timeout(Duration::from_secs(4));
+                if !self.key.is_empty() { req = req.bearer_auth(&self.key); }
+                let body: Option<Value> = async { usage::send_free(req).await.ok()?.error_for_status().ok()?.json().await.ok() }.await;
+                if let Some(entry) = body.and_then(|v| {
+                    v["data"].as_array().and_then(|arr| {
+                        arr.iter().find(|m| m["id"].as_str() == Some(self.cfg.model.as_str())).cloned()
+                    })
+                }) {
+                    match model_entry_has_vision(&entry) {
+                        Some(true) => {
+                            *self.vision_cache.lock().unwrap() = Some(Ok(()));
+                            return Ok(());
+                        }
+                        Some(false) => {
+                            let msg = format!(
+                                "{} reads text only. Switch Nova's brain to a vision model (such as Qwen4 35B-A3B Vision) to show her pictures directly.",
+                                self.cfg.model
+                            );
+                            *self.vision_cache.lock().unwrap() = Some(Err(msg.clone()));
+                            return Err(msg);
+                        }
+                        None => {}
+                    }
+                }
                 return Err(format!("{unsure} Pictures then go to the model provider set there."));
             }
             // llama-server tells what its loaded model takes.
@@ -460,8 +546,15 @@ impl Llm for OpenAiCompat {
             if !self.key.is_empty() { req = req.bearer_auth(&self.key); }
             let props: Option<Value> = async { usage::send_free(req).await.ok()?.error_for_status().ok()?.json().await.ok() }.await;
             match props.and_then(|p| p["modalities"]["vision"].as_bool()) {
-                Some(true) => Ok(()),
-                Some(false) => Err("The model Nova runs on reads text only. Load a vision model (with its mmproj file) in the model server to show her pictures.".into()),
+                Some(true) => {
+                    *self.vision_cache.lock().unwrap() = Some(Ok(()));
+                    Ok(())
+                }
+                Some(false) => {
+                    let msg = "The model Nova runs on reads text only. Load a vision model (with its mmproj file) in the model server to show her pictures.".to_string();
+                    *self.vision_cache.lock().unwrap() = Some(Err(msg.clone()));
+                    Err(msg)
+                }
                 None => Err(unsure.into()),
             }
         })
@@ -483,6 +576,22 @@ impl Llm for OpenAiCompat {
             Ok(())
         })
     }
+}
+
+/// Detects vision capability on a `/v1/models` entry, supporting string and OpenScale schema-2.4 object modalities.
+fn model_entry_has_vision(entry: &Value) -> Option<bool> {
+    let has_image = entry["input_modalities"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("image") || x["type"].as_str() == Some("image")));
+    let has_vision_tag = entry["tags"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some("vision")));
+    let multimodal = entry["modality"].as_str() == Some("multimodal");
+    if has_image || has_vision_tag || multimodal {
+        return Some(true);
+    }
+    entry["input_modalities"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+        .then_some(false)
 }
 
 /// What one line of a stream holds.
@@ -754,7 +863,7 @@ mod tests {
     #[tokio::test]
     async fn a_remote_model_gets_pictures_only_when_the_owner_says_so() {
         let cfg = LlmConfig { base_url: "http://model.invalid/v1".into(), ..Default::default() };
-        let llm = |cfg: &LlmConfig| OpenAiCompat { http: reqwest::Client::new(), cfg: cfg.clone(), key: String::new(), last_answer: Default::default() };
+        let llm = |cfg: &LlmConfig| OpenAiCompat { http: reqwest::Client::new(), cfg: cfg.clone(), key: String::new(), last_answer: Default::default(), vision_cache: Default::default() };
         assert!(llm(&cfg).sees().await.unwrap_err().contains("model provider"));
         assert!(llm(&LlmConfig { vision: "on".into(), ..cfg }).sees().await.is_ok());
     }
@@ -974,6 +1083,68 @@ mod tests {
         let mut filter = ThinkStreamFilter::default();
         assert_eq!(filter.push("<think>they seem sad, so I should"), None);
         assert_eq!(filter.flush(), None);
+    }
+
+    #[test]
+    fn openscale_body_normalizes_reasoning_and_excludes_local_qwen() {
+        let msgs = vec![Msg::user("hi")];
+        let ds_off = build_chat_body(&LlmConfig {
+            base_url: "https://api.openscale.so/v1".into(),
+            model: "deepseek/deepseek-v4.1-flash-abliterated:fast".into(),
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        }, &msgs, false);
+        assert_eq!(ds_off["reasoning_effort"], json!("none"));
+        assert!(ds_off.get("chat_template_kwargs").is_none());
+
+        let ds_med = build_chat_body(&LlmConfig {
+            base_url: "https://api.openscale.so/v1".into(),
+            model: "deepseek/deepseek-v4.1-flash-abliterated".into(),
+            reasoning_effort: "medium".into(),
+            ..Default::default()
+        }, &msgs, false);
+        assert_eq!(ds_med["reasoning_effort"], json!("low"));
+
+        let qwen = build_chat_body(&LlmConfig {
+            base_url: "https://api.openscale.so/v1".into(),
+            model: "qwen/qwen4-35b-abliterated".into(),
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        }, &msgs, false);
+        assert_eq!(qwen["reasoning_effort"], json!("none"));
+        assert!(qwen.get("chat_template_kwargs").is_none());
+
+        let glm_off = build_chat_body(&LlmConfig {
+            base_url: "https://api.openscale.so/v1".into(),
+            model: "z-ai/glm-5.3-flash-abliterated".into(),
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        }, &msgs, false);
+        assert_eq!(glm_off["reasoning"], json!({"enabled": false}));
+        assert!(glm_off.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn openscale_schema_24_input_modalities_detects_vision() {
+        let vision_obj = json!({
+            "id": "deepseek/deepseek-v4.1-flash-abliterated:fast",
+            "input_modalities": [{"type": "text"}, {"type": "image"}]
+        });
+        assert_eq!(model_entry_has_vision(&vision_obj), Some(true));
+
+        let vision_str = json!({
+            "id": "legacy-vision",
+            "input_modalities": ["text", "image"]
+        });
+        assert_eq!(model_entry_has_vision(&vision_str), Some(true));
+
+        let text_only = json!({
+            "id": "text-only",
+            "input_modalities": [{"type": "text"}]
+        });
+        assert_eq!(model_entry_has_vision(&text_only), Some(false));
+
+        assert_eq!(model_entry_has_vision(&json!({"id": "unknown"})), None);
     }
 }
 

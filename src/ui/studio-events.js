@@ -80,6 +80,32 @@ function logFrom(event, data) {
     speech_end: ["ttfa_ms", "playback_s"],
   };
   let metrics = {};
+  if (event.type === "avatar_state") {
+    const cmd = data.cmd && typeof data.cmd === "object" && !Array.isArray(data.cmd) ? data.cmd : null;
+    if (data.allowed === false || !cmd) return null;
+    let message = "";
+    if (cmd.op === "expression" && typeof cmd.emotion === "string" && cmd.emotion) {
+      message = `Expression: ${cmd.emotion}`;
+    } else if (cmd.op === "gesture" && typeof cmd.name === "string" && cmd.name) {
+      message = `Gesture: ${cmd.name}`;
+    } else if (cmd.op === "turn" && typeof cmd.deg === "number" && Number.isFinite(cmd.deg)) {
+      message = `Turn: ${cmd.deg}°`;
+    } else if (cmd.op === "camera" && typeof cmd.shot === "string" && cmd.shot) {
+      const movement = typeof cmd.movement === "string" && cmd.movement && cmd.movement !== "none" ? ` (${cmd.movement})` : "";
+      message = `Camera: ${cmd.shot}${movement}`;
+    } else {
+      return null;
+    }
+    return { eventType: event.type, wall: numberOrNull(event.wall), t: numberOrNull(event.t), metrics: {}, message };
+  }
+  if (event.type === "body_move") {
+    const label = typeof data.about === "string" && data.about ? data.about
+      : typeof data.emote === "string" && data.emote ? data.emote
+      : typeof data.name === "string" && data.name ? data.name
+      : "Custom move";
+    return { eventType: event.type, wall: numberOrNull(event.wall), t: numberOrNull(event.t),
+      metrics: timingFields(data, ["thought_of_s"]), message: label };
+  }
   if (event.type === "avatar_telemetry") {
     const sample = data.sample && typeof data.sample === "object" && !Array.isArray(data.sample) ? data.sample : {};
     metrics = timingFields(sample, [
@@ -93,10 +119,26 @@ function logFrom(event, data) {
   else if (fields[event.type]) metrics = timingFields(data, fields[event.type]);
   else if (!["error", "llm_error", "turn_cancel"].includes(event.type)) return null;
   const entry = { eventType: event.type, wall: numberOrNull(event.wall), t: numberOrNull(event.t), metrics };
+  if (event.type === "reply" && Array.isArray(data.cues)) {
+    const cues = data.cues.filter(cue => typeof cue === "string" && cue);
+    if (cues.length) entry.message = `Cues: ${cues.join(", ")}`;
+  }
   if (event.type === "avatar_telemetry") {
     const sample = data.sample && typeof data.sample === "object" && !Array.isArray(data.sample) ? data.sample : {};
     if (typeof sample.phase === "string") entry.phase = sample.phase;
     if (typeof sample.rig_tier === "string") entry.rig_tier = sample.rig_tier;
+    if (typeof sample.emotion === "string" && sample.emotion) entry.emotion = sample.emotion;
+    if (typeof sample.active_vrma === "string" && sample.active_vrma) entry.active_vrma = sample.active_vrma;
+    if (Array.isArray(sample.active_gestures)) {
+      const g = sample.active_gestures.filter(item => typeof item === "string" && item);
+      if (g.length) entry.active_gestures = g;
+    }
+    const summary = [
+      entry.active_vrma ? `Clip: ${entry.active_vrma}` : "",
+      entry.active_gestures?.length ? `Gestures: ${entry.active_gestures.join(", ")}` : "",
+      entry.emotion && entry.emotion !== "neutral" ? `Face: ${entry.emotion}` : "",
+    ].filter(Boolean).join(" · ");
+    if (summary) entry.message = summary;
     if (Array.isArray(data.warnings)) entry.warnings = data.warnings.filter(warning => typeof warning === "string");
   }
   if (event.type === "error" || event.type === "llm_error") {
@@ -160,7 +202,8 @@ export function createStudioEvents({ messageLimit = 500, logLimit = 500 } = {}) 
 
   function logs() {
     return performance.map(entry => ({ ...entry, metrics: { ...entry.metrics },
-      ...(entry.warnings ? { warnings: [...entry.warnings] } : {}) }));
+      ...(entry.warnings ? { warnings: [...entry.warnings] } : {}),
+      ...(entry.active_gestures ? { active_gestures: [...entry.active_gestures] } : {}) }));
   }
   function clear() { conversation.length = 0; performance.length = 0; answering = null; }
 

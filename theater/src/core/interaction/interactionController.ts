@@ -30,6 +30,7 @@ import {
   INTERACTION_TOUCH_ARM_SLOP_PX,
 } from '@/lib/constants';
 import { isTauri, hasInteractionModifier, isMacOS } from '@/lib/platform';
+import { isNova, isNovaDesktop } from '@/nova/mode';
 import type { Scene, Vector3, Camera, PerspectiveCamera } from 'three';
 import * as THREE from 'three';
 import { sceneManager } from '@/core/scene/sceneManager';
@@ -450,36 +451,95 @@ export class InteractionController {
   }
 
   private setupCanvasPointerListeners(canvas: HTMLCanvasElement): void {
-    const toSample = (e: PointerEvent) => fillPointerSample(this.sample, e, hasInteractionModifier(e));
+    const hasEffectiveModifier = (e: PointerEvent, phase: 'down' | 'move' | 'up') => {
+      if (hasInteractionModifier(e)) return true;
+      if (isNovaDesktop()) {
+        return phase !== 'up' && (e.shiftKey || e.altKey);
+      }
+      if (isNova()) {
+        if (phase === 'down') return e.button === 0;
+        if (phase === 'move') return (e.buttons & 1) !== 0;
+        return false;
+      }
+      return false;
+    };
+    const toSample = (e: PointerEvent, phase: 'down' | 'move' | 'up') =>
+      fillPointerSample(this.sample, e, hasEffectiveModifier(e, phase));
+    let rightDrag: { id: number; x: number; y: number; moved: boolean } | null = null;
+    let suppressContextMenu = false;
 
     const onWheel = (e: WheelEvent) => {
       this.userZoom.wheel(e.deltaY);
     };
 
     const onPointerDown = (e: PointerEvent) => {
+      if (e.button === 2) {
+        this.context?.onUserInteractionStart?.();
+        rightDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+        suppressContextMenu = false;
+        try { canvas.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+        canvas.style.cursor = 'grabbing';
+        void passthroughManager.setInteracting(true);
+        e.preventDefault();
+        return;
+      }
       this.userZoom.pointerDown(e.pointerId, e.clientX, e.clientY, e.button);
       this.context?.onUserInteractionStart?.();
-      this.applyResponse(e, this.machine.pointerDown(toSample(e)));
+      this.applyResponse(e, this.machine.pointerDown(toSample(e, 'down')));
     };
 
     const onPointerMove = (e: PointerEvent) => {
+      if (rightDrag && rightDrag.id === e.pointerId) {
+        const dx = e.clientX - rightDrag.x;
+        const dy = e.clientY - rightDrag.y;
+        if (Math.hypot(dx, dy) > 3) rightDrag.moved = true;
+        rightDrag.x = e.clientX;
+        rightDrag.y = e.clientY;
+        if (this.context) {
+          this.context.motionPipeline.targetYawOffset += dx * APP_CONFIG.interaction.characterTurnSensitivityX;
+          const h = canvas.clientHeight || window.innerHeight || 400;
+          const nextY = THREE.MathUtils.clamp(this._currentCameraYOffset + (dy / h) * 1.6, -1, 1);
+          this.context.onSetCameraYOffset(nextY);
+        }
+        e.preventDefault();
+        return;
+      }
       this.userZoom.pointerMove(e.pointerId, e.clientX, e.clientY);
-      this.applyResponse(e, this.machine.pointerMove(toSample(e)));
+      this.applyResponse(e, this.machine.pointerMove(toSample(e, 'move')));
+    };
+
+    const endRightDrag = (pointerId?: number) => {
+      if (!rightDrag || (pointerId !== undefined && rightDrag.id !== pointerId)) return;
+      suppressContextMenu = rightDrag.moved;
+      const id = rightDrag.id;
+      rightDrag = null;
+      try {
+        if (canvas.hasPointerCapture?.(id)) canvas.releasePointerCapture(id);
+      } catch { /* ignore */ }
+      canvas.style.cursor = '';
+      void passthroughManager.setInteracting(false);
+      this.context?.onSaveBodyYaw();
     };
 
     const onPointerUp = (e: PointerEvent) => {
+      if (e.button === 2) {
+        endRightDrag(e.pointerId);
+        return;
+      }
       this.userZoom.pointerUp(e.pointerId);
-      this.machine.pointerUp(toSample(e));
+      this.machine.pointerUp(toSample(e, 'up'));
     };
 
     const onPointerCancel = (e?: PointerEvent) => {
+      endRightDrag(e?.pointerId);
       if (e) this.userZoom.pointerUp(e.pointerId);
       else this.userZoom.reset();
-      this.machine.pointerCancel(e ? toSample(e) : undefined);
+      this.machine.pointerCancel(e ? toSample(e, 'up') : undefined);
     };
 
     const onContextMenu = (e: MouseEvent) => {
-      if (e.ctrlKey || e.metaKey) {
+      if (suppressContextMenu || e.ctrlKey || e.metaKey) {
+        suppressContextMenu = false;
         e.preventDefault();
       }
     };

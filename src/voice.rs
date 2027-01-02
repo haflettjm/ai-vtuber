@@ -174,6 +174,8 @@ impl Viseme {
 pub(crate) enum TimedCue {
     Gesture(&'static str),
     Expression(&'static str),
+    Turn(i16),
+    Camera(&'static str, &'static str),
 }
 
 /// Per-call FIFO of audio accepted by the player, not the HTTP download clock.
@@ -200,6 +202,8 @@ impl VocalTrack {
         let cues = crate::script::performance(tagged).1.into_iter().filter_map(|cue| match cue {
             crate::script::Cue::Gesture(name, pos) => Some((pos, TimedCue::Gesture(name))),
             crate::script::Cue::Expression(emo, pos) => Some((pos, TimedCue::Expression(emo))),
+            crate::script::Cue::Turn(deg, pos) => Some((pos, TimedCue::Turn(deg))),
+            crate::script::Cue::Camera(shot, movement, pos) => Some((pos, TimedCue::Camera(shot, movement))),
             _ => None,
         }).collect();
         Self { cues, ..Self::default() }
@@ -679,6 +683,7 @@ impl ElevenLabsTts {
             "1",
             "--format",
             "s16",
+            "--latency=150ms",
         ]);
         let sink = self.sink_override.as_ref().and_then(|s| s.lock().unwrap().clone())
             .unwrap_or_else(|| self.cfg.sink.clone());
@@ -726,6 +731,7 @@ impl ElevenLabsTts {
         let mut pcm = Vec::new();
         let rate = self.cfg.sample_rate.max(1);
         let frame_bytes = (rate / 50).max(1) as usize * 2;
+        let prebuffer_bytes = ((rate as usize * 2 * 160) / 1000).max(frame_bytes);
         let mut samples = 0usize;
         let line_start_seq = frames.current_seq();
         let mut line_pcm: Vec<u8> = Vec::new();
@@ -746,6 +752,9 @@ impl ElevenLabsTts {
                 Self::push_alignment(&mut chars, piece.alignment, offset);
                 pcm.extend(piece.sound);
             }
+            if child.is_none() && !eof && pcm.len() < prebuffer_bytes {
+                continue;
+            }
             let ready = if eof { pcm.len() } else { pcm.len() / frame_bytes * frame_bytes };
             if ready > 0 && child.is_none() {
                 ttfa_ms.get_or_insert_with(|| overall_start.elapsed().as_secs_f64() * 1000.0);
@@ -753,24 +762,27 @@ impl ElevenLabsTts {
             }
             if ready > 0 {
                 line_pcm.extend_from_slice(&pcm[..ready]);
-            }
-            for sub in pcm[..ready].chunks_mut(frame_bytes) {
-                if self.is_ducked() { scale_s16le_pcm(sub, DUCK_SCALE); }
-                let count = sub.len() / 2;
-                let duration = Duration::from_secs_f64(count as f64 / rate as f64);
-                let midpoint = (samples as f64 + count as f64 / 2.0) / rate as f64;
+                if self.is_ducked() { scale_s16le_pcm(&mut pcm[..ready], DUCK_SCALE); }
                 let writer = child.as_mut().and_then(|c| c.stdin.as_mut()).context("missing pw-play stdin")?;
-                if !write_frame(writer, sub, cancel, frames, duration, &chars, midpoint).await? {
-                    // The child is kill_on_drop, including when the pipe is full.
-                    return Ok((prefix_at(&chars, played(samples)), true));
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok((prefix_at(&chars, played(samples)), true)),
+                    result = writer.write_all(&pcm[..ready]) => result?,
                 }
-                stage_line.playing();
-                if !vocals.cues.is_empty() {
-                    vocals.advance(&chars, midpoint);
-                    let pos = if chars.is_empty() { (midpoint * 15.0) as usize } else { vocals.spoken };
-                    vocals.schedule(frames, pos, duration);
+                let push_at = Instant::now();
+                for sub in pcm[..ready].chunks(frame_bytes) {
+                    let count = sub.len() / 2;
+                    let duration = Duration::from_secs_f64(count as f64 / rate as f64);
+                    let midpoint = (samples as f64 + count as f64 / 2.0) / rate as f64;
+                    frames.push(push_at, duration, viseme(sub, &chars, midpoint));
+                    stage_line.playing();
+                    if !vocals.cues.is_empty() {
+                        vocals.advance(&chars, midpoint);
+                        let pos = if chars.is_empty() { (midpoint * 15.0) as usize } else { vocals.spoken };
+                        vocals.schedule(frames, pos, duration);
+                    }
+                    samples += count;
                 }
-                samples += count;
             }
             pcm.drain(..ready);
             let grown = line_pcm.len().saturating_sub(last_inferred_bytes);

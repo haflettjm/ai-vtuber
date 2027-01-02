@@ -43,7 +43,7 @@ pub(super) const TABLES: [&str; 4] = [
     "CREATE TABLE IF NOT EXISTS waiting_jokes (id INTEGER PRIMARY KEY, text TEXT NOT NULL, about INTEGER, session TEXT NOT NULL, wall REAL NOT NULL, heard_from TEXT NOT NULL, emb BLOB NOT NULL)",
 ];
 /// Columns added to `facts` after its first version.
-pub(super) const COLUMNS: [&str; 4] = ["kind TEXT DEFAULT ''", "about INTEGER", "first_hand INTEGER DEFAULT 0", "strength INTEGER DEFAULT 1"];
+pub(super) const COLUMNS: [&str; 5] = ["kind TEXT DEFAULT ''", "about INTEGER", "first_hand INTEGER DEFAULT 0", "strength INTEGER DEFAULT 1", "visibility TEXT DEFAULT 'neutral'"];
 
 /// An earlier wording of a fact.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -76,6 +76,8 @@ pub struct NewFact<'a> {
     pub updates: Option<i64>,
     /// The running talk.
     pub session: &'a str,
+    /// Visibility tier (`"sensitive"`, `"neutral"`, or `"public"`). Empty defaults to `"neutral"`.
+    pub visibility: &'a str,
 }
 
 /// What became of a fact that was offered. The number is the id of the stored fact.
@@ -158,6 +160,8 @@ pub struct Moment<'a> {
     pub half_life_days: f64,
     /// Whether being found counts as being used.
     pub counts: bool,
+    /// Allowed visibility tiers (`sensitive`, `neutral`, `public`). Empty allows all tiers.
+    pub allowed_visibilities: &'a [&'static str],
 }
 
 /// Something open with a person, to ask about another time.
@@ -203,7 +207,7 @@ impl Memory {
         };
         let mut rows = conn.query(
             "SELECT id, text, vector_distance_cos(emb, vector32(?1)), COALESCE(importance, 5), COALESCE(pinned, 0), updated, COALESCE(last_recall, 0),
-               COALESCE(heard_from, ''), about, COALESCE(first_hand, 0), COALESCE(strength, 1) FROM facts", (vec_lit(m.emb),),
+               COALESCE(heard_from, ''), about, COALESCE(first_hand, 0), COALESCE(strength, 1), COALESCE(visibility, 'neutral') FROM facts", (vec_lit(m.emb),),
         ).await.map_err(e)?;
         /// Where a fact comes from: the topic, a name, the speaker or someone who is here.
         #[derive(PartialEq, Clone, Copy)]
@@ -212,6 +216,8 @@ impl Memory {
         let mut found: Vec<(By, f64, Option<i64>, Hit)> = vec![];
         while let Some(r) = rows.next().await.map_err(e)? {
             let v = |i| r.get_value(i).map_err(e);
+            let vis = as_text(&v(11)?);
+            if !m.allowed_visibilities.is_empty() && !m.allowed_visibilities.contains(&vis.as_str()) { continue; }
             let (text, distance, from) = (as_text(&v(1)?), as_f64(&v(2)?), as_text(&v(7)?));
             let about = as_opt(&v(8)?).or_else(|| index.about(&text, &from));
             let is = |ids: &[i64]| about.is_some_and(|a| ids.contains(&a));
@@ -315,6 +321,7 @@ impl Memory {
         drop(rows);
 
         let first_hand = new.first_hand as i64;
+        let vis = if new.visibility.trim().is_empty() { "neutral" } else { super::clean_visibility(new.visibility) };
         let importance = if new.importance > 0 { new.importance.clamp(1, 9) } else { first_importance(text) };
         if let Some((old, same)) = best {
             let allowed = may_replace(&old, new.heard_from, new.first_hand);
@@ -323,8 +330,11 @@ impl Memory {
                 remember_past(conn, old.id, if same == Same::Changed { "changed" } else { "said in more detail" }).await?;
                 conn.execute(
                     "UPDATE facts SET text = ?1, emb = vector32(?2), updated = ?3, heard_from = ?4, first_hand = ?5, kind = ?6, about = COALESCE(?7, about),
-                       importance = MAX(?8, CASE WHEN ?9 THEN 1 ELSE COALESCE(importance, 5) END), strength = COALESCE(strength, 1) + 1, source_turn = ?10 WHERE id = ?11",
-                    (text, vec_lit(emb), now_wall(), new.heard_from, first_hand, kind, opt(about), importance, (same == Same::Changed) as i64, opt(new.source_turn), old.id),
+                       importance = MAX(?8, CASE WHEN ?9 THEN 1 ELSE COALESCE(importance, 5) END), strength = COALESCE(strength, 1) + 1, source_turn = ?10,
+                       visibility = CASE WHEN ?12 = 'sensitive' OR COALESCE(visibility, 'neutral') = 'sensitive' THEN 'sensitive'
+                                         WHEN ?12 = 'neutral' OR COALESCE(visibility, 'neutral') = 'neutral' THEN 'neutral'
+                                         ELSE 'public' END WHERE id = ?11",
+                    (text, vec_lit(emb), now_wall(), new.heard_from, first_hand, kind, opt(about), importance, (same == Same::Changed) as i64, opt(new.source_turn), old.id, vis),
                 ).await.map_err(e)?;
                 return Ok(Learned::Changed(old.id));
             }
@@ -333,16 +343,19 @@ impl Memory {
             // The person confirming it themselves makes hearsay first hand.
             conn.execute(
                 "UPDATE facts SET updated = ?1, strength = COALESCE(strength, 1) + 1, importance = MAX(COALESCE(importance, 5), ?2), about = COALESCE(about, ?3),
-                   heard_from = CASE WHEN ?4 THEN ?5 ELSE heard_from END, first_hand = MAX(COALESCE(first_hand, 0), ?4) WHERE id = ?6",
-                (now_wall(), importance, opt(about), first_hand, new.heard_from, old.id),
+                   heard_from = CASE WHEN ?4 THEN ?5 ELSE heard_from END, first_hand = MAX(COALESCE(first_hand, 0), ?4),
+                   visibility = CASE WHEN ?7 = 'sensitive' OR COALESCE(visibility, 'neutral') = 'sensitive' THEN 'sensitive'
+                                     WHEN ?7 = 'neutral' OR COALESCE(visibility, 'neutral') = 'neutral' THEN 'neutral'
+                                     ELSE 'public' END WHERE id = ?6",
+                (now_wall(), importance, opt(about), first_hand, new.heard_from, old.id, vis),
             ).await.map_err(e)?;
             return Ok(Learned::Stronger(old.id));
         }
 
         if kind == "running joke" && !Self::joke_is_back(conn, new, text, about, &names, emb, close).await? { return Ok(Learned::Skipped("a joke counts when it comes back")); }
         conn.execute(
-            "INSERT INTO facts (wall, updated, text, source_turn, emb, heard_from, importance, kind, about, first_hand) VALUES (?1, ?1, ?2, ?3, vector32(?4), ?5, ?6, ?7, ?8, ?9)",
-            (now_wall(), text, opt(new.source_turn), vec_lit(emb), new.heard_from, importance, kind, opt(about), first_hand),
+            "INSERT INTO facts (wall, updated, text, source_turn, emb, heard_from, importance, kind, about, first_hand, visibility) VALUES (?1, ?1, ?2, ?3, vector32(?4), ?5, ?6, ?7, ?8, ?9, ?10)",
+            (now_wall(), text, opt(new.source_turn), vec_lit(emb), new.heard_from, importance, kind, opt(about), first_hand, vis),
         ).await.map_err(e)?;
         Ok(Learned::New(conn.last_insert_rowid()))
     }
@@ -549,6 +562,10 @@ impl Memory {
                     if let Some(who) = who { must_know(&conn, *who).await?; }
                     conn.execute(&format!("UPDATE facts SET about = ?1 WHERE id IN ({list})"), (opt(*who),)).await.map_err(e)?
                 }
+                FactChange::Visibility(v) => {
+                    let vis = super::clean_visibility(v);
+                    conn.execute(&format!("UPDATE facts SET visibility = ?1 WHERE id IN ({list})"), (vis,)).await.map_err(e)?
+                }
             };
             if n == 0 { bail!("{}", if ids.len() == 1 { "that fact is gone" } else { "those facts are gone" }); }
             Ok(n)
@@ -559,6 +576,7 @@ impl Memory {
             FactChange::Pin(true) => format!("Pinned {what}"), FactChange::Pin(false) => format!("Unpinned {what}"),
             FactChange::Importance(_) => format!("Changed the importance of {what}"), FactChange::Kind(_) => format!("Changed the kind of {what}"),
             FactChange::About(_) => format!("Moved {what}"),
+            FactChange::Visibility(v) => format!("Set visibility of {what} to {}", super::clean_visibility(v)),
         };
         self.end(&conn, tx, label, work).await
     }
@@ -801,7 +819,7 @@ async fn must_know(conn: &Connection, who: i64) -> Result<()> {
 /// A change for [`Memory::change_facts`]. `Forget` may be learned again and `Wrong` may not.
 /// `Importance` is 1 to 10, `Kind` is one of [`KINDS`], and `About(None)` removes the link.
 #[derive(Debug, Clone, PartialEq)]
-pub enum FactChange { Forget, Wrong, Pin(bool), Importance(i64), Kind(String), About(Option<i64>) }
+pub enum FactChange { Forget, Wrong, Pin(bool), Importance(i64), Kind(String), About(Option<i64>), Visibility(String) }
 
 /// Whether two names are close enough to ask if they are the same person.
 pub fn alike(a: &Who, b: &Who) -> bool {

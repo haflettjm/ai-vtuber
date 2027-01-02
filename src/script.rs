@@ -165,6 +165,38 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Extracts and strips `{search: ...}` tags so Nova's speaker can trigger Pi web search without
+/// speaking the markup aloud.
+pub fn extract_search_cues(text: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(text.len());
+    let mut queries = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find('{') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let Some(end) = after.find('}') else {
+            out.push('{');
+            rest = after;
+            break;
+        };
+        let inner = after[..end].trim();
+        let low = inner.to_ascii_lowercase();
+        if let Some(prefix_len) = low.strip_prefix("search:").map(|_| 7) {
+            let q = inner[prefix_len..].trim();
+            if !q.is_empty() && queries.len() < 2 {
+                queries.push(q.to_string());
+            }
+        } else {
+            out.push('{');
+            out.push_str(&after[..end]);
+            out.push('}');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    (collapse_ws(&out), queries)
+}
+
 /// The ElevenLabs name for a sound tag of Orpheus.
 fn map_legacy_tag(tag: &str) -> Option<&'static str> {
     match tag {
@@ -187,12 +219,60 @@ pub(crate) enum Cue {
     Expression(&'static str, usize),
     /// True to look away, false to look back at the camera.
     LookAway(bool),
+    /// Turn her body toward a horizontal yaw offset in degrees (-180..=180).
+    Turn(i16, usize),
+    /// Streamer-mode camera shot and optional movement.
+    Camera(&'static str, &'static str, usize),
 }
 
-/// The gestures that are built into the stage.
-const GESTURES: [&str; 19] = [
-    "present", "dismiss", "wave", "nod", "shake", "shrug", "bow", "point", "laugh", "think", "sigh", "scoff", "gasp",
+/// Parses a body facing direction or angle in degrees (-180..=180).
+pub(crate) fn parse_turn_deg(raw: &str) -> Option<i16> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let num = trimmed.trim_end_matches("deg").trim_end_matches('°').trim();
+    if let Ok(d) = num.parse::<i16>() {
+        return (-180..=180).contains(&d).then_some(d);
+    }
+    let s = trimmed.replace('-', "_").replace(' ', "_");
+    match s.as_str() {
+        "front" | "center" | "camera" | "forward" | "reset" => Some(0),
+        "slight_left" | "angle_left" | "quarter_left" => Some(28),
+        "left" | "side_left" | "profile_left" => Some(65),
+        "slight_right" | "angle_right" | "quarter_right" => Some(-28),
+        "right" | "side_right" | "profile_right" => Some(-65),
+        "over_shoulder" | "shoulder" | "look_back" => Some(132),
+        "back" | "around" | "turn_around" => Some(180),
+        _ => None,
+    }
+}
+
+/// Parses a streamer camera cue into `(shot, movement)`.
+pub(crate) fn parse_camera_cue(raw: &str) -> Option<(&'static str, &'static str)> {
+    let s = raw.trim().to_ascii_lowercase().replace('-', "_").replace(' ', "_");
+    match s.as_str() {
+        "close_up" | "closeup" | "close" | "intimate" | "whisper" => Some(("close_up", "none")),
+        "extreme_close_up" | "eyes" | "macro" => Some(("extreme_close_up", "none")),
+        "medium_close_up" | "reaction" => Some(("medium_close_up", "none")),
+        "push_in" | "zoom_in" | "lean_in" | "closer" => Some(("medium_close_up", "push_in")),
+        "pull_out" | "zoom_out" | "step_back" => Some(("full", "pull_out")),
+        "full" | "full_body" | "outfit" | "fit_check" => Some(("full", "none")),
+        "wide" | "stage" => Some(("wide", "none")),
+        "low" | "dramatic_low" | "hero" => Some(("dramatic_low", "none")),
+        "pedestal_up" | "pan_up" | "scan_up" => Some(("full", "pedestal_up")),
+        "orbit" | "orbit_subtle" => Some(("medium", "orbit_subtle")),
+        "sweep" | "arc_sweep" => Some(("medium", "arc_sweep")),
+        "tilt" | "dutch_tilt" => Some(("medium_close_up", "dutch_tilt")),
+        "medium" | "normal" | "default" | "reset" => Some(("default", "none")),
+        _ => None,
+    }
+}
+
+/// The gestures and scripted emotes that are built into the stage.
+const GESTURES: [&str; 45] = [
+    "present", "dismiss", "wave", "big_wave", "nod", "shake", "shrug", "bow", "salute", "point", "laugh", "think", "sigh", "scoff", "gasp",
     "stretch", "laugh_hard", "victory", "cheer", "slump", "dance",
+    "heart", "hug", "paws", "cat_paws", "puppy_paws", "cute_fists", "dimple", "fidget", "pout", "shh",
+    "look_around", "frame", "impatient", "jump", "tantrum", "showcase", "model_pose", "rumba",
+    "belly_dance", "check_time", "airplane", "encourage", "narrate", "struggle",
 ];
 
 /// The gesture that a model means by a word, or `None`.
@@ -208,6 +288,27 @@ fn map_gesture_synonym(raw: &str) -> Option<&'static str> {
         "yawn" | "reach" | "arms_up" => Some("stretch"),
         "groan" | "defeat" | "tilt" | "slouch" | "droop" => Some("slump"),
         "boogie" | "groove" | "vibe" | "shimmy" | "riverdance" => Some("dance"),
+        "hand_heart" | "handheart" => Some("heart"),
+        "joyful_jump" | "happy_jump" | "hop" => Some("jump"),
+        "catpaws" => Some("cat_paws"),
+        "puppypaws" => Some("puppy_paws"),
+        "fist_cute" => Some("cute_fists"),
+        "poke_cheek" | "poke_dimple" | "pokedimple" => Some("dimple"),
+        "poke_fingers" | "pokefingers" | "shy_fidget" => Some("fidget"),
+        "pout_hum" | "pouthum" | "sulk" => Some("pout"),
+        "shush" | "shh_lean" | "shhlean" | "quiet" => Some("shh"),
+        "impatient_wait" | "impatientwait" | "tap_foot" => Some("impatient"),
+        "angry_jump" | "angryjump" | "stomp" => Some("tantrum"),
+        "show_off" | "show_full_body" | "showfullbody" | "full_body" | "outfit" => Some("showcase"),
+        "belly_wave" | "bellydance" | "bellydancewave" => Some("belly_dance"),
+        "rumbadance" => Some("rumba"),
+        "modelpose" | "catwalk" => Some("model_pose"),
+        "gaze_observe" | "gazeobserve" | "observe" => Some("look_around"),
+        "finger_observe" | "fingerobserve" => Some("frame"),
+        "checktime" | "watch" => Some("check_time"),
+        "airplane_glide" | "airplaneglide" | "glide" => Some("airplane"),
+        "gentle_encourage" | "gentleencourage" => Some("encourage"),
+        "lifted_struggle" | "liftedstruggle" | "flail" => Some("struggle"),
         _ => None,
     }
 }
@@ -311,8 +412,10 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
         if open == b'{' {
             match tag.split_once(':').map(|(k, v)| (k.trim(), v.trim())) {
                 Some(("gesture" | "emote", name)) => {
-                    if let Some(name) = find_gesture(name) {
-                        cues.push(Cue::Gesture(name, spoken_chars));
+                    for part in name.split("->").flat_map(|s| s.split('+')).map(str::trim).filter(|s| !s.is_empty()).take(4) {
+                        if let Some(mapped) = find_gesture(part) {
+                            cues.push(Cue::Gesture(mapped, spoken_chars));
+                        }
                     }
                 }
                 Some(("face" | "emotion", emo)) => {
@@ -323,6 +426,16 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
                 Some(("look", "away")) => cues.push(Cue::LookAway(true)),
                 Some(("look", "camera")) => cues.push(Cue::LookAway(false)),
                 Some(("look", _)) => (),
+                Some(("turn" | "facing" | "face_dir", dir)) => {
+                    if let Some(deg) = parse_turn_deg(dir) {
+                        cues.push(Cue::Turn(deg, spoken_chars));
+                    }
+                }
+                Some(("camera" | "cam" | "shot", spec)) => {
+                    if let Some((shot, movement)) = parse_camera_cue(spec) {
+                        cues.push(Cue::Camera(shot, movement, spoken_chars));
+                    }
+                }
                 None => {
                     if tag == "pause" || tag == "beat" {
                         out.push_str("[pause]");
@@ -779,5 +892,58 @@ mod tests {
                 Cue::Gesture("dance", 0),
             ]
         );
+    }
+
+    #[test]
+    fn parses_chained_gesture_combos() {
+        let (text, cues) = performance("{gesture:wave + dance -> victory} Hey chat.");
+        assert_eq!(text, "Hey chat.");
+        assert_eq!(
+            cues,
+            vec![
+                Cue::Gesture("wave", 0),
+                Cue::Gesture("dance", 0),
+                Cue::Gesture("victory", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_scripted_mocap_emotes() {
+        let (text, cues) = performance("{emote:cat_paws} {gesture:shh} {emote:hand_heart} {gesture:belly_dance + showcase}");
+        assert_eq!(text, "");
+        assert_eq!(
+            cues,
+            vec![
+                Cue::Gesture("cat_paws", 0),
+                Cue::Gesture("shh", 0),
+                Cue::Gesture("heart", 0),
+                Cue::Gesture("belly_dance", 0),
+                Cue::Gesture("showcase", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_turn_and_camera_cues_and_strips_them_from_speech() {
+        let raw = "{turn:slight_left} Hey! {camera:push_in} Look closer. {turn:-45deg} {cam:outfit} {facing:front} {shot:reset}";
+        let (text, cues) = performance(raw);
+        assert_eq!(text, "Hey! Look closer.");
+        assert_eq!(plain_text_str(raw), "Hey! Look closer.");
+        assert_eq!(to_elevenlabs_text(raw), "Hey! Look closer.");
+        assert_eq!(
+            cues,
+            vec![
+                Cue::Turn(28, 0),
+                Cue::Camera("medium_close_up", "push_in", 4),
+                Cue::Turn(-45, 15),
+                Cue::Camera("full", "none", 15),
+                Cue::Turn(0, 15),
+                Cue::Camera("default", "none", 15),
+            ]
+        );
+        assert_eq!(parse_turn_deg("back"), Some(180));
+        assert_eq!(parse_turn_deg("999"), None);
+        assert_eq!(parse_camera_cue("unknown_shot"), None);
     }
 }

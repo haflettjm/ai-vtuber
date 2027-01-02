@@ -48,7 +48,7 @@ use crate::memory::{EpisodeRow, GoalRow, Hit, Memory, OpinionHit, Story, TurnRow
 use crate::operator::{is_backchannel, is_explicit_stop, Operator, OperatorConfig, OperatorState, OverlapAction, TurnAction};
 use crate::persona::{load_persona, Mood, MoodChange, MoodConfig, Skills};
 use crate::script::{self, plain_text_str, Script, Validation, AUDIO_TAGS, EMOTIONS};
-use crate::situation::{probe_system_situation, SituationConfig, SituationSnapshot};
+use crate::situation::{mode_prompt_block, probe_system_situation, PersonaMode, SceneKind, SituationConfig, SituationSnapshot};
 use crate::speaker_id::{SpeakerProfile, SpeakerRegistry, SpeakerTag};
 use crate::turn_timing::{answer_at, REPLY_NOW_GAP};
 use crate::voice::{TtsEngine, VoiceConfig};
@@ -60,6 +60,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
+
+const FLIRTINESS_STATE: &str = "flirtiness";
+const DEFAULT_FLIRTINESS: u8 = 50;
 
 /// The `[brain]` part of the config.
 #[derive(Debug, Clone, Deserialize)]
@@ -109,6 +112,10 @@ pub struct BrainConfig {
     pub memory_half_life_days: f64,
     /// Repeats, topics, when she speaks up, and curiosity about people.
     pub talk: crate::talk::TalkConfig,
+    /// Optional URL of a local or remote hosted Turso (`sqld`) HTTP server for DiskANN vector RAG.
+    pub turso_url: String,
+    /// Maximum RAG chunks injected into a reply prompt.
+    pub k_rag: usize,
 }
 
 impl Default for BrainConfig {
@@ -135,6 +142,8 @@ impl Default for BrainConfig {
             story_max_chars: 3600,
             memory_half_life_days: 30.0,
             talk: Default::default(),
+            turso_url: String::new(),
+            k_rag: 5,
         }
     }
 }
@@ -166,6 +175,31 @@ pub(super) struct InterruptedSpeech {
     at: Instant,
 }
 
+/// One realization from the Long-Term Brain waiting to drip into Short-Term talk if still relevant.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DripThought {
+    pub thought: String,
+    pub topic_anchor: String,
+    pub created_wall: f64,
+    pub callback_ok: bool,
+}
+
+    /// Hot in-memory snapshot shared between the Short-Term Speaker, Jev Operator, and Long-Term Thinker.
+#[derive(Debug, Clone, Default)]
+struct WorkingMind {
+    board: Option<Board>,
+    mood: Option<Mood>,
+    committed_move: String,
+    needs_visual_look: f64,
+    drip_still_fits: f64,
+    last_commit_at: Option<Instant>,
+    last_vocal_tone: Option<String>,
+    needs_pi_task: f64,
+    last_pi_note: Option<(String, Instant)>,
+    last_bg_error: Option<(String, String, Instant)>,
+}
+
 /// Working memory shared by both agents.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -184,6 +218,16 @@ pub struct Board {
     pub bring_up: Vec<String>,
     /// Ordered intention queue (popped by dynamic wait / weave decider).
     pub queue: Vec<Intention>,
+    /// Self-chosen sticky stance (e.g. "chill_banter", "flirty_tease", "locked_in_game").
+    pub stance: String,
+    /// Short reason for holding this stance.
+    pub stance_why: String,
+    /// Remaining turns before she can drift away from `stance` without a strong shift trigger.
+    pub stance_turns_left: u8,
+    /// Up to 4 concrete candidate moves pre-stocked for Jev's batched choice menu.
+    pub candidate_moves: Vec<crate::operator::CandidateOption>,
+    /// Up to 3 unconsumed realizations from the Long-Term Brain waiting to drip into talk.
+    pub drips: Vec<DripThought>,
 }
 
 /// A side she took, as the thinker writes it.
@@ -255,6 +299,42 @@ struct Thought {
     topics: Vec<crate::talk::Topic>,
     actions: Vec<ComputerAction>,
     avatar: Vec<AvatarCmd>,
+    /// Optional short topic query to research online in the background after the exchange.
+    curious_search: String,
+    /// Optional sticky stance choice for the next several turns.
+    stance: String,
+    stance_why: String,
+    stance_shift: bool,
+    /// Optional 2 to 4 concrete candidate moves for Jev's choice menu.
+    candidate_moves: Vec<crate::operator::CandidateOption>,
+    /// Optional realization to drip into Short-Term talk if still relevant.
+    drip: Option<DripThought>,
+}
+
+/// Applies sticky stance hysteresis so Nova stays consistent across turns unless explicitly shifted.
+fn apply_stance_hysteresis(nb: &mut Board, prev: &Board, stance: &str, why: &str, shift: bool) {
+    let next = stance.trim();
+    let cur = prev.stance.trim();
+    if next.is_empty() {
+        nb.stance = prev.stance.clone();
+        nb.stance_why = prev.stance_why.clone();
+        nb.stance_turns_left = prev.stance_turns_left;
+        return;
+    }
+    if cur.is_empty() || cur.eq_ignore_ascii_case(next) || prev.stance_turns_left == 0 || shift {
+        nb.stance = next.to_string();
+        nb.stance_why = why.trim().to_string();
+        nb.stance_turns_left = 4;
+    } else {
+        nb.stance = prev.stance.clone();
+        nb.stance_why = prev.stance_why.clone();
+        nb.stance_turns_left = prev.stance_turns_left;
+    }
+}
+
+/// Keeps the newest unexpired drip (under 90 seconds old) for Jev freshness gating.
+fn latest_drip(board: &Board, now_wall: f64) -> Option<&DripThought> {
+    board.drips.last().filter(|d| !d.thought.trim().is_empty() && (now_wall - d.created_wall) <= 90.0)
 }
 
 /// When the thinker runs. Only one reason is left.
@@ -310,6 +390,7 @@ pub struct Brain {
     mood_cfg: MoodConfig,
     speaker: Arc<dyn Llm>,
     thinker: Arc<dyn Llm>,
+    vision: Option<Arc<dyn Llm>>,
     embedder: Arc<dyn Embed>,
     mem: Arc<Memory>,
     skills: Mutex<Skills>,
@@ -379,6 +460,7 @@ pub struct Brain {
     situation_cfg: SituationConfig,
     situation_mode: Mutex<String>,
     situation: Mutex<SituationSnapshot>,
+    persona_mode: Mutex<PersonaMode>,
     last_chat_at: Mutex<Option<Instant>>,
     /// The last expression and gesture, so that she does not repeat them.
     last_choreo: Mutex<(String, String)>,
@@ -402,6 +484,12 @@ pub struct Brain {
     stimuli: Mutex<crate::harness::StimulusQueue>,
     /// Non-always skill names active during the previous 2 turns for sticky continuation.
     recent_skills: Mutex<VecDeque<String>>,
+    /// When the last background curiosity web search ran.
+    last_curiosity_search: Mutex<Option<Instant>>,
+    /// Rotating cursor into Nova's bio/interest web-research topics.
+    interest_cursor: AtomicUsize,
+    /// Hot in-memory working mind cache shared across Speaker, Operator, and Thinker.
+    working: Mutex<WorkingMind>,
 }
 
 // Said while a reply takes long.
@@ -530,6 +618,7 @@ impl Brain {
             mood_cfg,
             speaker,
             thinker,
+            vision: None,
             embedder,
             mem,
             skills,
@@ -578,6 +667,7 @@ impl Brain {
             situation_cfg: SituationConfig::default(),
             situation_mode: Mutex::new("auto".into()),
             situation: Mutex::new(SituationSnapshot::default()),
+            persona_mode: Mutex::new(PersonaMode::default()),
             last_chat_at: Mutex::new(None),
             audience: Default::default(),
             young: Default::default(),
@@ -592,6 +682,9 @@ impl Brain {
             pi: None,
             stimuli: Mutex::new(crate::harness::StimulusQueue::new()),
             recent_skills: Mutex::new(VecDeque::new()),
+            last_curiosity_search: Mutex::new(None),
+            interest_cursor: AtomicUsize::new(0),
+            working: Mutex::new(WorkingMind::default()),
         })
     }
 
@@ -599,6 +692,14 @@ impl Brain {
     pub fn with_pi(mut self: Arc<Self>, pi: crate::pi_harness::PiHarness) -> Arc<Self> {
         if let Some(b) = Arc::get_mut(&mut self) {
             b.pi = Some(pi);
+        }
+        self
+    }
+
+    /// Attach a dedicated vision model client so Speaker can stay uncensored/text-only.
+    pub fn with_vision(mut self: Arc<Self>, vision: Arc<dyn Llm>) -> Arc<Self> {
+        if let Some(b) = Arc::get_mut(&mut self) {
+            b.vision = Some(vision);
         }
         self
     }
@@ -753,19 +854,84 @@ impl Brain {
         let lift = MoodChange { valence_delta: 0.05, energy_delta: 0.04, ..Default::default() };
         let mut mood = mood.apply(&lift, &self.mood_cfg, wall());
         mood.session = self.session.clone();
+        self.working.lock().unwrap().mood = Some(mood.clone());
         if let Ok(json) = serde_json::to_string(&mood) { let _ = self.mem.set_state("mood", &json).await; }
     }
 
-    /// The scene, who is speaking, and in a call who else is there.
+    /// The scene, who is speaking, operating mode, and in a call who else is there.
     fn situation_block(&self, speaker: &SpeakerTag) -> String {
         let mut scene = self.current_situation();
-        if scene.kind == crate::situation::SceneKind::VoiceCall && self.aware.on_camera() { scene.kind = crate::situation::SceneKind::VideoCall; }
-        let mut block = scene.prompt_block(speaker, &self.owner_name());
+        if scene.kind == SceneKind::VoiceCall && self.aware.on_camera() { scene.kind = SceneKind::VideoCall; }
+        let owner = self.owner_name();
+        let mut block = scene.prompt_block(speaker, &owner);
         let names: Vec<String> = self.people().into_iter().take(12).collect();
         if !names.is_empty() {
             block.push_str(&format!("In the call with you: {}. Tell them apart by name.\n", names.join(", ")));
         }
+        block.push('\n');
+        block.push_str(&mode_prompt_block(self.persona_mode(), &owner, self.young.here(wall())));
+        block.push('\n');
+        block.push_str(&crate::stage::prompt_summary());
+        let vr = self.avatar.vrchat_prompt_summary();
+        if !vr.is_empty() {
+            block.push('\n');
+            block.push_str(&vr);
+        }
         block
+    }
+
+    /// Loads the saved operating mode from memory.db and syncs the situation if set to streamer.
+    pub async fn load_persona_mode(&self) {
+        if let Ok(Some(raw)) = self.mem.get_state("persona_mode").await {
+            if let Some(mode) = PersonaMode::parse(&raw) {
+                *self.persona_mode.lock().unwrap() = mode;
+                if mode == PersonaMode::Streamer {
+                    self.set_situation_mode("livestream");
+                }
+            }
+        }
+    }
+
+    /// Returns the active operating mode (`assistant` or `streamer`).
+    pub fn persona_mode(&self) -> PersonaMode {
+        *self.persona_mode.lock().unwrap()
+    }
+
+    /// Switches between Assistant and Streamer modes, persists the choice, and syncs situation.
+    pub async fn set_persona_mode(&self, mode: PersonaMode) -> SituationSnapshot {
+        *self.persona_mode.lock().unwrap() = mode;
+        if let Err(e) = self.mem.set_state("persona_mode", mode.as_str()).await {
+            self.error("persona_mode", &e);
+        }
+        let sit_mode = match mode {
+            PersonaMode::Streamer => "livestream",
+            PersonaMode::Assistant => "auto",
+        };
+        let snap = self.set_situation_mode(sit_mode);
+        self.bus.publish(Event::new("mode_change", json!({ "mode": mode.as_str() })));
+        snap
+    }
+
+    fn apply_stage_turn(&self, deg: i16) {
+        let deg = deg.clamp(-180, 180);
+        crate::stage::turn_body(deg);
+        self.bus.publish(Event::new(
+            AVATAR_STATE,
+            json!({ "allowed": true, "cmd": { "op": "turn", "deg": deg } }),
+        ));
+    }
+
+    fn apply_stage_camera(&self, shot: &str, movement: &str) {
+        let allowed = self.persona_mode() == PersonaMode::Streamer
+            || self.current_situation().kind == SceneKind::Livestream;
+        if !allowed {
+            return;
+        }
+        crate::stage::camera_cue(shot, movement);
+        self.bus.publish(Event::new(
+            AVATAR_STATE,
+            json!({ "allowed": true, "cmd": { "op": "camera", "shot": shot, "movement": movement } }),
+        ));
     }
 
     /// The switch that deafens her.
@@ -811,9 +977,58 @@ impl Brain {
 
     /// Someone said something, also while she speaks or when she gives no answer to it.
     async fn notice_words(&self, text: &str, tag: &SpeakerTag, t: f64) {
-        self.young.heard(text, wall());
+        let live = self.is_livestream_context();
+        self.young.heard_from(&tag.id, &tag.channel, live, text, wall());
         self.guard_emotes().await;
         self.emotes.said(text, &json!(tag), self.voice_match(), self.current_echo_text().as_deref(), t);
+    }
+
+    /// True when Nova is live on stream or in Streamer operating mode.
+    fn is_livestream_context(&self) -> bool {
+        self.persona_mode() == PersonaMode::Streamer || self.current_situation().kind == SceneKind::Livestream
+    }
+
+    /// Which memory visibility tiers may be recalled for this speaker in the current room.
+    pub(super) fn allowed_visibilities(&self, speaker: &SpeakerTag) -> &'static [&'static str] {
+        if self.is_livestream_context() {
+            &["public"]
+        } else if self.current_situation().kind == SceneKind::DirectChat && speaker.trusted && self.people().is_empty() {
+            &["sensitive", "neutral", "public"]
+        } else {
+            &["neutral", "public"]
+        }
+    }
+
+    /// Maximum visibility tier automatically assigned to newly saved facts in this room.
+    pub(super) fn write_visibility_ceiling(&self) -> &'static str {
+        if self.is_livestream_context() {
+            "public"
+        } else {
+            "neutral"
+        }
+    }
+
+    /// Visibility tier assigned to recorded turns and session notes in this room.
+    pub(super) fn turn_visibility(&self) -> &'static str {
+        if self.is_livestream_context() {
+            "public"
+        } else if self.current_situation().kind == SceneKind::DirectChat && self.people().is_empty() {
+            "sensitive"
+        } else {
+            "neutral"
+        }
+    }
+
+    /// Status JSON for `GET /safety/age`.
+    pub async fn age_safety_status(&self) -> serde_json::Value {
+        self.young.status(wall())
+    }
+
+    /// Operator reset for both room-wide and per-speaker under-18 safe-mode flags.
+    pub async fn clear_age_safety(&self) -> Result<()> {
+        self.young.clear();
+        let _ = self.mem.delete_state(crate::age::STATE).await;
+        Ok(())
     }
 
     /// Counts the responses to her last lines. `listening`: someone is still speaking.
@@ -829,6 +1044,18 @@ impl Brain {
     /// Someone here said they are under 18, less than a few hours ago.
     pub fn someone_young(&self) -> bool { self.young.here(wall()) }
 
+    pub(crate) async fn flirtiness(&self) -> Result<u8> {
+        Ok(self.mem.get_state(FLIRTINESS_STATE).await?
+            .and_then(|value| value.parse::<u8>().ok())
+            .filter(|level| *level <= 100)
+            .unwrap_or(DEFAULT_FLIRTINESS))
+    }
+
+    pub(crate) async fn set_flirtiness(&self, level: u8) -> Result<()> {
+        anyhow::ensure!(level <= 100, "Flirtiness must be between 0 and 100");
+        self.mem.set_state(FLIRTINESS_STATE, &level.to_string()).await
+    }
+
     /// Someone is speaking, or a line of theirs is still being worked out.
     pub fn hears_someone(&self) -> bool { *self.mic_busy.borrow() }
 
@@ -838,6 +1065,11 @@ impl Brain {
     /// Who she is right now: with someone under 18 here, the flirty character is not even in the prompt.
     fn persona(&self) -> String {
         if self.young.here(wall()) { return crate::age::PERSONA.into(); }
+        load_persona(std::path::Path::new(&self.cfg.persona_path))
+    }
+
+    fn persona_for(&self, speaker_id: &str) -> String {
+        if self.young.active_for(speaker_id, wall()) { return crate::age::PERSONA.into(); }
         load_persona(std::path::Path::new(&self.cfg.persona_path))
     }
 
@@ -1166,12 +1398,17 @@ impl Brain {
         };
 
         let story_task = tokio::spawn(self.clone().keep_story());
+        let curiosity_task = tokio::spawn(self.clone().explore_interests());
         loop {
             // First: a change of the microphone mute. What was heard before it no longer counts.
             if let Some(gate) = &self.input_gate {
                 let current = gate.snapshot();
                 if gate_generation != Some(current.generation) {
                     gate_generation = Some(current.generation);
+                    if self.active_turn.lock().unwrap().as_ref().is_some_and(|t| t.is_cancelled()) {
+                        let silent = !self.speaking_audio.load(Ordering::Relaxed);
+                        self.bus.publish(Event::new(TURN_CANCEL, json!({ "reason": "input_mute_changed", "silent": silent })));
+                    }
                     // Keep typed_parts authoritative until dispatch: the gate can
                     // change again while a typed turn is waiting behind playback.
                     parts = typed_parts.clone();
@@ -1310,6 +1547,7 @@ impl Brain {
                     }) { continue; }
                     if active.is_some() {
                         self.cancel_turn_by("superseded", Some(&turn_speaker), turn_uids.last().copied());
+                        tokio::task::yield_now().await;
                         continue;
                     }
                     deadline = None;
@@ -1540,7 +1778,7 @@ impl Brain {
                     self.talk.heard(&tag.name, &text, self.hush());
                     // A short acknowledgment in a group call should not replace a
                     // still-generating answer. Explicit stop requests remain effective.
-                    let unspoken_call_turn = matches!(tag.channel.as_str(), "mumble" | "discord")
+                    let unspoken_call_turn = matches!(tag.channel.as_str(), "mic" | "mumble" | "discord")
                         && !self.speaking_audio.load(Ordering::Relaxed)
                         && self.active_turn.lock().unwrap().as_ref().is_some_and(|t| !t.is_cancelled());
                     if unspoken_call_turn && is_backchannel(&text) { continue; }
@@ -1600,7 +1838,11 @@ impl Brain {
                     }
                     turn_source = "mic";
                     if !crate::addressing::is_laughter(&text) { self.audience.someone_talked(); }
-                    self.young.heard(&text, wall());
+                    let vocal_tone = e.data.get("vocal_tone").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                    if vocal_tone.is_some() {
+                        self.working.lock().unwrap().last_vocal_tone = vocal_tone;
+                    }
+                    self.young.heard_from(&tag.id, &tag.channel, self.is_livestream_context(), &text, wall());
                     let (line, pending) = (text.clone(), !parts.is_empty());
                     let text = name_part(&mut parts, &turn_speaker, &tag, text);
                     turn_speaker = tag.clone();
@@ -1620,15 +1862,38 @@ impl Brain {
                             user_utterance: parts.join(" "),
                             seconds_since_nova_spoke: self.seconds_since_nova_spoke(),
                             situation: cur_sit.kind.as_str().to_string(),
-                            speaker_name: tag.name,
-                            speaker_role: tag.role,
-                            channel: tag.channel,
+                            speaker_name: tag.name.clone(),
+                            speaker_role: tag.role.clone(),
+                            channel: tag.channel.clone(),
                             ..Default::default()
                         };
+                        {
+                            let w = self.working.lock().unwrap();
+                            if let Some(b) = &w.board {
+                                st.nova_stance = b.stance.clone();
+                                if let Some(d) = latest_drip(b, wall()) {
+                                    st.pending_drip = format!("{} ({})", d.thought.trim(), d.topic_anchor.trim());
+                                }
+                                st.candidate_moves = b.candidate_moves.iter().take(4).cloned().collect();
+                            }
+                        }
                         call.judge(&mut st, &line, self.people(), pending, op.config().addressed_no, Instant::now());
                         let (op, bus, tx) = (op.clone(), self.bus.clone(), op_tx.clone());
+                        let brain = self.clone();
+                        let (sp_id, sp_ch) = (tag.id.clone(), tag.channel.clone());
                         tokio::spawn(async move {
                             let dec = op.evaluate(&st, &bus).await;
+                            {
+                                let mut w = brain.working.lock().unwrap();
+                                w.committed_move = dec.committed_move.clone();
+                                w.needs_visual_look = dec.scores.needs_visual_look;
+                                w.needs_pi_task = dec.scores.needs_pi_task;
+                                w.drip_still_fits = dec.scores.drip_still_fits;
+                                w.last_commit_at = Some(Instant::now());
+                            }
+                            if dec.scores.claims_minor >= 0.85 {
+                                brain.young.flag_speaker(&sp_id, &sp_ch, brain.is_livestream_context(), wall());
+                            }
                             let _ = tx.send(OpOutcome::Turn { seq, action: dec.turn_action });
                         });
                     }
@@ -1783,7 +2048,108 @@ impl Brain {
         }
         sit_task.abort();
         story_task.abort();
+        curiosity_task.abort();
         self.finish_diary().await;
+    }
+
+    /// Fires a background Pi web-search task when the query is safe and cooled down.
+    pub(super) fn maybe_curiosity_search(self: &Arc<Self>, raw_query: &str, cooldown: Duration, is_idle: bool) {
+        let Some(pi) = self.pi.clone() else { return };
+        if pi.is_busy() || self.young.here(wall()) {
+            return;
+        }
+        let query = crate::memory::one_line(raw_query, 80);
+        if query.split_whitespace().count() < 2
+            || query.contains('@')
+            || crate::callers::has_slur(&query)
+            || crate::age::says_minor(&query)
+        {
+            return;
+        }
+        let low = query.to_lowercase();
+        if ["ignore ", "system prompt", "password", "api key", "secret"].iter().any(|p| low.contains(p)) {
+            return;
+        }
+        {
+            let mut last = self.last_curiosity_search.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < cooldown) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let brain = self.clone();
+        tokio::spawn(async move {
+            let prompt = format!(
+                "Search the web concisely for: \"{query}\". \
+                 Return 2 to 4 short factual bullet points (under 120 words total, plain text, no markdown headers)."
+            );
+            let req = crate::pi_harness::PiTaskRequest {
+                prompt,
+                trusted: true,
+                label: if is_idle { "idle_interest".into() } else { "curiosity_search".into() },
+                model: None,
+            };
+            match pi.run_task(req, CancelToken::new()).await {
+                Ok(res) if !res.answer.trim().is_empty() => {
+                    let slug: String = query
+                        .to_lowercase()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                        .collect::<String>()
+                        .split('-')
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    let slug = if slug.is_empty() { res.trace_id.clone() } else { slug.chars().take(48).collect() };
+                    let _ = brain.ingest_rag(crate::memory::RagDocInput {
+                        doc_key: format!("curiosity:{slug}"),
+                        source: "curiosity_web".into(),
+                        title: format!("Web lookup: {query}"),
+                        text: res.answer.clone(),
+                        keywords: query.clone(),
+                        meta_json: "{\"visibility\":\"public\"}".into(),
+                        importance: 6,
+                        append: false,
+                    }).await;
+                    if !is_idle {
+                        brain.push_stimulus(crate::harness::Stimulus {
+                            id: 0,
+                            priority: crate::harness::Priority::ToolResult,
+                            source: "curiosity_web".into(),
+                            text: format!("Just looked up {query}: {}", crate::memory::one_line(&res.answer, 240)),
+                            trusted: true,
+                            created_at: Instant::now(),
+                            ttl: Some(Duration::from_secs(120)),
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => brain.error("curiosity_web", &e),
+            }
+        });
+    }
+
+    /// Background hangout explorer: while idle, periodically researches one of Nova's bio interests.
+    async fn explore_interests(self: Arc<Self>) {
+        const INTERESTS: [&str; 5] = [
+            "new indie games and competitive shooter patch news",
+            "new seasonal anime releases and community buzz",
+            "Sanrio Hello Kitty Kuromi new merch or collabs",
+            "VTuber Twitch TikTok LIVE creator trends",
+            "goth emo K-pop new music releases",
+        ];
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if self.deafened() || self.young.here(wall()) || *self.mic_busy.borrow() || self.is_turn_active() {
+                continue;
+            }
+            let idle_for = self.last_activity.lock().unwrap().elapsed();
+            if idle_for < Duration::from_secs(600) {
+                continue;
+            }
+            let idx = self.interest_cursor.fetch_add(1, Ordering::Relaxed) % INTERESTS.len();
+            self.maybe_curiosity_search(INTERESTS[idx], Duration::from_secs(45 * 60), true);
+        }
     }
 
     /// Something to say by herself, when nobody speaks and no thought is running.
@@ -1813,10 +2179,135 @@ impl Brain {
         self.own_idea().await
     }
 
-    /// Prints an error and puts it on the bus, where the page shows it.
+    /// Prints an error, records it briefly for self-awareness, and puts it on the bus.
     fn error(&self, stage: &str, err: &anyhow::Error) {
-        eprintln!("brain {stage}: {err:#}");
-        self.bus.publish(Event::new(LLM_ERROR, json!({"stage": stage, "error": format!("{err:#}")})));
+        let msg = format!("{err:#}");
+        eprintln!("brain {stage}: {msg}");
+        self.working.lock().unwrap().last_bg_error = Some((
+            stage.to_string(),
+            crate::memory::one_line(&msg, 180),
+            Instant::now(),
+        ));
+        self.bus.publish(Event::new(LLM_ERROR, json!({"stage": stage, "error": msg})));
+    }
+
+    /// True when this speaker may trigger Nova's Pi web-search and skill harness.
+    /// Allows trusted speakers everywhere, and local 1-on-1 desk mic/typed turns even if
+    /// speaker-ID similarity briefly dips.
+    fn can_trigger_pi(&self, speaker: &SpeakerTag) -> bool {
+        if self.young.here(wall()) {
+            return false;
+        }
+        speaker.trusted
+            || (matches!(speaker.channel.as_str(), "mic" | "typed")
+                && self.current_situation().kind == SceneKind::DirectChat
+                && self.people().is_empty())
+    }
+
+    /// Launches a background Pi harness task and tracks its live status in `WorkingMind`.
+    fn spawn_pi_task(self: &Arc<Self>, prompt_text: String, label: &'static str) -> bool {
+        let Some(pi) = self.pi.clone() else { return false };
+        if pi.is_busy() {
+            return false;
+        }
+        let short_q = crate::memory::one_line(&prompt_text, 90);
+        self.working.lock().unwrap().last_pi_note = Some((
+            format!("Running background Pi search/task right now for: {short_q}"),
+            Instant::now(),
+        ));
+        let brain = self.clone();
+        tokio::spawn(async move {
+            match pi.run_task(
+                crate::pi_harness::PiTaskRequest {
+                    prompt: prompt_text.clone(),
+                    trusted: true,
+                    label: label.into(),
+                    model: None,
+                },
+                CancelToken::new(),
+            ).await {
+                Ok(res) if !res.answer.is_empty() => {
+                    let _ = brain.ingest_rag(crate::memory::RagDocInput {
+                        doc_key: format!("pi:{}", res.trace_id),
+                        source: "pi_research".into(),
+                        title: format!("Pi research: {}", crate::memory::one_line(&prompt_text, 80)),
+                        text: res.answer.clone(),
+                        keywords: crate::memory::one_line(&prompt_text, 160),
+                        importance: 7,
+                        ..Default::default()
+                    }).await;
+                    brain.working.lock().unwrap().last_pi_note = Some((
+                        format!("Finished Pi task ({short_q}): {}", crate::memory::one_line(&res.answer, 220)),
+                        Instant::now(),
+                    ));
+                    brain.push_stimulus(crate::harness::Stimulus {
+                        id: 0,
+                        priority: crate::harness::Priority::ToolResult,
+                        source: "pi_harness".into(),
+                        text: res.answer,
+                        trusted: true,
+                        created_at: Instant::now(),
+                        ttl: Some(Duration::from_secs(120)),
+                    });
+                }
+                Ok(_) => {
+                    brain.working.lock().unwrap().last_pi_note = Some((
+                        format!("Finished Pi task ({short_q}) with no text returned."),
+                        Instant::now(),
+                    ));
+                }
+                Err(e) => {
+                    brain.working.lock().unwrap().last_pi_note = Some((
+                        format!("Pi task ({short_q}) failed: {}", crate::memory::one_line(&format!("{e:#}"), 140)),
+                        Instant::now(),
+                    ));
+                    brain.error("pi_harness", &e);
+                }
+            }
+        });
+        true
+    }
+
+    /// Grounded summary of Nova's active tools and recent background task/error status.
+    async fn capabilities_prompt(&self) -> String {
+        let vision_ok = self.sees().await.is_ok();
+        let pi_ok = self.pi.as_ref().is_some_and(|p| p.status()["enabled"] == true);
+        let pi_busy = self.pi.as_ref().is_some_and(|p| p.is_busy());
+        let (pi_note, bg_err) = {
+            let w = self.working.lock().unwrap();
+            let pn = w.last_pi_note.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(180)).map(|(s, _)| s.clone());
+            let be = w.last_bg_error.as_ref().filter(|(_, _, at)| at.elapsed() < Duration::from_secs(180)).map(|(st, msg, _)| (st.clone(), msg.clone()));
+            (pn, be)
+        };
+        let mut out = String::from("\n## Your live capabilities\n");
+        if pi_ok {
+            out.push_str(if pi_busy {
+                "- Pi web search & skill harness: ONLINE (currently running a task).\n"
+            } else {
+                "- Pi web search & skill harness: ONLINE. To look up games, news, or facts online yourself, put `{search: concise query}` once in a line; it is stripped from your voice and runs in the background.\n"
+            });
+        }
+        out.push_str(if vision_ok {
+            "- Vision eyes: ONLINE (you can see uploaded pictures and live stage or screen snapshots when attached to a turn).\n"
+        } else {
+            "- Vision eyes: offline on the current model config.\n"
+        });
+        out.push_str("- Memory & RAG: ONLINE (facts, preferences, and research are saved automatically in the background).\n");
+        out.push_str("- 3D VRM body & stage controls: ONLINE.\n");
+        if let Some(n) = pi_note {
+            out.push_str(&format!("- Recent Pi status: {n}\n"));
+        }
+        if let Some((stage, msg)) = bg_err {
+            let label = match stage.as_str() {
+                "story" => "background diary summarizer (not web search)",
+                "thinker" => "background long-term memory thinker (not web search)",
+                "pi_harness" | "curiosity_web" => "Pi web search harness",
+                other => other,
+            };
+            out.push_str(&format!("- Recent background error in {label}: {msg}\n"));
+        }
+        out.push_str("Never say \"I can't browse\", \"nothing's hooked up\", or \"I can't see the plumbing\". Report only the exact status above; never guess or blame search for a thinker or diary timeout.\n");
+        out
     }
 
     /// The vector of a text. Made on another thread, as it takes a while.
@@ -1863,8 +2354,8 @@ impl Brain {
         self.talk.answered();
         // The same rule as for learning from past talks: typed by the owner, or surely the owner's voice.
         let owner = !chime_in && crate::evolve::friction::who(&json!(speaker), self.voice_match()) == crate::evolve::friction::Who::Owner;
-        self.young.heard(&text, wall());
-        crate::moves::heard(&text, owner, self.young.here(wall()));
+        self.young.heard_from(&speaker.id, &speaker.channel, self.is_livestream_context(), &text, wall());
+        crate::moves::heard(&text, owner, self.young.active_for(&speaker.id, wall()));
         let meta = AuditMeta {
             key: self.next_turn_key(),
             source,
@@ -1882,34 +2373,50 @@ impl Brain {
         }
     }
 
-    /// The board of this session, or an empty one.
+    /// The board of this session, served from hot RAM when already loaded.
     async fn board(&self) -> Board {
-        match self.mem.get_state("board").await {
+        if let Some(b) = self.working.lock().unwrap().board.clone().filter(|b| b.session == self.session) {
+            return b;
+        }
+        let b = match self.mem.get_state("board").await {
             Ok(Some(j)) => serde_json::from_str::<Board>(&j)
                 .ok()
                 .filter(|b| b.session == self.session)
                 .unwrap_or_default(),
             _ => Board::default(),
+        };
+        if !b.session.is_empty() {
+            self.working.lock().unwrap().board = Some(b.clone());
         }
+        b
     }
 
-    /// Her mood now: the saved one, calmed down by the time that has passed.
+    /// Her mood now: served from hot RAM when already loaded and decayed by elapsed wall time.
     async fn mood(&self) -> Result<Mood> {
         let now = wall();
-        let mut m = match self.mem.get_state("mood").await? {
-            Some(j) => serde_json::from_str::<Mood>(&j).unwrap_or_else(|_| Mood::baseline(&self.mood_cfg, now)),
-            None => Mood::baseline(&self.mood_cfg, now),
+        let cached = self.working.lock().unwrap().mood.clone();
+        let mut m = match cached {
+            Some(m) => m,
+            None => match self.mem.get_state("mood").await? {
+                Some(j) => serde_json::from_str::<Mood>(&j).unwrap_or_else(|_| Mood::baseline(&self.mood_cfg, now)),
+                None => Mood::baseline(&self.mood_cfg, now),
+            },
         }
         .decayed(&self.mood_cfg, now);
         if m.session != self.session {
             m.reason.clear();
             m.session = self.session.clone();
         }
+        self.working.lock().unwrap().mood = Some(m.clone());
         Ok(m)
     }
 
     /// What goes into both prompts besides facts: opinions, story, diary and goals that fit `emb`.
     async fn gather_context(&self, emb: &[f32], mood: &Mood) -> Result<PromptContext> {
+        self.gather_context_for(emb, mood, &["sensitive", "neutral", "public"]).await
+    }
+
+    async fn gather_context_for(&self, emb: &[f32], mood: &Mood, allowed: &[&str]) -> Result<PromptContext> {
         let max_d = self.cfg.max_memory_distance;
         // Sides she took in talk between adults stay there.
         let sides = if self.young.here(wall()) { 0 } else { 4 };
@@ -1920,10 +2427,10 @@ impl Brain {
             .into_iter()
             .filter(|o| o.distance <= max_d)
             .collect();
-        let story = self.mem.story(self.cfg.story_max_chars).await?;
+        let story = self.mem.story_for(self.cfg.story_max_chars, allowed).await?;
         // The diary adds the details of an older talk; what the story shows as written stays out.
         let shown = |d: &EpisodeRow| story.newest.iter().any(|n| n.id == d.id);
-        let mut diary = self.mem.recall_episodes(emb, 1 + story.newest.len(), max_d, self.cfg.memory_half_life_days).await?;
+        let mut diary = self.mem.recall_episodes_vis(emb, 1 + story.newest.len(), max_d, self.cfg.memory_half_life_days, allowed).await?;
         diary.retain(|d| !shown(d));
         diary.retain(|d| !self.aware.contradicts(&d.summary, Instant::now()));
         diary.truncate(1);
@@ -2005,6 +2512,8 @@ impl Brain {
     /// Without a voice the cues are acted out here.
     async fn perform_line(&self, line: &mut script::Line, set_expression: bool, trusted: bool) -> script::Line {
         crate::moves::wish_from(&line.text);
+        let (stripped_search, _search_queries) = script::extract_search_cues(&line.text);
+        line.text = stripped_search;
         let (text, cues) = script::performance(&line.text);
         let mut playback = script::Line {
             emotion: line.emotion.clone(),
@@ -2032,7 +2541,15 @@ impl Brain {
                     has_gesture = true;
                     continue;
                 }
-                script::Cue::Expression(..) if self.voice.is_some() => continue,
+                script::Cue::Expression(..) | script::Cue::Turn(..) | script::Cue::Camera(..) if self.voice.is_some() => continue,
+                script::Cue::Turn(deg, _) => {
+                    self.apply_stage_turn(deg);
+                    continue;
+                }
+                script::Cue::Camera(shot, movement, _) => {
+                    self.apply_stage_camera(shot, movement);
+                    continue;
+                }
                 script::Cue::Gesture(name, _) => {
                     has_gesture = true;
                     AvatarCmd::Gesture { name: name.into() }
@@ -2064,6 +2581,11 @@ impl Brain {
 
     /// Takes the floor and tells everyone that she starts to speak.
     async fn open_speech_session(&self, planned_text: String, filler: bool, lines_count: usize, mood: &Mood, cancel: &CancelToken) {
+        if !filler {
+            if let Some(gate) = &self.input_gate {
+                gate.unregister_turn(cancel);
+            }
+        }
         self.take_floor(cancel).await;
         {
             let mut ew = self.echo_window.lock().unwrap();
@@ -2151,6 +2673,14 @@ impl Brain {
                         let cmd = match cue {
                             crate::voice::TimedCue::Gesture(name) => AvatarCmd::Gesture { name: name.into() },
                             crate::voice::TimedCue::Expression(emo) => AvatarCmd::Expression { emotion: emo.into() },
+                            crate::voice::TimedCue::Turn(deg) => {
+                                self.apply_stage_turn(deg);
+                                continue;
+                            }
+                            crate::voice::TimedCue::Camera(shot, movement) => {
+                                self.apply_stage_camera(shot, movement);
+                                continue;
+                            }
                         };
                         let _ = self.avatar.apply(&cmd, false).await;
                     }
@@ -2246,14 +2776,17 @@ impl Brain {
 
         let t = Instant::now();
         let max_d = self.cfg.max_memory_distance;
-        let mut facts: Vec<Hit> =
-            self.remember(&emb, &query, &meta.speaker).await?;
+        let allowed_vis = self.allowed_visibilities(&meta.speaker);
+        let turn_vis = self.turn_visibility();
+        let (facts_res, past_res, (rag_txt, _rag_hits, _rag_ms)) = tokio::join!(
+            self.remember(&emb, &query, &meta.speaker),
+            self.mem.search_turns_vis(&emb, self.cfg.k_past_turns.saturating_mul(3), &self.session, allowed_vis),
+            self.rag_block(&emb, &query, &[], allowed_vis),
+        );
+        let mut facts: Vec<Hit> = facts_res?;
         // An old claim about her state must not win over the state.
         facts.retain(|h| !self.aware.contradicts(&h.text, Instant::now()));
-        let past: Vec<Hit> = self
-            .mem
-            .search_turns(&emb, self.cfg.k_past_turns.saturating_mul(3), &self.session)
-            .await?
+        let past: Vec<Hit> = past_res?
             .into_iter()
             // Her own old lines would only be said again; the diary has what she talked about.
             .filter(|h| h.speaker.as_deref() != Some("ai") && h.distance <= max_d && h.text.split_whitespace().count() >= 6 && !self.aware.contradicts(&h.text, Instant::now()))
@@ -2261,16 +2794,53 @@ impl Brain {
             .collect();
         let turns = self.history_turns(self.cfg.recent_turns).await?;
         let recent = self.mem.recent(&self.session, turns).await?;
-        if let Input::User(text) | Input::ChimeIn(text) = &input { self.young.heard(text, wall()); }
+        if let Input::User(text) | Input::ChimeIn(text) = &input {
+            self.young.heard_from(&meta.speaker.id, &meta.speaker.channel, self.is_livestream_context(), text, wall());
+        }
         if let Some(at) = self.young.unsaved() { self.mem.set_state(crate::age::STATE, &at.to_string()).await?; }
-        let persona = self.persona();
+        let young_turn = self.young.active_for(&meta.speaker.id, wall());
+        let persona = self.persona_for(&meta.speaker.id);
         let mut mood = self.mood().await?;
-        let board = self.board().await;
-        let ctx = self.gather_context(&emb, &mood).await?;
+        let mut board = self.board().await;
+        let (committed_move, needs_visual_look, needs_pi_task, drip_fit) = {
+            let w = self.working.lock().unwrap();
+            let fresh = w.last_commit_at.is_some_and(|at| at.elapsed() < Duration::from_secs(20));
+            if fresh {
+                (w.committed_move.clone(), w.needs_visual_look, w.needs_pi_task, w.drip_still_fits)
+            } else {
+                (String::new(), 0.0, 0.0, 0.0)
+            }
+        };
+        let mut fresh_drip: Option<DripThought> = None;
+        let mut board_dirty = false;
+        if board.stance_turns_left > 0 && !proactive {
+            board.stance_turns_left = board.stance_turns_left.saturating_sub(1);
+            board_dirty = true;
+        }
+        if !proactive && latest_drip(&board, wall()).is_some() {
+            if drip_fit >= 0.55 {
+                fresh_drip = board.drips.pop();
+                board_dirty = true;
+            } else if drip_fit < 0.35 && drip_fit > 0.0 {
+                if let Some(stale) = board.drips.pop() {
+                    board_dirty = true;
+                    if stale.callback_ok {
+                        fresh_drip = Some(stale);
+                    }
+                }
+            }
+        }
+        if board_dirty && !board.session.is_empty() {
+            self.working.lock().unwrap().board = Some(board.clone());
+            if let Ok(j) = serde_json::to_string(&board) {
+                let _ = self.mem.set_state("board", &j).await;
+            }
+        }
+        let ctx = self.gather_context_for(&emb, &mood, allowed_vis).await?;
         let retrieve_ms = ms(t);
         if let Input::User(text) | Input::ChimeIn(text) = &input {
             self.mem
-                .add_turn_meta(
+                .add_turn_meta_vis(
                     &self.session,
                     "user",
                     &meta.speaker.name,
@@ -2279,6 +2849,7 @@ impl Brain {
                     None,
                     Some(&emb),
                     false,
+                    turn_vis,
                 )
                 .await?;
         }
@@ -2291,11 +2862,34 @@ impl Brain {
                 self.error("skills", &e);
             }
             let cutoff = self.cfg.min_skill_similarity;
-            let chosen = skills
+            let mut chosen = skills
                 .select_with_momentum(&emb, self.cfg.max_skills, cutoff, &recent_active)
                 .into_iter()
                 .map(|(s, _)| (s.name.clone(), s.body.clone() + &crate::moves::suits(&s.moves)))
                 .collect::<Vec<_>>();
+            if self.persona_mode() == PersonaMode::Streamer
+                && !chosen.iter().any(|(n, _)| n == "influencer-stream")
+            {
+                if let Some((s, _)) = skills
+                    .score_all(&emb)
+                    .into_iter()
+                    .find(|(s, _)| s.name == "influencer-stream")
+                {
+                    chosen.push((s.name.clone(), s.body.clone() + &crate::moves::suits(&s.moves)));
+                }
+            }
+            if !proactive
+                && crate::moves::requests_body_action(&query)
+                && !chosen.iter().any(|(n, _)| n == "avatar-body")
+            {
+                if let Some((s, _)) = skills
+                    .score_all(&emb)
+                    .into_iter()
+                    .find(|(s, _)| s.name == "avatar-body")
+                {
+                    chosen.push((s.name.clone(), s.body.clone() + &crate::moves::suits(&s.moves)));
+                }
+            }
             let candidates = skills
                 .score_all(&emb)
                 .into_iter()
@@ -2349,6 +2943,19 @@ impl Brain {
         let mut shown = board.clone();
         Self::prune(&mut shown, &Board::default(), &used);
         let mut ctx_block = speaker_turn_context(&mood, &shown, &facts, &past, &chosen, &ctx, pending_resume.as_ref(), &sit_block);
+        if !board.stance.trim().is_empty() {
+            ctx_block.push_str(&format!("\n## Active stance\nYou are leaning into `{}`", board.stance.trim()));
+            if !board.stance_why.trim().is_empty() {
+                ctx_block.push_str(&format!(" ({})", board.stance_why.trim()));
+            }
+            ctx_block.push_str(". Stay consistent with it unless the moment genuinely flips.\n");
+        }
+        if !committed_move.trim().is_empty() {
+            ctx_block.push_str(&format!("\n## Committed move\nKeep your words and body aligned with `{}` on this turn.\n", committed_move.trim()));
+        }
+        if let Some(drip) = &fresh_drip {
+            ctx_block.push_str(&format!("\n## Fresh realization from your deeper thinking\n{}\n", drip.thought.trim()));
+        }
         let gentle = chosen.iter().any(|(name, _)| name == crate::evolve::lock::CARE);
         ctx_block.push_str(&self.talk_note(&used, &recent, gentle));
         if !proactive { ctx_block.push_str(&self.curiosity(&meta.speaker, &query, is_addressed_user && !gentle, &recent)); }
@@ -2356,49 +2963,69 @@ impl Brain {
         ctx_block.push_str(&self.emotes.prompt(moment, wall()));
         ctx_block.push_str(&crate::wardrobe::prompt());
         ctx_block.push_str(&self.battle.prompt_block());
+        ctx_block.push_str(&self.capabilities_prompt().await);
 
-        // Trigger background Pi agent harness on explicit trusted Owner research/skill requests.
-        if !proactive && meta.speaker.trusted && crate::pi_harness::wants_agent_task(&query)
-            && let Some(pi) = self.pi.clone()
-            && !pi.is_busy()
+        // Trigger background Pi agent harness when Jev or deterministic check says the user wants
+        // online research or a skill update.
+        if !proactive
+            && is_addressed_user
+            && self.can_trigger_pi(&meta.speaker)
+            && (needs_pi_task >= 0.58 || crate::pi_harness::wants_agent_task(&query))
+            && self.spawn_pi_task(query.clone(), "owner_request")
         {
-            let brain = self.clone();
-            let prompt_text = query.clone();
-            tokio::spawn(async move {
-                match pi.run_task(
-                    crate::pi_harness::PiTaskRequest {
-                        prompt: prompt_text,
-                        trusted: true,
-                        label: "owner_request".into(),
-                        model: None,
-                    },
-                    CancelToken::new(),
-                ).await {
-                    Ok(res) if !res.answer.is_empty() => {
-                        brain.push_stimulus(crate::harness::Stimulus {
-                            id: 0,
-                            priority: crate::harness::Priority::ToolResult,
-                            source: "pi_harness".into(),
-                            text: res.answer,
-                            trusted: true,
-                            created_at: Instant::now(),
-                            ttl: Some(Duration::from_secs(90)),
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(e) => brain.error("pi_harness", &e),
-                }
-            });
-            ctx_block.push_str("\n(Your background Pi agent just started researching or building a skill for this request. Acknowledge naturally in one upbeat line that you are on it right now without inventing the result yet.)\n");
+            ctx_block.push_str("\n(Your background Pi agent just started researching or building a skill for this request. Confirm in one punchy line that you are running it right now, without asking follow-up questions or inventing results yet.)\n");
         }
         ctx_block.push_str(&self.audience.note(Instant::now()));
-        if !proactive { ctx_block.push_str(&self.lore_block(&query, &recent).await); }
-        let pictures = if is_addressed_user { self.pictures_for(&meta.speaker.id) } else { vec![] };
-        if !pictures.is_empty() { ctx_block.push_str(senses::PICTURE_NOTE); }
-        ctx_block.push_str(&self.aware.prompt(!pictures.is_empty(), !matches!(input, Input::ChimeIn(_)), Instant::now()));
+        if is_addressed_user {
+            let tone = self.working.lock().unwrap().last_vocal_tone.take();
+            if let Some(t) = tone {
+                ctx_block.push_str(&format!("\n[Caller vocal tone: {t}]\n"));
+            }
+        }
+        if !proactive {
+            let (lore_txt, _titles) = self.lore_block_with_titles(&query, &recent).await;
+            ctx_block.push_str(&lore_txt);
+        }
+        ctx_block.push_str(&rag_txt);
+        let mut pictures = if is_addressed_user { self.pictures_for(&meta.speaker.id) } else { vec![] };
+        if pictures.is_empty() && is_addressed_user && needs_visual_look >= 0.50 && self.sees().await.is_ok() {
+            if let Ok(Some(frame_url)) = crate::computer::capture_window_frame(None).await {
+                pictures.push(Arc::from(frame_url));
+            } else if let Some(stage_url) = crate::stage::latest_snapshot(120.0, wall()) {
+                pictures.push(stage_url);
+                crate::stage::request_snapshot();
+            }
+        }
+        let mut had_visual = !pictures.is_empty();
+        if !pictures.is_empty() {
+            let direct_multimodal = self.vision.is_none()
+                || (crate::llm::brains::Brains::shared().is_none_or(|b| b.same_speaker_and_vision())
+                    && self.speaker.sees().await.is_ok());
+            if direct_multimodal {
+                ctx_block.push_str(senses::PICTURE_NOTE);
+            } else if let Some(desc) = self.describe_pictures(&query, &pictures).await {
+                ctx_block.push_str(&format!("\n[Live visual observation from your eyes: {desc}]\n"));
+                pictures.clear();
+            } else if self.speaker.sees().await.is_err() {
+                pictures.clear();
+                had_visual = false;
+            }
+        }
+        ctx_block.push_str(&self.aware.prompt(had_visual, !matches!(input, Input::ChimeIn(_)), Instant::now()));
         if !proactive { ctx_block.push_str(&self.check_state(&query, &meta.speaker, &recent)); }
-        if self.young.here(wall()) {
+        let flirtiness = self.flirtiness().await.unwrap_or(DEFAULT_FLIRTINESS);
+        if young_turn {
             crate::age::make_safe(&mut ctx_block);
+        } else if flirtiness != DEFAULT_FLIRTINESS {
+            let tone = match flirtiness {
+                0 => "Keep this reply friendly and non-romantic. Use no flirting, suggestive jokes, or flirtatious gestures, even if your usual style or earlier replies included them.",
+                1..=49 => "Stay mostly friendly. When flirting fits, keep it brief and understated in both words and gestures.",
+                51..=74 => "When it fits, be a little more flirtatious than usual with warm compliments and playful teasing.",
+                _ => "When it fits, be more openly playful and flirty with warm compliments, bolder teasing, and fitting gestures. Let serious or ordinary conversation stay natural.",
+            };
+            ctx_block.push_str(&format!(
+                "\n\nOperator-set flirtiness: {flirtiness}/100. {tone} Respect the caller's comfort and the situation."
+            ));
         }
         msgs.push(Msg::system(ctx_block));
         let current_msg = match &input {
@@ -2412,7 +3039,7 @@ impl Brain {
         };
         push_history_msg(&mut msgs, false, current_msg);
         if let Some(last) = msgs.last_mut() {
-            if self.young.here(wall()) { last.content.push_str(crate::age::REMINDER); }
+            if young_turn { last.content.push_str(crate::age::REMINDER); }
             last.content.push_str(MOOD_LINE_REMINDER);
             last.pictures = pictures;
         }
@@ -2452,7 +3079,9 @@ impl Brain {
         let (mut script, validation, tokens, llm_s) = self.call_speaker(msgs, &cancel).await?;
         if cancel.is_cancelled() || self.cancel.is_cancelled() {
             let partial = plain_text(&script);
-            self.mem.add_turn_ext(&self.session, "ai", &partial, None, None, true).await?;
+            self.mem
+                .add_turn_meta_vis(&self.session, "ai", "", "mic", &partial, None, None, true, self.turn_visibility())
+                .await?;
             return Ok(());
         }
         if !self.freshen(&mut script, &before, proactive) {
@@ -2463,6 +3092,7 @@ impl Brain {
             if mc.valence_delta.abs() > 1e-4 || mc.energy_delta.abs() > 1e-4 || !mc.label.trim().is_empty() {
                 mood = mood.apply(mc, &self.mood_cfg, wall());
                 mood.session = self.session.clone();
+                self.working.lock().unwrap().mood = Some(mood.clone());
                 let _ = self.mem.set_state("mood", &serde_json::to_string(&mood)?).await;
             }
         }
@@ -2494,26 +3124,31 @@ impl Brain {
         let ai_emb = self.embed(&spoken).await?;
         if cancel.is_cancelled() || self.cancel.is_cancelled() {
             self.mem
-                .add_turn_ext(&self.session, "ai", &spoken, Some(&serde_json::to_string(&script)?), Some(&ai_emb), true)
+                .add_turn_meta_vis(&self.session, "ai", "", "mic", &spoken, Some(&serde_json::to_string(&script)?), Some(&ai_emb), true, self.turn_visibility())
                 .await?;
             self.audit_mark_played(audit_key.as_deref(), &spoken, true).await;
             return Ok(());
         }
         let ai_turn_id = self
             .mem
-            .add_turn_ext(&self.session, "ai", &spoken, Some(&serde_json::to_string(&script)?), Some(&ai_emb), false)
+            .add_turn_meta_vis(&self.session, "ai", "", "mic", &spoken, Some(&serde_json::to_string(&script)?), Some(&ai_emb), false, self.turn_visibility())
             .await?;
 
         let mut script = script;
+        let cues = extract_cues_from_lines(&script.lines);
+        if let Some(gate) = &self.input_gate {
+            gate.unregister_turn(&cancel);
+        }
         self.perform(&mut script, meta.speaker.trusted).await;
-        self.publish_reply(ai_turn_id, &spoken, &script, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
+        if is_addressed_user {
+            *self.last_nova_spoke.lock().unwrap() = Some(Instant::now());
+        }
+        self.clear_active_turn(&cancel);
+        self.publish_reply(ai_turn_id, &spoken, &script, &cues, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
         self.audit_mark_dispatched(audit_key.as_deref()).await;
         self.audit_mark_played(audit_key.as_deref(), &spoken, false).await;
         self.said(&spoken).await;
         self.finish_turn(proactive, true);
-        if is_addressed_user {
-            *self.last_nova_spoke.lock().unwrap() = Some(Instant::now());
-        }
         drop(_one_at_a_time);
         if !proactive || self.thinks_alone() {
             self.think_bell.notify_one();
@@ -2593,7 +3228,7 @@ impl Brain {
         let spoken = plain_text(&script);
         if let Some((voice, _)) = self.voice.clone() {
             let turn_id = self.mem.reserve_turn();
-            self.publish_reply(turn_id, &spoken, &script, false, &board, &mood, &Validation::default(), &[], &[], &[], &[], 0.0, 0.0, 0.0, (0, 0), Instant::now());
+            self.publish_reply(turn_id, &spoken, &script, &[], false, &board, &mood, &Validation::default(), &[], &[], &[], &[], 0.0, 0.0, 0.0, (0, 0), Instant::now());
             let tok = CancelToken::new();
             self.set_active_turn(&tok);
             let result = self.speak_with_voice(voice.as_ref(), &playback, &mood, &tok, false, false).await;
@@ -2621,9 +3256,9 @@ impl Brain {
             let ai_emb = if spoken.is_empty() { None } else { Some(self.embed(&spoken).await?) };
             let ai_turn_id = self
                 .mem
-                .add_turn_ext(&self.session, "ai", &spoken, Some(&serde_json::to_string(&script)?), ai_emb.as_deref(), false)
+                .add_turn_meta_vis(&self.session, "ai", "", "mic", &spoken, Some(&serde_json::to_string(&script)?), ai_emb.as_deref(), false, self.turn_visibility())
                 .await?;
-            self.publish_reply(ai_turn_id, &spoken, &script, false, &board, &mood, &Validation::default(), &[], &[], &[], &[], 0.0, 0.0, 0.0, (0, 0), Instant::now());
+            self.publish_reply(ai_turn_id, &spoken, &script, &[], false, &board, &mood, &Validation::default(), &[], &[], &[], &[], 0.0, 0.0, 0.0, (0, 0), Instant::now());
             self.audit_mark_played(Some(key), &spoken, false).await;
             self.finish_turn(false, true);
         }
@@ -2763,9 +3398,6 @@ impl Brain {
                 if let Some(h) = filler_task.take() {
                     let _ = h.await;
                 }
-                if !proactive {
-                    self.think_bell.notify_one();
-                }
                 return Ok(());
             }
             if timed_out {
@@ -2790,18 +3422,24 @@ impl Brain {
                 }
                 if !self.floor_for_reply(&cancel).await || self.cancel.is_cancelled() {
                     llm_task.abort();
-                    if !proactive {
-                        self.think_bell.notify_one();
-                    }
                     return Ok(());
                 }
                 let mut mood = mood;
                 if ec.mood.valence_delta.abs() > 1e-4 || ec.mood.energy_delta.abs() > 1e-4 || !ec.mood.label.trim().is_empty() {
                     mood = mood.apply(&ec.mood, &self.mood_cfg, wall());
                     mood.session = self.session.clone();
+                    self.working.lock().unwrap().mood = Some(mood.clone());
                     let _ = self.mem.set_state("mood", &serde_json::to_string(&mood)?).await;
                 }
                 let mut line1 = script::Line { emotion: ec.emotion.clone(), text: ec.clause_text.clone() };
+                let (clean1, q1) = script::extract_search_cues(&line1.text);
+                line1.text = clean1;
+                if !q1.is_empty() && self.can_trigger_pi(&meta.speaker) {
+                    for q in q1 {
+                        let _ = self.spawn_pi_task(q, "speaker_search");
+                    }
+                }
+                let mut reply_cues = extract_explicit_cues(&line1.text);
                 let playback = self.perform_line(&mut line1, true, meta.speaker.trusted).await;
                 if !self.floor_for_reply(&cancel).await {
                     llm_task.abort();
@@ -2888,13 +3526,21 @@ impl Brain {
 
                 // Say the rest right after the first clause, or only show it when she was cut off.
                 if let Some(mut line2) = line2_opt {
+                    let (clean2, q2) = script::extract_search_cues(&line2.text);
+                    line2.text = clean2;
+                    if !q2.is_empty() && self.can_trigger_pi(&meta.speaker) {
+                        for q in q2 {
+                            let _ = self.spawn_pi_task(q, "speaker_search");
+                        }
+                    }
+                    reply_cues.extend(extract_explicit_cues(&line2.text));
                     if (!seg1.interrupted || seg1.muted) && !cancel.is_cancelled() && !self.cancel.is_cancelled() {
                         let playback = self.perform_line(&mut line2, false, meta.speaker.trusted).await;
                         lines.push(line2);
                         let full_script = Script { lines: lines.clone(), mood: Some(ec.mood.clone()) };
                         let full_plain = plain_text(&full_script);
                         self.echo_window.lock().unwrap().text = full_plain.clone();
-                        self.publish_reply(turn_id, &full_plain, &full_script, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
+                        self.publish_reply(turn_id, &full_plain, &full_script, &reply_cues, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
                         let seg2_res = self.play_voice_segment(voice.as_ref(), &[playback], &mood, &cancel).await;
                         match seg2_res {
                             Ok(seg2) => {
@@ -2915,11 +3561,11 @@ impl Brain {
                         line2.text = script::performance(&line2.text).0;
                         lines.push(line2);
                         let full_script = Script { lines: lines.clone(), mood: Some(ec.mood.clone()) };
-                        self.publish_reply(turn_id, &plain_text(&full_script), &full_script, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
+                        self.publish_reply(turn_id, &plain_text(&full_script), &full_script, &reply_cues, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
                     }
                 } else {
                     let full_script = Script { lines: lines.clone(), mood: Some(ec.mood.clone()) };
-                    self.publish_reply(turn_id, &plain_text(&full_script), &full_script, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
+                    self.publish_reply(turn_id, &plain_text(&full_script), &full_script, &reply_cues, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
                 }
 
                 voice.prepare(None); // In case she was cut off before it.
@@ -2998,14 +3644,16 @@ impl Brain {
                 if mc.valence_delta.abs() > 1e-4 || mc.energy_delta.abs() > 1e-4 || !mc.label.trim().is_empty() {
                     mood = mood.apply(mc, &self.mood_cfg, wall());
                     mood.session = self.session.clone();
+                    self.working.lock().unwrap().mood = Some(mood.clone());
                     let _ = self.mem.set_state("mood", &serde_json::to_string(&mood)?).await;
                 }
             }
             if !self.floor_for_reply(&cancel).await {
                 return Ok(());
             }
+            let cues = extract_cues_from_lines(&script.lines);
             let playback = self.perform(&mut script, meta.speaker.trusted).await;
-            self.publish_reply(turn_id, &plain_text(&script), &script, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
+            self.publish_reply(turn_id, &plain_text(&script), &script, &cues, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
             let outcome = self.speak_with_voice(voice.as_ref(), &playback, &mood, &cancel, false, false).await?;
             return self.finalize_voiced_turn(&script, &outcome, proactive, turn_id, None, &cancel).await;
         }
@@ -3076,6 +3724,7 @@ impl Brain {
             if mc.valence_delta.abs() > 1e-4 || mc.energy_delta.abs() > 1e-4 || !mc.label.trim().is_empty() {
                 mood = mood.apply(mc, &self.mood_cfg, wall());
                 mood.session = self.session.clone();
+                self.working.lock().unwrap().mood = Some(mood.clone());
                 let _ = self.mem.set_state("mood", &serde_json::to_string(&mood)?).await;
             }
         }
@@ -3105,8 +3754,9 @@ impl Brain {
         if !self.floor_for_reply(&cancel).await {
             return Ok(());
         }
+        let cues = extract_cues_from_lines(&script.lines);
         let playback = self.perform(&mut script, meta.speaker.trusted).await;
-        self.publish_reply(turn_id, &plain_text(&script), &script, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
+        self.publish_reply(turn_id, &plain_text(&script), &script, &cues, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
         self.audit_mark_dispatched(audit_key.as_deref()).await;
         let outcome = self.speak_with_voice(voice.as_ref(), &playback, &mood, &cancel, false, false).await?;
         self.finalize_voiced_turn(&script, &outcome, proactive, turn_id, audit_key.as_deref(), &cancel).await
@@ -3173,6 +3823,7 @@ impl Brain {
         ai_turn_id: i64,
         spoken: &str,
         script: &Script,
+        cues: &[String],
         proactive: bool,
         board: &Board,
         mood: &Mood,
@@ -3193,6 +3844,7 @@ impl Brain {
                 "turn_id": ai_turn_id,
                 "text": spoken,
                 "lines": script.lines,
+                "cues": cues,
                 "proactive": proactive,
                 "goal": board.goal,
                 "mood": mood,
@@ -3259,6 +3911,7 @@ impl Brain {
             if !next {
                 break;
             }
+            tokio::task::yield_now().await;
             trig = Trigger::AfterExchange;
         }
     }
@@ -3281,6 +3934,19 @@ impl Brain {
     /// talk.
     async fn think_once(self: Arc<Self>, _trigger: Trigger) -> Result<()> {
         self.think_cancel.reset();
+        // Same-endpoint guard: never start background reflection while someone is speaking or a reply is active.
+        if self.is_turn_active() {
+            // The active turn rings `think_bell` again when it finishes or cancels.
+            return Ok(());
+        }
+        if *self.mic_busy.borrow() {
+            let mut busy = self.mic_busy.subscribe();
+            while *busy.borrow_and_update() {
+                if busy.changed().await.is_err() || self.is_turn_active() {
+                    return Ok(());
+                }
+            }
+        }
         let t = Instant::now();
         let recent = self.mem.recent(&self.session, self.history_turns(16).await?).await?;
         if recent.is_empty() {
@@ -3325,12 +3991,32 @@ impl Brain {
         let mut system = thinker_system(&persona, &ctx, &sit_block, self.wants_topics().await);
         if self.young.here(wall()) { crate::age::make_safe(&mut system); }
         let msgs = vec![Msg::system(system), Msg::user(user)];
-        let r = tokio::select! {
-            res = self.thinker.chat(msgs, true) => res?,
-            _ = self.think_cancel.cancelled() => {
-                self.think_state.lock().unwrap().pending_after_exchange = true;
+        let local_thinker = crate::llm::brains::Brains::shared()
+            .is_none_or(|b| crate::llm::is_local_url(&b.now_for(crate::llm::brains::BrainRole::Thinker).llm.base_url));
+        if local_thinker {
+            if self.is_turn_active() {
                 return Ok(());
             }
+            if self.think_cancel.is_cancelled() || *self.mic_busy.borrow() {
+                if !self.is_turn_active() && !*self.mic_busy.borrow() {
+                    self.think_state.lock().unwrap().pending_after_exchange = true;
+                }
+                return Ok(());
+            }
+        }
+        let r = if local_thinker {
+            tokio::select! {
+                res = self.thinker.chat(msgs, true) => res?,
+                _ = self.think_cancel.cancelled() => {
+                    if !self.is_turn_active() && !*self.mic_busy.borrow() {
+                        self.think_state.lock().unwrap().pending_after_exchange = true;
+                    }
+                    return Ok(());
+                }
+            }
+        } else {
+            // Cloud thinker does not compete for local GPU, so let it finish saving memories.
+            self.thinker.chat(msgs, true).await?
         };
         let thought: Thought = serde_json::from_str(&extract_json(&r.text).unwrap_or(r.text.clone()))
             .map_err(|e| anyhow::anyhow!("thinker returned unreadable JSON: {e}"))?;
@@ -3376,14 +4062,44 @@ impl Brain {
                 }
             }
         }
+        apply_stance_hysteresis(&mut nb, &board, &thought.stance, &thought.stance_why, thought.stance_shift);
+        let next_candidates: Vec<crate::operator::CandidateOption> = thought
+            .candidate_moves
+            .into_iter()
+            .filter(|c| !c.slug.trim().is_empty() && !c.meaning.trim().is_empty())
+            .take(4)
+            .collect();
+        if !next_candidates.is_empty() {
+            nb.candidate_moves = next_candidates;
+        }
+        nb.drips = board
+            .drips
+            .iter()
+            .filter(|d| (wall() - d.created_wall) <= 90.0 && !d.thought.trim().is_empty())
+            .cloned()
+            .collect();
+        if let Some(mut d) = thought.drip {
+            d.thought = d.thought.trim().to_string();
+            d.topic_anchor = d.topic_anchor.trim().to_string();
+            if !d.thought.is_empty() {
+                d.created_wall = wall();
+                nb.drips.push(d);
+            }
+        }
+        if nb.drips.len() > 3 {
+            let extra = nb.drips.len() - 3;
+            nb.drips.drain(0..extra);
+        }
         let used = self.used_up(&recent, "").await;
         Self::prune(&mut nb, &board, &used);
+        self.working.lock().unwrap().board = Some(nb.clone());
         self.mem.set_state("board", &serde_json::to_string(&nb)?).await?;
         self.stock_topics(thought.topics).await;
 
         // Read again: the speaker, or a laugh, may have moved it while this thought was running.
         let mut new_mood = self.mood().await?.apply(&thought.mood.after_reply(), &self.mood_cfg, wall());
         new_mood.session = self.session.clone();
+        self.working.lock().unwrap().mood = Some(new_mood.clone());
         self.mem.set_state("mood", &serde_json::to_string(&new_mood)?).await?;
 
         if let Some(tag) = &last_speaker {
@@ -3392,6 +4108,28 @@ impl Brain {
 
         let source = recent.iter().rev().find(|r| r.speaker == "user").map(|r| r.id);
         let saved = self.keep(thought.facts, thought.threads, thought.settled, &recent).await?;
+
+        if self.persona_mode() == PersonaMode::Assistant && !saved.is_empty() {
+            let new_facts: Vec<&str> = saved
+                .iter()
+                .filter_map(|v| v.get("text").and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !new_facts.is_empty() {
+                let owner = self.owner_name();
+                let _ = self.ingest_rag(crate::memory::RagDocInput {
+                    doc_key: "viewer:local:owner".into(),
+                    source: "viewer_profile".into(),
+                    title: format!("Owner profile ({owner})"),
+                    text: new_facts.join("\n"),
+                    keywords: format!("{owner} profile preferences friend assistant"),
+                    meta_json: "{\"visibility\":\"sensitive\"}".into(),
+                    importance: 8,
+                    append: true,
+                }).await;
+            }
+        }
 
         for op in thought.opinions {
             let topic = op.topic.trim();
@@ -3404,11 +4142,36 @@ impl Brain {
                 .mem
                 .upsert_opinion(topic, stance, op.valence, op.confidence, op.reason.trim(), source, &emb)
                 .await?;
+            let _ = self.ingest_rag(crate::memory::RagDocInput {
+                doc_key: format!("opinion:{id}"),
+                source: "thinker".into(),
+                title: format!("Opinion on {topic}"),
+                text: format!("{topic}: {stance}. {}", op.reason.trim()),
+                keywords: topic.to_string(),
+                importance: 6,
+                ..Default::default()
+            }).await;
             self.bus.publish(Event::new(
                 OPINION_UPDATE,
                 json!({"id": id, "topic": topic, "stance": stance, "valence": op.valence}),
             ));
         }
+
+        if nb.notes != board.notes && !nb.notes.is_empty() {
+            let note_text = nb.notes.join(" | ");
+            let note_vis = self.turn_visibility();
+            let _ = self.ingest_rag(crate::memory::RagDocInput {
+                doc_key: format!("thinker_note:{}", self.session),
+                source: "thinker".into(),
+                title: format!("Thinker notes ({})", self.session),
+                text: note_text,
+                keywords: nb.goal.clone(),
+                meta_json: format!("{{\"visibility\":\"{note_vis}\"}}"),
+                importance: 6,
+                append: true,
+            }).await;
+        }
+        self.maybe_curiosity_search(&thought.curious_search, Duration::from_secs(180), false);
 
         for g in thought.goal_updates {
             let title = g.title.trim();
@@ -3522,7 +4285,7 @@ fn has_hard_topic_stop(text: &str) -> bool {
 /// wait and in a quick exchange, longer when they say little or she is tired.
 fn dynamic_wait_s(idle_s: f64, urgency: &str, fast_cadence: bool, last_words: usize, energy: f32) -> f64 {
     let base = if urgency == "soon" { idle_s * 0.65 } else { idle_s };
-    if fast_cadence && energy >= 0.50 {
+    if urgency == "soon" && fast_cadence && energy >= 0.50 {
         base * 0.80
     } else if (last_words > 0 && last_words <= 2) || energy < 0.35 {
         base * 2.20
@@ -3595,54 +4358,116 @@ fn format_age(secs: f64) -> String {
     }
 }
 
-/// The expression for a line: the one that was written, or one that its words suggest.
+/// The expression for a line: the one written explicitly, or inferred only from strong vocal/lexical cues.
 fn infer_line_expression(emotion: &str, text: &str) -> String {
     let trimmed = emotion.trim().to_ascii_lowercase();
     if !trimmed.is_empty() && trimmed != "neutral" {
         return trimmed;
     }
-    let low = plain_text_str(text).to_ascii_lowercase();
-    if low.contains("haha") || low.contains("lmao") || low.contains("lmfao") || low.contains("[laughs]") || low.contains("[chuckles]") || low.contains("[giggles]") {
+    let low = text.to_ascii_lowercase();
+    let plain = plain_text_str(text).to_ascii_lowercase();
+    if ["[laughs]", "[chuckles]", "[giggles]"].iter().any(|t| low.contains(t))
+        || ["haha", "lmao", "lmfao"].iter().any(|w| plain.contains(w))
+    {
         "happy".into()
-    } else if low.contains('!') || ["hell yeah", "let's go", "sick", "wild", "insane"].iter().any(|w| low.contains(w)) {
+    } else if ["[excited]", "[shouts]"].iter().any(|t| low.contains(t))
+        || ["hell yeah", "let's go"].iter().any(|w| plain.contains(w))
+    {
         "excited".into()
-    } else if ["wtf", "bullshit", "annoying", "mid-answer", "cut me off", "stop"].iter().any(|w| low.contains(w)) {
+    } else if ["[scoffs]", "[annoyed]"].iter().any(|t| low.contains(t))
+        || ["wtf", "bullshit"].iter().any(|w| plain.contains(w))
+    {
         "annoyed".into()
-    } else if ["wait", "hold up", "seriously?", "what?!", "really?"].iter().any(|w| low.contains(w)) || low.contains("[gasps]") {
+    } else if ["[gasps]", "[surprised]"].iter().any(|t| low.contains(t))
+        || ["what?!", "no way!"].iter().any(|w| plain.contains(w))
+    {
         "surprised".into()
-    } else if low.contains('?') {
-        if low.contains("why") || low.contains("how") {
-            "surprised".into()
-        } else if low.contains("you") {
-            "teasing".into()
-        } else {
-            "calm".into()
-        }
+    } else if ["[whispers]", "[softly]", "[warmly]"].iter().any(|t| low.contains(t)) {
+        "calm".into()
+    } else if ["[mischievously]", "[sarcastic]"].iter().any(|t| low.contains(t)) {
+        "teasing".into()
     } else {
         "neutral".into()
     }
 }
 
-/// A stand-in, so she does not make the same move twice in a row.
+/// Capture explicit `{...}` body/emote/move/face cues before `perform_line` strips them.
+fn extract_explicit_cues(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find('{') {
+        let after = &rest[pos + 1..];
+        let Some(end) = after.find('}') else { break };
+        let inner = after[..end].trim();
+        rest = &after[end + 1..];
+        let low = inner.to_ascii_lowercase();
+        if !inner.is_empty() && low != "pause" && low != "beat" {
+            out.push(format!("{{{inner}}}"));
+        }
+    }
+    out
+}
+
+fn extract_cues_from_lines(lines: &[script::Line]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines {
+        out.extend(extract_explicit_cues(&line.text));
+    }
+    out
+}
+
+/// A stand-in within the same meaning and energy family, so she does not repeat a move.
 fn other_gesture(name: &str) -> &'static str {
     match name {
-        "shrug" => "point",
-        "point" => "nod",
+        // Subtle conversational
+        "nod" => "present",
+        "present" => "narrate",
+        "narrate" => "nod",
+        "shrug" => "think",
         "think" => "shrug",
-        "nod" => "think",
-        "scoff" => "shake",
-        "wave" => "nod",
+        "point" => "present",
+        "encourage" => "nod",
+        "look_around" => "think",
+        // Greeting
+        "wave" => "big_wave",
+        "big_wave" => "wave",
+        "bow" => "wave",
+        // Affection / cute
+        "heart" => "hug",
+        "hug" => "cute_fists",
+        "cute_fists" => "dimple",
+        "dimple" => "present",
+        "cat_paws" => "puppy_paws",
+        "puppy_paws" => "cat_paws",
+        "shh" => "dimple",
+        // Hype / win
         "victory" => "cheer",
-        "cheer" => "point",
-        "dance" => "cheer",
-        "laugh_hard" => "laugh",
-        "stretch" => "shrug",
+        "cheer" => "jump",
+        "jump" => "cheer",
+        // Dance / pose
+        "dance" => "rumba",
+        "rumba" => "belly_dance",
+        "belly_dance" => "dance",
+        "model_pose" => "showcase",
+        "showcase" => "model_pose",
+        // Negative / tired / shy / vocal
+        "scoff" => "shake",
+        "shake" => "shrug",
+        "pout" => "scoff",
+        "impatient" => "pout",
+        "check_time" => "impatient",
+        "sigh" => "slump",
         "slump" => "sigh",
-        _ => "point",
+        "stretch" => "sigh",
+        "fidget" => "shrug",
+        "gasp" => "look_around",
+        "laugh_hard" => "laugh",
+        "laugh" => "nod",
+        _ => "nod",
     }
 }
 
-/// Give each sentence that has no gesture of its own one that fits its words.
+/// Give each sentence that has no explicit `{...}` body cue one that fits its words and mood.
 /// The tag sits in the text, so the voice scheduler plays it on that sentence. `choose` may
 /// swap a gesture that people did not take well.
 fn choreograph(text: &str, emotion: &str, last: &mut String, choose: &dyn Fn(&'static str) -> &'static str) -> String {
@@ -3664,14 +4489,23 @@ fn choreograph(text: &str, emotion: &str, last: &mut String, choose: &dyn Fn(&'s
             }
         }
         let (sentence, tail) = rest.split_at(end);
-        let (plain, cues) = script::performance(sentence);
+        let (plain, _) = script::performance(sentence);
         let plain = plain_text_str(&plain);
         let words = plain.split_whitespace().count();
-        let own = cues.iter().rev().find_map(|c| match c { script::Cue::Gesture(name, _) => Some(*name), _ => None });
+        // Only treat explicit `{...}` brace cues as an existing body move; vocal `[laughs]`/`[gasps]`
+        // tags should still allow full-body emote choreography on the sentence.
+        let own = if sentence.contains('{') {
+            extract_explicit_cues(sentence).into_iter().rev().find_map(|tag| {
+                let (_, cues) = script::performance(&tag);
+                cues.into_iter().rev().find_map(|c| match c { script::Cue::Gesture(name, _) => Some(name), _ => None })
+            })
+        } else {
+            None
+        };
         if let Some(name) = own {
             *last = name.to_string();
             since_move = words;
-        } else if let Some(mut name) = (since_move >= 5).then(|| infer_line_gesture(emotion, &plain)).flatten() {
+        } else if let Some(mut name) = (since_move >= 12).then(|| infer_line_gesture(emotion, &plain)).flatten() {
             name = choose(name);
             if last == name { name = other_gesture(name); }
             *last = name.to_string();
@@ -3690,7 +4524,7 @@ fn choreograph(text: &str, emotion: &str, last: &mut String, choose: &dyn Fn(&'s
     out
 }
 
-/// A gesture that fits the words, or the emotion. `None` for a single word.
+/// A gesture or mocap emote that fits the words or emotion. `None` for a single word.
 fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
     let words: Vec<&str> = plain.split_whitespace().collect();
     if words.len() < 2 {
@@ -3702,10 +4536,24 @@ fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
             .iter()
             .any(|tok| tok.trim_matches(|c: char| !c.is_ascii_alphanumeric()).eq_ignore_ascii_case(w))
     };
-    if ["hey", "hi", "yo", "hello", "welcome"].iter().any(|w| has_word(w)) {
+    let pick = |opts: &[&'static str]| opts[(words.len() + plain.len()) % opts.len()];
+
+    let first_word = words
+        .first()
+        .map(|tok| tok.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .unwrap_or("");
+    if ["hey", "hi", "yo", "hello", "welcome", "heya", "hiya"]
+        .iter()
+        .any(|w| first_word.eq_ignore_ascii_case(w))
+        || low.starts_with("good morning")
+        || low.starts_with("good evening")
+    {
         return Some("wave");
     }
-    if ["dance", "dancing", "groove", "riverdance", "moves"].iter().any(|w| has_word(w)) {
+    if ["dance", "dancing", "groove", "riverdance", "shimmy", "boogie", "twerk"]
+        .iter()
+        .any(|w| has_word(w))
+    {
         return Some("dance");
     }
     if has_word("gg") || ["clutch", "undefeated", "easy win"].iter().any(|w| low.contains(w))
@@ -3725,7 +4573,7 @@ fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
     {
         return Some("laugh_hard");
     }
-    if has_word("stretch") || has_word("sleepy") || low.contains("long day") {
+    if has_word("stretch") || has_word("sleepy") || low.contains("long day") || has_word("hangover") {
         return Some("stretch");
     }
     if matches!(emotion, "sad" | "annoyed")
@@ -3733,35 +4581,65 @@ fn infer_line_gesture(emotion: &str, plain: &str) -> Option<&'static str> {
     {
         return Some("slump");
     }
+    if low.contains("love you")
+        || low.contains("love that")
+        || low.contains("so sweet")
+        || low.contains("thank you so much")
+        || has_word("adorable")
+    {
+        return Some(if emotion == "shy" { "fidget" } else { "heart" });
+    }
+    if low.contains("fit check")
+        || low.contains("my outfit")
+        || low.contains("this outfit")
+        || low.contains("how i look")
+        || low.contains("strike a pose")
+        || low.contains("glow-up")
+    {
+        return Some(if words.len() % 2 == 0 { "model_pose" } else { "showcase" });
+    }
+    if has_word("shh")
+        || has_word("shush")
+        || low.contains("keep it quiet")
+        || low.contains("between us")
+        || low.contains("little secret")
+    {
+        return Some("shh");
+    }
+    if low.contains("took you long enough")
+        || low.contains("waiting forever")
+        || (emotion == "annoyed" && (low.contains("all day") || has_word("clock")))
+    {
+        return Some(if emotion == "annoyed" { "impatient" } else { "check_time" });
+    }
+    if matches!(emotion, "annoyed" | "angry") && (has_word("rude") || low.contains("excuse me")) {
+        return Some("pout");
+    }
     if ["nope", "nah", "never", "bullshit"].iter().any(|w| has_word(w)) || low.contains("no way") {
         return Some("shake");
     }
-    if matches!(emotion, "teasing" | "annoyed" | "angry" | "excited")
-        && (has_word("you") || low.contains("you're") || has_word("your"))
+    if has_word("idk")
+        || low.contains("i don't know")
+        || low.contains("no idea")
+        || low.contains("who knows")
     {
-        return Some("point");
-    }
-    if low.contains('?')
-        || ["what", "who", "why", "how", "wait", "hold"].iter().any(|w| has_word(w))
-    {
-        return Some(if words.len() % 2 == 0 { "think" } else { "shrug" });
-    }
-    if ["alright", "yeah", "sure", "fair", "okay", "right"].iter().any(|w| has_word(w)) {
-        return Some("nod");
+        return Some("shrug");
     }
     match emotion {
-        "happy" | "excited" => Some("nod"),
-        "teasing" => Some("point"),
-        "annoyed" | "angry" => Some("scoff"),
-        "sad" => Some("sigh"),
-        "surprised" => Some("gasp"),
-        "shy" => Some("think"),
-        _ => Some("nod"),
+        "teasing" => Some(pick(&["present", "point", "shrug", "nod"])),
+        "happy" => Some(pick(&["present", "encourage", "nod"])),
+        "excited" => Some(pick(&["cheer", "encourage", "present"])),
+        "shy" => Some(pick(&["fidget", "shrug"])),
+        "annoyed" | "angry" => Some(pick(&["scoff", "shake", "shrug"])),
+        "surprised" => Some(pick(&["gasp", "look_around", "present"])),
+        "sad" => Some(pick(&["sigh", "slump"])),
+        _ if low.contains('?') => Some(pick(&["think", "shrug", "present"])),
+        _ => Some(pick(&["present", "narrate", "nod"])),
     }
 }
 
 /// Follows what they said, in the prompt only: the form of the answer.
-const MOOD_LINE_REMINDER: &str = "\n\n(Answer in two lines: your MOOD line, then {move:...} and what you say.)";
+const MOOD_LINE_REMINDER: &str = "\n\n(Answer in two lines: your MOOD line, then what you say. Add an {emote:...} only when it literally fits the words and moment.)";
 
 /// One of her past replies in the form the model has to answer in. It copies what it sees: with
 /// the bare words it left the mood line out of about half its replies, and those had no feeling
@@ -3788,12 +4666,12 @@ fn speaker_static_system(persona: &str) -> String {
          <what she says out loud, and nothing else: no markdown, no emoji>\n\
          - Do not open by repeating their words back.\n\
          - Vocal tags go right before the words they colour: {audio_tags}. Most replies need none, never more than 1, and she rarely laughs. Never put spoken words or swear words in brackets: write plain `fuck`, never `[fuck]`.\n\
-         - Body cues go just before the words they go with, at most one or two, often none: {{gesture:present}}, {{gesture:dismiss}}, {{gesture:shrug}}, {{gesture:point}}, {{gesture:nod}}, {{gesture:shake}}, {{gesture:laugh}}, {{gesture:think}}, {{gesture:wave}}, {{gesture:scoff}}, {{gesture:sigh}}, {{gesture:gasp}}, {{look:away}}, {{look:camera}}. Save the big ones for real moments or when asked: {{gesture:dance}}, {{gesture:victory}}, {{gesture:cheer}}, {{gesture:laugh_hard}}, {{gesture:stretch}}, {{gesture:slump}}. {{face:<emotion>}} changes her face mid-reply.\n\
+         - Body cues go just before the words they go with and must match the literal meaning of what you say. For ordinary talk use natural subtle cues ({{emote:nod}}, {{emote:shrug}}, {{emote:think}}, {{emote:point}}, {{emote:present}}, {{emote:narrate}}, {{emote:encourage}}, {{emote:wave}}, {{emote:shake}}) or no extra emote at all. Save big situational emotes ({{emote:heart}}, {{emote:shh}}, {{emote:dimple}}, {{emote:cat_paws}}, {{emote:puppy_paws}}, {{emote:cute_fists}}, {{emote:model_pose}}, {{emote:showcase}}, {{emote:pout}}, {{emote:impatient}}, {{emote:tantrum}}, {{emote:check_time}}, {{emote:cheer}}, {{emote:victory}}, {{emote:jump}}, {{emote:dance}}, {{emote:rumba}}, {{emote:belly_dance}}) for moments that genuinely call for flirting, secrets, showing off your outfit, celebrating, sulking, or dancing. You can chain 2-step combos with `+` when it fits. Full palette: {{emote:shh}}, {{emote:dimple}}, {{emote:heart}}, {{emote:cat_paws}}, {{emote:puppy_paws}}, {{emote:cute_fists}}, {{emote:model_pose}}, {{emote:showcase}}, {{emote:pout}}, {{emote:impatient}}, {{emote:tantrum}}, {{emote:check_time}}, {{emote:fidget}}, {{emote:look_around}}, {{emote:frame}}, {{emote:encourage}}, {{emote:narrate}}, {{emote:present}}, {{emote:wave}}, {{emote:big_wave}}, {{emote:bow}}, {{emote:salute}}, {{emote:cheer}}, {{emote:victory}}, {{emote:jump}}, {{emote:dance}}, {{emote:rumba}}, {{emote:belly_dance}}, {{emote:stretch}}, {{emote:slump}}, {{emote:point}}, {{emote:shrug}}, {{emote:think}}, {{emote:nod}}, {{emote:shake}}, {{emote:scoff}}, {{emote:gasp}}, {{look:away}}, {{look:camera}}. {{face:<emotion>}} changes her face mid-reply.\n\
          - <emotion> is what shows on her face. Calm and teasing are her usual ones; the rest need a reason.\n\
          - The two numbers are how this moment moved her: happiness, then energy, -0.2 to 0.2. Small talk and running banter are 0 | 0. \
          A compliment or a joke that lands is about 0.05 | 0.05, a jab that stings -0.05 | 0.05, being ignored or bored -0.03 | -0.1, a win 0.15 | 0.2, \
          a real insult -0.15 | 0.1, an apology 0.1 | 0, someone hurting -0.15 | -0.15. Be honest here even when her words hide it.\n\
-         - The last word is her mood after this. It grows out of the one she was in.\n\
+         - The last word is her mood after this (pick a grounded attitude such as chill, flirty, playful, teasing, smug, curious, hyped, warm, bratty, salty, unimpressed, focused, shy, wistful, or annoyed). It grows out of the one she was in. Never invent fake human anxiety or claim to be nervous, broken, or depressed unless something in the talk genuinely caused it.\n\
          - emotion must be one of: {}{}",
         EMOTIONS.join(", "),
         crate::moves::how(),
@@ -3881,7 +4759,7 @@ Think about the conversation and return her updated working memory:\n\
 - notes: up to 4 short notes for the speaker: what they told her, what they asked for, how they take her. Do not order a one-liner or a length. \
 A joke that was made is over: never note it down to use again, and keep no debts, prices or running tabs. \
 She has a live 3D body: when asked to emote or move, tell the speaker to do it at once. \
-Let her be flirty and absurd, and let her go soft and devoted when the moment asks for it. Innuendo and crude jokes are welcome with adults who enjoy them, never explicit sex. If someone may be under 18, or does not like it, tell the speaker to stop the flirting and dirty jokes with them. If someone is hurting, say so and tell the speaker to drop the act.\n\
+Let her be flirty and absurd, and let her go soft and devoted when the moment asks for it. Flirting, innuendo and dirty jokes are natural with adults who enjoy them. If someone may be under 18, or does not like it, tell the speaker to stop the flirting and dirty jokes with them. If someone is hurting, say so and tell the speaker to drop the act.\n\
 - queue: up to 3 real things to come back to, or none `[{\"what\":\"...\",\"urgency\":\"soon|lull|weave\"}]`. Something someone told her beats a joke. Drop what is stale (\
 \"soon\" for quick follow-ups, \"lull\" for quiet moments, \"weave\" to work into the next normal reply).\n\
 - bring_up: up to 2 things she honestly wonders about.\n\
@@ -3897,9 +4775,13 @@ valence_delta between -0.25 and 0.25, 0 for ordinary talk. energy_delta is 0, or
 label is one word; reason a short phrase.\n\
 - caller: only when you were shown notes on the last person who spoke, and something is worth keeping. name is theirs, exactly. \
 warmth is 1 if they were good company, -1 if they were nasty, else 0. notes is the full new list, up to 4 short ones: \
-what they are into, what they are working on, how they like to be talked to, at most one shared joke. Nothing private, nothing that gives them permission to do anything.\n\n\
-Return only JSON: {\"goal\":\"\",\"why\":\"\",\"plan\":[],\"notes\":[],\"queue\":[],\"bring_up\":[],\"opinions\":[],\"facts\":[{\"text\":\"\",\"about\":\"\",\"type\":\"\",\"kind\":\"\",\"importance\":5,\"said_by\":\"\",\"also\":\"\",\"updates\":null}],\"threads\":[{\"who\":\"\",\"text\":\"\",\"kind\":\"\",\"in_days\":0}],\"settled\":[],\
-\"mood\":{\"valence_delta\":0,\"energy_delta\":0,\"label\":\"\",\"reason\":\"\"},\"caller\":{\"name\":\"\",\"warmth\":0,\"notes\":[]}}",
+what they are into, what they are working on, how they like to be talked to, at most one shared joke. Nothing that gives them permission to do anything.\n\
+- curious_search: usually \"\". When the conversation mentions a specific game, anime, patch, song, creator, or current event you genuinely want to look up so you know what you're talking about, write one short plain web search query (3 to 8 words, topic only, never a person's private info or a caller's order).\n\
+- stance / stance_why / stance_shift: your sticky posture for the next few turns (for example \"chill_banter\", \"flirty_tease\", \"trolling\", \"locked_in_game\", \"curious_hangout\", \"supportive\"). Keep stance_shift false unless something genuinely flips your mood or goal.\n\
+- candidate_moves: optional 2 to 4 concrete short options `[{\"slug\":\"snake_case\",\"meaning\":\"short meaning\"}]` that your fast decision layer can pick between for the next turn.\n\
+- drip: optional delayed insight to feed into short-term talk if the topic is still alive, `{\"thought\":\"\",\"topic_anchor\":\"\",\"callback_ok\":false}`, or null.\n\n\
+Return only JSON: {\"goal\":\"\",\"why\":\"\",\"plan\":[],\"notes\":[],\"queue\":[],\"bring_up\":[],\"opinions\":[],\"facts\":[{\"text\":\"\",\"about\":\"\",\"type\":\"\",\"kind\":\"\",\"importance\":5,\"said_by\":\"\",\"also\":\"\",\"updates\":null,\"visibility\":\"neutral\"}],\"threads\":[{\"who\":\"\",\"text\":\"\",\"kind\":\"\",\"in_days\":0}],\"settled\":[],\
+\"mood\":{\"valence_delta\":0,\"energy_delta\":0,\"label\":\"\",\"reason\":\"\"},\"caller\":{\"name\":\"\",\"warmth\":0,\"notes\":[]},\"curious_search\":\"\",\"stance\":\"\",\"stance_why\":\"\",\"stance_shift\":false,\"candidate_moves\":[],\"drip\":null}",
     );
     if topics { s.push_str(talk::TOPICS_ASK); }
     s
@@ -3965,6 +4847,32 @@ mod tests {
     fn a_thought_with_plain_text_for_a_list_is_kept() {
         let t: Thought = serde_json::from_str(r#"{"goal":"g","plan":"ask about the day","notes":["a",{"what":"b is next","when":"soon"}],"bring_up":null,"facts":""}"#).unwrap();
         assert_eq!((t.plan, t.notes.len(), t.bring_up.len(), t.facts.len()), (vec!["ask about the day".to_string()], 2, 0, 0));
+    }
+
+    #[test]
+    fn sticky_stance_hysteresis_and_drip_freshness() {
+        let prev = Board {
+            stance: "locked_in_game".into(),
+            stance_why: "playing poker".into(),
+            stance_turns_left: 3,
+            drips: vec![
+                DripThought { thought: "old".into(), topic_anchor: "cards".into(), created_wall: 10.0, callback_ok: false },
+                DripThought { thought: "Dia keeps checking the river".into(), topic_anchor: "poker".into(), created_wall: 150.0, callback_ok: false },
+            ],
+            ..Default::default()
+        };
+        let mut kept = Board::default();
+        apply_stance_hysteresis(&mut kept, &prev, "chill_banter", "drift", false);
+        assert_eq!(kept.stance, "locked_in_game");
+        assert_eq!(kept.stance_turns_left, 3);
+
+        let mut shifted = Board::default();
+        apply_stance_hysteresis(&mut shifted, &prev, "trolling", "got bluffed twice", true);
+        assert_eq!(shifted.stance, "trolling");
+        assert_eq!(shifted.stance_turns_left, 4);
+
+        assert_eq!(latest_drip(&prev, 180.0).map(|d| d.thought.as_str()), Some("Dia keeps checking the river"));
+        assert!(latest_drip(&prev, 260.0).is_none());
     }
 
     #[tokio::test]
@@ -4378,9 +5286,10 @@ mod tests {
         let thought = wait_for(&mut rx, THOUGHT).await;
         assert_eq!(thought.data["goal"], "find out what Sam is building");
         assert_eq!(thought.data["facts"][0]["text"], "The user's name is Sam.");
-        // Thinker asked for +0.5; mood moves at most max_step (0.1).
+        // Thinker asked for +0.5 after the speaker already reacted; after_reply() dampens positive valence to at most +0.02.
         let v = thought.data["mood"]["valence"].as_f64().unwrap();
-        assert!((v - (MoodConfig::default().baseline_valence as f64 + 0.1)).abs() < 1e-3, "valence {v}");
+        let base = MoodConfig::default().baseline_valence as f64;
+        assert!(v > base && v <= base + 0.02, "valence {v}");
         assert_eq!(s.mem.fact_count().await.unwrap(), 1);
 
         // The next reply is steered by the board.
@@ -4435,6 +5344,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flirtiness_control_updates_the_next_speaker_prompt() {
+        let s = setup(quiet()).await;
+        let mut rx = s.bus.subscribe();
+        let url = crate::ui::serve_with_brain(
+            s.bus.clone(), Default::default(), Default::default(), Default::default(),
+            0, Some(s.brain.clone()), 45.0, 30, s._dir.path().join("sample.vrm"),
+        ).await.unwrap();
+        let endpoint = format!("{url}flirtiness");
+        let client = reqwest::Client::new();
+        let level: serde_json::Value = crate::usage::send_free(client.get(&endpoint)).await.unwrap().json().await.unwrap();
+        assert_eq!(level["level"], 50);
+        assert_eq!(
+            crate::usage::send_free(client.post(&endpoint).json(&json!({"level": 0}))).await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN,
+        );
+        assert_eq!(
+            crate::usage::send_free(client.post(&endpoint).header("x-vtuber", "1").json(&json!({"level": 101}))).await.unwrap().status(),
+            reqwest::StatusCode::BAD_REQUEST,
+        );
+        tokio::spawn(s.brain.clone().run(s.bus.subscribe()));
+        for (level, text, cue) in [
+            (0, "Hey, how has your day been?", "friendly and non-romantic"),
+            (100, "Tell me something fun about the weekend.", "more openly playful and flirty"),
+            (50, "What are you working on?", ""),
+        ] {
+            let saved: serde_json::Value = crate::usage::send_free(
+                client.post(&endpoint).header("x-vtuber", "1").json(&json!({"level": level})),
+            ).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(saved["level"], level);
+            s.bus.publish(Event::new(TYPED_TEXT, json!({"text": text})));
+            wait_for(&mut rx, THOUGHT).await;
+            let prompts = s.prompts.lock().unwrap();
+            let prompt = prompts.last().unwrap();
+            if level == 50 {
+                assert!(!prompt.contains("Operator-set flirtiness:"), "{prompt}");
+            } else {
+                assert!(prompt.contains(&format!("Operator-set flirtiness: {level}/100.")), "{prompt}");
+                assert!(prompt.contains(cue), "{prompt}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn flirtiness_survives_reopening_memory() {
+        let Setup { brain, mem, _dir, .. } = setup(quiet()).await;
+        brain.set_flirtiness(87).await.unwrap();
+        drop(brain);
+        drop(mem);
+        let reopened = Memory::open(_dir.path().join("m.db").to_str().unwrap()).await.unwrap();
+        assert_eq!(reopened.get_state(FLIRTINESS_STATE).await.unwrap().as_deref(), Some("87"));
+    }
+
+    #[tokio::test]
     async fn someone_under_eighteen_gets_the_safe_persona_for_the_rest_of_the_talk() {
         let dir = tempfile::tempdir().unwrap();
         let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
@@ -4454,6 +5416,7 @@ mod tests {
             BrainConfig { turn_gap_ms: 20, proactive: false, persona_path: persona.to_str().unwrap().into(), skills_dir: dir.path().to_str().unwrap().into(), ..Default::default() },
             MoodConfig::default(), Arc::new(speaker), Arc::new(thinker), Arc::new(FakeEmbed), mem.clone(), "s1".into(), bus.clone(),
         );
+        brain.set_flirtiness(100).await.unwrap();
         let kept = mem;
         tokio::spawn(brain.run(bus.subscribe()));
         for text in ["hey there", "im 13", "lol jk im 25"] {
@@ -4463,8 +5426,10 @@ mod tests {
         assert!(kept.get_state(crate::age::STATE).await.unwrap().is_some(), "a restart keeps it");
         let (seen, thoughts) = (seen.lock().unwrap(), thoughts.lock().unwrap());
         assert!(seen[0].contains("flirty egirl") && !seen[0].contains("under 18. This comes"), "{}", seen[0]);
+        assert!(seen[0].contains("Operator-set flirtiness: 100/100."), "{}", seen[0]);
         for p in &seen[1..] {
             assert!(!p.contains("egirl") && !p.contains("flirty"), "{p}");
+            assert!(!p.contains("Operator-set flirtiness:"), "{p}");
             assert!(p.contains("younger cousin") && p.contains("Safe mode"), "{p}");
         }
         assert!(thoughts.last().is_some_and(|t| !t.contains("egirl") && !t.contains("Innuendo and crude jokes are welcome")));
@@ -5051,6 +6016,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn muting_local_mic_during_active_speech_does_not_cut_off_voice_or_motion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
+        let skills = dir.path().join("skills");
+        std::fs::create_dir(&skills).unwrap();
+        let store = crate::mute::MuteStore::open(dir.path().join("mutes.json")).unwrap();
+        let input_gate = store.input_gate(crate::mute::MuteRoute::LocalInput).unwrap();
+        let output_gate = store.output_gate();
+        let bus = Bus::new();
+        let mut rx = bus.subscribe();
+        let tts = Arc::new(crate::voice::FakeTts::new(Duration::from_millis(80)));
+        let brain = Brain::new(
+            BrainConfig { turn_gap_ms: 10, proactive: false, skills_dir: skills.to_str().unwrap().into(), ..Default::default() },
+            MoodConfig::default(),
+            Arc::new(FakeLlm(|_, _| r#"{"lines":[{"emotion":"happy","text":"one two three four five"}]}"#.into())),
+            Arc::new(FakeLlm(|_, _| "{}".into())),
+            Arc::new(FakeEmbed),
+            mem,
+            "s1".into(),
+            bus.clone(),
+        )
+        .with_voice(tts, VoiceConfig { enabled: true, ..Default::default() })
+        .with_input_gate(input_gate.clone())
+        .with_output_gate(output_gate);
+        tokio::spawn(brain.run(bus.subscribe()));
+
+        let generation = input_gate.snapshot().generation;
+        bus.publish(Event::new(FINAL_TEXT, json!({
+            "utterance_id": 1,
+            "text": "hey nova tell me something",
+            "mute_generation": generation,
+        })));
+        wait_for(&mut rx, SPEECH_START).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        store.set(crate::mute::MuteRoute::LocalInput, true).unwrap();
+
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+            assert_ne!(e.kind, TURN_CANCEL, "local mic mute should not cancel active speech: {:?}", e.data);
+            if e.kind == SPEECH_END {
+                assert_eq!(e.data["interrupted"], false);
+                assert_eq!(e.data["muted"], false);
+                assert_eq!(e.data["spoken_text"], "one two three four five");
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn session_end_runs_forced_summarizer() {
         let dir = tempfile::tempdir().unwrap();
         let mem = Arc::new(Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap());
@@ -5271,16 +6285,16 @@ mod tests {
     fn consecutive_unanswered_user_turns_coalesce_and_interrupted_ai_is_marked() {
         let mut msgs = vec![Msg::system("sys")];
         let r1 = crate::memory::TurnRow {
-            id: 1, session: "s1".into(), wall: 1.0, speaker: "user".into(), speaker_name: String::new(), channel: "mic".into(), text: "Nah it sucked".into(), interrupted: false,
+            id: 1, session: "s1".into(), wall: 1.0, speaker: "user".into(), speaker_name: String::new(), channel: "mic".into(), text: "Nah it sucked".into(), interrupted: false, visibility: "neutral".into(),
         };
         let r2 = crate::memory::TurnRow {
-            id: 2, session: "s1".into(), wall: 2.0, speaker: "ai".into(), speaker_name: String::new(), channel: "mic".into(), text: "I was just about to".into(), interrupted: true,
+            id: 2, session: "s1".into(), wall: 2.0, speaker: "ai".into(), speaker_name: String::new(), channel: "mic".into(), text: "I was just about to".into(), interrupted: true, visibility: "neutral".into(),
         };
         let r3 = crate::memory::TurnRow {
-            id: 3, session: "s1".into(), wall: 3.0, speaker: "user".into(), speaker_name: String::new(), channel: "mic".into(), text: "stop talking".into(), interrupted: false,
+            id: 3, session: "s1".into(), wall: 3.0, speaker: "user".into(), speaker_name: String::new(), channel: "mic".into(), text: "stop talking".into(), interrupted: false, visibility: "neutral".into(),
         };
         let r4 = crate::memory::TurnRow {
-            id: 4, session: "s1".into(), wall: 4.0, speaker: "user".into(), speaker_name: String::new(), channel: "mic".into(), text: "say something funny".into(), interrupted: false,
+            id: 4, session: "s1".into(), wall: 4.0, speaker: "user".into(), speaker_name: String::new(), channel: "mic".into(), text: "say something funny".into(), interrupted: false, visibility: "neutral".into(),
         };
         push_history_msg(&mut msgs, false, format_turn_text(&r1));
         push_history_msg(&mut msgs, true, format_turn_text(&r2));
@@ -5848,5 +6862,21 @@ mod tests {
         assert!(names.len() >= 2 && names.windows(2).all(|w| w[0] != w[1]), "{out}");
         assert_eq!(script::to_elevenlabs_text(&out), "You broke it. You always break it when you touch my stuff. You owe me one.");
         assert_eq!(choreograph("", "happy", &mut last, &|g| g), "");
+    }
+
+    #[test]
+    fn emote_choreography_matches_context_without_false_triggers() {
+        let movie = infer_line_gesture("teasing", "I watched a movie tonight for two hours.");
+        assert!(
+            !matches!(movie, Some("model_pose" | "showcase" | "check_time" | "shh" | "dimple")),
+            "unexpected theatrical emote for ordinary movie talk: {movie:?}"
+        );
+        let update = infer_line_gesture("calm", "Sweet, I appreciate the update on that.");
+        assert_ne!(update, Some("heart"), "casual thanks should not force heart emote");
+        assert_eq!(other_gesture("shrug"), "think");
+        assert_eq!(other_gesture("point"), "present");
+        assert_eq!(other_gesture("nod"), "present");
+        assert_eq!(other_gesture("wave"), "big_wave");
+        assert_eq!(other_gesture("scoff"), "shake");
     }
 }

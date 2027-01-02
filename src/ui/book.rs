@@ -36,6 +36,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/memory/lore", post(lore))
         .route("/memory/forget", post(forget))
         .route("/memory/reset", post(reset))
+        .route("/memory/wipe", post(wipe))
         .route("/memory/import", post(import).layer(DefaultBodyLimit::max(lorebook::MAX_FILE)))
 }
 
@@ -104,6 +105,7 @@ async fn everything(b: &Brain, m: &Memory) -> anyhow::Result<Value> {
         "who": who_list(b, m, &all, &facts).await?,
         "facts": facts,
         "kinds": KINDS,
+        "visibilities": crate::memory::VISIBILITIES,
         "wrong": m.wrong().await?.into_iter().map(|(id, text, wall)| json!({"id": id, "text": text, "wall": wall})).collect::<Vec<_>>(),
         "opinions": m.recent_opinions(500).await?,
         "undo": m.undo_label().map(|(label, wall)| json!({"label": label, "wall": wall})),
@@ -136,7 +138,7 @@ async fn export(State(s): State<AppState>, headers: HeaderMap) -> Response {
 
 /// `about`: an entry, 0 for nobody, or a new entry with `new_name` and `new_kind`. Left out, it stays.
 #[derive(Deserialize)]
-struct FactBody { id: Option<i64>, text: String, importance: Option<i64>, #[serde(default)] pinned: bool, kind: Option<String>, about: Option<i64>, new_name: Option<String>, new_kind: Option<String> }
+struct FactBody { id: Option<i64>, text: String, importance: Option<i64>, #[serde(default)] pinned: bool, kind: Option<String>, visibility: Option<String>, about: Option<i64>, new_name: Option<String>, new_kind: Option<String> }
 
 /// The entry a page chose, made when it is new.
 async fn chosen(m: &Memory, about: Option<i64>, name: Option<String>, kind: Option<String>) -> anyhow::Result<Option<Option<i64>>> {
@@ -152,7 +154,11 @@ async fn fact(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Fa
         anyhow::ensure!(!text.is_empty(), "the fact is empty");
         let emb = b.embed_text(&text).await?;
         let about = chosen(&m, body.about, body.new_name, body.new_kind).await?;
-        Ok(json!({"id": m.save_fact(body.id, &text, &emb, body.importance.unwrap_or(7), body.pinned, body.kind.as_deref(), about).await?}))
+        let id = m.save_fact(body.id, &text, &emb, body.importance.unwrap_or(7), body.pinned, body.kind.as_deref(), about).await?;
+        if let Some(vis) = body.visibility.as_deref() {
+            let _ = m.change_facts(&[id], &FactChange::Visibility(vis.into())).await?;
+        }
+        Ok(json!({"id": id}))
     }).await
 }
 
@@ -170,6 +176,7 @@ async fn facts(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<F
             "unpin" => FactChange::Pin(false),
             "importance" => FactChange::Importance(body.value.as_i64().ok_or_else(|| anyhow::anyhow!("choose an importance from 1 to 10"))?),
             "kind" => FactChange::Kind(body.value.as_str().unwrap_or_default().into()),
+            "visibility" => FactChange::Visibility(body.value.as_str().unwrap_or_default().into()),
             "about" => FactChange::About(chosen(&m, body.value.as_i64(), body.new_name, body.new_kind).await?.ok_or_else(|| anyhow::anyhow!("choose whom they are about"))?),
             _ => anyhow::bail!("say what to do with the facts"),
         };
@@ -291,10 +298,18 @@ async fn diary(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<D
     }.await)
 }
 
-/// Adds or replaces one entry of the lorebook.
+/// Adds or replaces one entry of the lorebook and syncs it to vector RAG.
 async fn lore(State(s): State<AppState>, headers: HeaderMap, Json(entry): Json<Entry>) -> Response {
-    let (_, m) = match brain(&s, &headers, true) { Ok(x) => x, Err(r) => return r };
-    done(m.write_lore(&[entry]).await.map(|n| json!({"saved": n})))
+    let (b, m) = match brain(&s, &headers, true) { Ok(x) => x, Err(r) => return r };
+    done(async {
+        let saved = m.write_lore(&[entry.clone()]).await?;
+        for row in m.lore().await.unwrap_or_default() {
+            if row.title == entry.title || (entry.id.is_some() && row.id == entry.id) {
+                let _ = b.ingest_rag(crate::memory::RagDocInput::from_lore(&row)).await;
+            }
+        }
+        Ok(json!({"saved": saved}))
+    }.await)
 }
 
 // `shelf` is "people" with a `key`, or a name that [`Shelf::parse`] knows with an `id`.
@@ -306,7 +321,22 @@ async fn forget(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<
     done(async {
         let gone = match (body.shelf.as_str(), Shelf::parse(&body.shelf), body.id, body.key) {
             ("people", _, _, Some(key)) => b.callers().forget(&key).await?,
-            (_, Some(shelf), Some(id), _) => m.forget(shelf, id).await?,
+            (_, Some(shelf), Some(id), _) => {
+                let ok = m.forget(shelf, id).await?;
+                if ok {
+                    let doc_key = match shelf {
+                        Shelf::Lore => Some(format!("lore:{id}")),
+                        Shelf::Diary => Some(format!("episode:{id}")),
+                        Shelf::Facts => Some(format!("fact:{id}")),
+                        Shelf::Opinions => Some(format!("opinion:{id}")),
+                        Shelf::Talks => None,
+                    };
+                    if let Some(k) = doc_key {
+                        let _ = m.delete_rag_doc(&k).await;
+                    }
+                }
+                ok
+            }
             _ => anyhow::bail!("say what to forget"),
         };
         anyhow::ensure!(gone, "that was already gone");
@@ -323,7 +353,37 @@ async fn reset(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<R
     done(async {
         anyhow::ensure!(body.sure == "forget", "type forget to confirm");
         let shelf = Shelf::parse(&body.shelf).ok_or_else(|| anyhow::anyhow!("say what to forget"))?;
-        Ok(json!({"forgotten": m.forget_all(shelf, b.session_id()).await?}))
+        let n = m.forget_all(shelf, b.session_id()).await?;
+        let src = match shelf {
+            Shelf::Lore => Some("lorebook"),
+            Shelf::Diary => Some("episode"),
+            Shelf::Facts => Some("fact"),
+            Shelf::Opinions => Some("thinker"),
+            Shelf::Talks => None,
+        };
+        if let Some(src) = src {
+            let _ = m.delete_rag_source(src).await;
+        }
+        Ok(json!({"forgotten": n}))
+    }.await)
+}
+
+#[derive(Deserialize)]
+struct WipeBody {
+    #[serde(default)]
+    sure: String,
+    #[serde(default)]
+    keep_lore: bool,
+    #[serde(default)]
+    wipe_voiceprints: bool,
+}
+
+/// Wipes all memories ("Start fresh"), preserving avatar and persona mode.
+async fn wipe(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<WipeBody>) -> Response {
+    let (b, _) = match brain(&s, &headers, true) { Ok(x) => x, Err(r) => return r };
+    done(async {
+        anyhow::ensure!(body.sure == "forget", "type forget to confirm");
+        b.wipe_all_memories(body.keep_lore, body.wipe_voiceprints).await
     }.await)
 }
 
@@ -335,6 +395,9 @@ async fn import(State(s): State<AppState>, headers: HeaderMap, body: axum::body:
         if v["nova_memory"] != 1 {
             let book = lorebook::parse(&body)?;
             let added = m.write_lore(&book.entries).await?;
+            for row in m.lore().await.unwrap_or_default() {
+                let _ = b.ingest_rag(crate::memory::RagDocInput::from_lore(&row)).await;
+            }
             return Ok(json!({"lore": added, "known": book.entries.len() - added, "skipped": book.skipped}));
         }
         let list = |name: &str| v[name].as_array().cloned().unwrap_or_default();

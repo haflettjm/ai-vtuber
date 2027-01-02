@@ -16,7 +16,6 @@ use base64_encode::encode;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
 use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
 
 // Everything for the open stage pages. A page that falls 1024 messages behind misses some.
 static TAP: LazyLock<broadcast::Sender<Arc<str>>> = LazyLock::new(|| broadcast::channel(1024).0);
@@ -94,6 +93,8 @@ fn setting_ok(key: &str, v: &Value) -> bool {
     match key {
         "scene" | "time" | "shot" => word(v),
         "light" => within(0.2, 2.0),
+        "bow_night" => within(0.0, 1.0),
+        "bow_key" | "bow_fill" | "bow_practical" => within(0.0, 2.0),
         "wind" => within(0.0, 3.0),
         "gaze" | "turn" => v.is_boolean(),
         _ => false,
@@ -103,7 +104,7 @@ fn setting_ok(key: &str, v: &Value) -> bool {
 /// A request from the avatar controls on the console.
 #[derive(serde::Deserialize)]
 pub(crate) struct Control {
-    /// Settings that stay: scene, time, shot, light, wind, gaze and turn.
+    /// Settings that stay: scene, camera, lighting, wind, gaze and turn.
     #[serde(default)]
     set: Map<String, Value>,
     /// Things to do once: gesture, expression, clip or move.
@@ -116,27 +117,176 @@ pub(crate) fn look() -> Value {
     Value::Object(LOOK.lock().unwrap().clone())
 }
 
+fn act_ok(key: &str, v: &Value) -> bool {
+    match key {
+        "gesture" | "expression" | "clip" | "move" => word(v),
+        "turn_deg" => v.as_i64().is_some_and(|d| (-180..=180).contains(&d)),
+        "cam" => v.as_object().is_some_and(|obj| {
+            obj.get("shot").is_some_and(word)
+                && obj.get("movement").is_none_or(word)
+        }),
+        _ => false,
+    }
+}
+
+static LIVE_MOTION: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(json!({})));
+static LAST_SNAPSHOT: LazyLock<Mutex<Option<(f64, Arc<str>)>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Stores the latest live stage JPEG data URL for on-demand vision fallback.
+pub(crate) fn note_snapshot(wall: f64, data_url: &str) {
+    if !data_url.is_empty() {
+        *LAST_SNAPSHOT.lock().unwrap() = Some((wall, Arc::from(data_url)));
+    }
+}
+
+/// Returns the latest live stage snapshot if it is no older than `max_age_s`.
+pub(crate) fn latest_snapshot(max_age_s: f64, now_wall: f64) -> Option<Arc<str>> {
+    LAST_SNAPSHOT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(wall, _)| (now_wall - *wall) <= max_age_s)
+        .map(|(_, url)| url.clone())
+}
+
+/// Records the latest animation/scene telemetry snapshot reported by an open stage.
+pub(crate) fn note_telemetry(sample: &crate::avatar::AvatarTelemetrySample, warnings: &[String]) {
+    let mut live = LIVE_MOTION.lock().unwrap();
+    *live = json!({
+        "wall": sample.wall,
+        "fps": sample.fps,
+        "dt_avg_ms": sample.dt_avg_ms,
+        "hitches": sample.hitches,
+        "phase": sample.phase,
+        "emotion": sample.emotion,
+        "active_vrma": sample.active_vrma,
+        "active_gestures": sample.active_gestures,
+        "arms_span_deg": sample.arms_span_deg,
+        "fingers_span_deg": sample.fingers_span_deg,
+        "hips_legs_span_deg": sample.hips_legs_span_deg,
+        "hips_shift_cm": sample.hips_shift_cm,
+        "snap_count": sample.snap_count,
+        "face_occluded_frames": sample.face_occluded_frames,
+        "scene": sample.scene,
+        "camera_shot": sample.camera_shot,
+        "camera_movement": sample.camera_movement,
+        "facing_deg": sample.facing_deg,
+        "posture_summary": sample.posture_summary,
+        "posture": sample.posture,
+        "warnings": warnings,
+    });
+}
+
+/// Returns the latest live motion and scene state reported by the stage.
+pub(crate) fn live_motion() -> Value {
+    LIVE_MOTION.lock().unwrap().clone()
+}
+
+/// Asks open stage pages to capture and upload a fresh JPEG snapshot.
+pub(crate) fn request_snapshot() {
+    send(json!({ "t": "snapshot" }));
+}
+
+/// Returns the latest live body posture summary reported by an open stage.
+pub(crate) fn posture_line() -> Option<String> {
+    if !watched() {
+        return None;
+    }
+    let live = LIVE_MOTION.lock().unwrap();
+    live["posture_summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Concise stage, scene, and live animation summary for Speaker and Thinker prompts.
+pub(crate) fn prompt_summary() -> String {
+    if !watched() {
+        return "## Stage, scene, and body motion right now\nNo stage window is open right now.\n".into();
+    }
+    let look = look();
+    let live = live_motion();
+    let scene = live["scene"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| look["scene"].as_str())
+        .unwrap_or("light");
+    let time = look["time"].as_str().unwrap_or("auto");
+    let shot = live["camera_shot"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| look["shot"].as_str())
+        .unwrap_or("default");
+    let facing = live["facing_deg"].as_f64().unwrap_or(0.0);
+    let emotion = live["emotion"].as_str().filter(|s| !s.is_empty()).unwrap_or("neutral");
+    let vrma = live["active_vrma"].as_str().filter(|s| !s.is_empty()).unwrap_or("none");
+    let gestures: Vec<&str> = live["active_gestures"].as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let fps = live["fps"].as_f64().unwrap_or(0.0);
+    let warnings: Vec<&str> = live["warnings"].as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let gesture_str = if gestures.is_empty() { "idle".into() } else { gestures.join(", ") };
+    let warn_line = if warnings.is_empty() {
+        String::new()
+    } else {
+        format!("Motion notes: {}\n", warnings.join("; "))
+    };
+    let posture_line = live["posture_summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Body stance: {s}\n"))
+        .unwrap_or_default();
+    format!(
+        "## Stage, scene, and body motion right now\n\
+         Scene: {scene} (time: {time}, camera: {shot}, facing: {facing:.0} deg)\n\
+         {posture_line}\
+         Expression: {emotion} | Clip: {vrma} | Gestures: {gesture_str} | Stage FPS: {fps:.0}\n\
+         {warn_line}"
+    )
+}
+
+/// Sends a body facing turn angle in degrees to every open stage.
+pub(crate) fn turn_body(deg: i16) {
+    let deg = deg.clamp(-180, 180);
+    if let Some(obj) = LIVE_MOTION.lock().unwrap().as_object_mut() {
+        obj.insert("facing_deg".into(), json!(deg as f32));
+    }
+    send(json!({ "t": "stage", "set": {}, "do": { "turn_deg": deg } }));
+}
+
+/// Sends a streamer camera shot and optional movement to every open stage.
+pub(crate) fn camera_cue(shot: &str, movement: &str) {
+    if let Some(obj) = LIVE_MOTION.lock().unwrap().as_object_mut() {
+        obj.insert("camera_shot".into(), json!(shot));
+        obj.insert("camera_movement".into(), json!(movement));
+    }
+    send(json!({ "t": "stage", "set": {}, "do": { "cam": { "shot": shot, "movement": movement } } }));
+}
+
 /// Returns the settings now in use, or what was wrong with the request.
 pub(crate) fn control(c: Control) -> Result<Value, String> {
     if let Some((k, _)) = c.set.iter().find(|(k, v)| !setting_ok(k, v)) {
         return Err(format!("Nova's stage has no such setting: {k}"));
     }
-    if let Some((k, _)) = c.act.iter().find(|(k, v)| !matches!(k.as_str(), "gesture" | "expression" | "clip" | "move") || !word(v)) {
+    if let Some((k, _)) = c.act.iter().find(|(k, v)| !act_ok(k, v)) {
         return Err(format!("Nova's stage cannot do that: {k}"));
     }
-    let now = {
-        let mut look = LOOK.lock().unwrap();
-        look.extend(c.set.clone());
-        if !c.set.is_empty() && !cfg!(test) {
-            let saved = serde_json::to_vec_pretty(&*look).map_err(|e| e.to_string())?;
+    let mut look = LOOK.lock().unwrap();
+    if !c.set.is_empty() {
+        let mut next = look.clone();
+        next.extend(c.set.clone());
+        if !cfg!(test) {
+            let saved = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
             std::fs::write(LOOK_PATH, saved).map_err(|e| format!("Could not save the stage settings: {e}"))?;
         }
-        Value::Object(look.clone())
-    };
+        *look = next;
+    }
     if !c.act.is_empty() { crate::emotes::page_played(); }
     for does in ["clip", "gesture"] { if let Some(name) = c.act.get(does).and_then(Value::as_str) { crate::moves::began(name); } }
+    // Subscribe and publish under the same lock so a new viewer sees the saved settings and
+    // then only changes that happened after its snapshot.
     send(json!({ "t": "stage", "set": c.set, "do": c.act }));
-    Ok(now)
+    Ok(Value::Object(look.clone()))
 }
 
 /// All sound of this line has been sent. It may still be playing.
@@ -144,10 +294,28 @@ pub(crate) fn end(id: u64) {
     send(json!({ "t": "end", "id": id }));
 }
 
-/// The messages for one page, as server-sent events.
+fn subscribe_with_look() -> (Arc<str>, broadcast::Receiver<Arc<str>>) {
+    let look = LOOK.lock().unwrap();
+    let receiver = TAP.subscribe();
+    let snapshot = json!({ "t": "stage", "snapshot": true, "set": &*look }).to_string();
+    (snapshot.into(), receiver)
+}
+
+fn stage_updates() -> impl Stream<Item = Arc<str>> {
+    let (snapshot, receiver) = subscribe_with_look();
+    futures::stream::iter([snapshot]).chain(futures::stream::unfold(receiver, |mut receiver| async move {
+        match receiver.recv().await {
+            Ok(message) => Some((message, receiver)),
+            // Drop buffered actions after a gap. Resume with current settings and fresh cues.
+            Err(broadcast::error::RecvError::Lagged(_)) => Some(subscribe_with_look()),
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }))
+}
+
+/// The current saved look followed by live messages for one page, as server-sent events.
 pub(crate) async fn voice() -> Sse<impl Stream<Item = Result<SseEvent, std::convert::Infallible>>> {
-    let lines = BroadcastStream::new(TAP.subscribe())
-        .filter_map(|m| async move { m.ok().map(|m| Ok(SseEvent::default().data(&*m))) });
+    let lines = stage_updates().map(|message| Ok(SseEvent::default().data(&*message)));
     Sse::new(lines).keep_alive(KeepAlive::default())
 }
 
@@ -322,5 +490,56 @@ mod tests {
         for bad in [json!({"set":{"light":9}}), json!({"set":{"path":"x"}}), json!({"set":{"scene":"../x"}}), json!({"do":{"run":"x"}})] {
             assert!(ask(bad).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn stage_viewers_catch_up_without_replaying_actions() {
+        let set = |light| control(serde_json::from_value(json!({
+            "set": { "light": light }, "do": { "gesture": "wave" }
+        })).unwrap()).unwrap();
+        let read = |message: Arc<str>| serde_json::from_str::<Value>(&message).unwrap();
+
+        set(0.8);
+        let left = stage_updates();
+        let right = stage_updates();
+        futures::pin_mut!(left, right);
+        let snapshot = read(left.next().await.unwrap());
+        assert_eq!(snapshot["set"]["light"], 0.8);
+        assert_eq!(snapshot["snapshot"], true);
+        assert!(snapshot.get("do").is_none());
+        assert_eq!(snapshot, read(right.next().await.unwrap()));
+
+        set(1.2);
+        let update = read(left.next().await.unwrap());
+        assert_eq!(update["set"]["light"], 1.2);
+        assert_eq!(update["do"]["gesture"], "wave");
+        assert_eq!(update, read(right.next().await.unwrap()));
+
+        for _ in 0..1025 { send(json!({ "t": "snapshot" })); }
+        set(1.6);
+        let reconnected = stage_updates();
+        futures::pin_mut!(reconnected);
+        let snapshot = read(reconnected.next().await.unwrap());
+        assert_eq!(snapshot["set"]["light"], 1.6);
+        assert!(snapshot.get("do").is_none());
+        assert_eq!(snapshot, read(right.next().await.unwrap()));
+    }
+
+    #[test]
+    fn note_telemetry_populates_live_posture_in_prompt_summary() {
+        let _keep = TAP.subscribe();
+        let sample = crate::avatar::AvatarTelemetrySample {
+            scene: "bowroom".into(),
+            posture_summary: "crouched / knees bent, wide stance (36 cm), weight on left leg, facing 18 deg, torso upright, left hand on hip/waist, right hand at side".into(),
+            posture: json!({ "stance": "crouched / knees bent", "crouch_cm": 16 }),
+            ..Default::default()
+        };
+        note_telemetry(&sample, &[]);
+        let summary = prompt_summary();
+        assert!(summary.contains("Body stance: crouched / knees bent, wide stance (36 cm)"), "{summary}");
+        assert_eq!(
+            posture_line().as_deref(),
+            Some("crouched / knees bent, wide stance (36 cm), weight on left leg, facing 18 deg, torso upright, left hand on hip/waist, right hand at side")
+        );
     }
 }

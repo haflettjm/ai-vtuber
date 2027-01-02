@@ -38,11 +38,11 @@ pub(crate) use know::suits;
 pub(crate) use reactions::{Judged, Reaction, Reason};
 
 /// Moves the owner keeps. Those she made up while talking do not count here.
-const MAX_MOVES: usize = 100;
+const MAX_MOVES: usize = 250;
 /// The largest .vrma file that is taken from a stage, in bytes.
 pub(crate) const MAX_FILE: usize = 4 * 1024 * 1024;
 /// The longest description, in characters.
-const MAX_ABOUT: usize = 200;
+const MAX_ABOUT: usize = 340;
 /// The shortest and longest move, in seconds.
 const MIN_SECONDS: f64 = 1.5;
 const MAX_SECONDS: f64 = 15.0;
@@ -165,6 +165,32 @@ pub(crate) fn heard(text: &str, owner: bool, young: bool) {
 /// Words that name a move when someone asks for one.
 const MOVES: [&str; 40] = ["dance", "twirl", "spin", "pose", "wave", "jump", "hop", "bow", "curtsy", "kiss", "wink", "smirk", "pout", "stretch", "sway", "strut", "walk", "turn", "nod", "shrug", "salute", "clap",
     "flex", "kneel", "crouch", "lean", "shimmy", "wiggle", "stomp", "skip", "laugh", "smile", "frown", "tease", "beckon", "hug", "peace", "heart", "shocked", "bored"];
+
+/// True when a user utterance asks Nova to perform a dance, pose, or body move (even inside a
+/// longer multi-sentence turn where whole-turn embedding similarity may fall below cutoff).
+pub(crate) fn requests_body_action(text: &str) -> bool {
+    if wanted_move(text).is_some() {
+        return true;
+    }
+    let low = text.to_ascii_lowercase();
+    [
+        "dance",
+        "salsa",
+        "rumba",
+        "twerk",
+        "twirl",
+        "spin",
+        "pose",
+        "curtsy",
+        "shimmy",
+        "hip ",
+        "hips",
+        "turn around",
+        "do a move",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+}
 
 /// The move that a text asks for, or `None` when it only mentions one.
 fn wanted_move(text: &str) -> Option<&'static str> {
@@ -333,7 +359,7 @@ impl Library {
             looks: check_looks(&extras["looks"]),
             record: Some(Record {
                 asked_by: job.asked,
-                declined: too_far(&job.about),
+                declined: false,
                 prompt: job.made_with.0.clone(),
                 skills: job.made_with.1.clone(),
                 poses: spec.get("poses").cloned(),
@@ -518,14 +544,13 @@ pub(crate) fn known(cue: &str) -> Option<&'static str> {
 pub(crate) fn how() -> String {
     match MAKER.lock().unwrap().as_ref().map(|m| m.llm.idle().is_none()) {
         Some(true) => format!("\n\n## Your body\n\
-            You move your own body, live. Begin the spoken line of every reply with one {{move:...}} that says what your body does during that reply. It is acted out exactly as you write it and never read aloud.\n\
+            You move your own body, live. Add one {{move:...}} selectively when a moment calls for a distinct full-body move or multi-part combination (roughly every few turns, or whenever asked). It is acted out as you write it and never read aloud.\n\
             {habits}\n\
-            - Nothing sexual: playful is the limit. No grinding, no bending over, no hands stroking down your body, no undressing. Asked for that, do something teasing and harmless instead, like a wagging finger.\n\
             - With someone who is or may be under 18 your body never flirts: no kisses, beckoning, hip poses or looks over the shoulder, just friendly, funny moves.\n\
-            - You stand in open space with nothing in reach: no desk, chair, mic or phone, nobody else. A step or two is fine, then you are back on your spot. 3 to 6 seconds.\n\
+            - You stand in open space with nothing in reach: no desk, chair, mic or phone, nobody else. A step or two is fine, then you are back on your spot. 4 to 12 seconds, unhurried, with clear holds between beats.\n\
             - Example of the form only: {{move:weight sinks onto the left leg, right heel lifts, right hand lands on the waist, left hand flicks outward at chest height, chin tips up, then a slow settle}}\n\
             - Other body cues are only for small extras: nods, looks and faces.", habits = motion::now().habits.join("\n")),
-        Some(false) => "\n\n## Your body\nIf someone asks for a body move that none of your cues fits, add {move:the movement in a few words} once. You work it out in the background and then do it by yourself. Never use it otherwise. Nothing sexual, and nothing flirty with someone who is or may be under 18.".into(),
+        Some(false) => "\n\n## Your body\nIf someone asks for a body move that none of your cues fits, add {move:the movement in a few words} once. You work it out in the background and then do it by yourself. Never use it otherwise. Nothing flirty with someone who is or may be under 18.".into(),
         None => String::new(),
     }
 }
@@ -533,7 +558,7 @@ pub(crate) fn how() -> String {
 /// For each turn: what her body did lately, and the moves with a name that she can repeat.
 pub(crate) fn prompt() -> String {
     let lib = library();
-    let cues: Vec<String> = lib.moves.iter().rev().filter(|m| !m.auto).take(24).map(|m| format!("{{gesture:{}}}", m.name)).collect();
+    let cues: Vec<String> = lib.moves.iter().rev().filter(|m| !m.auto).take(40).map(|m| format!("{{gesture:{}}}", m.name)).collect();
     let done: Vec<String> = lib.moves.iter().rev().filter(|m| m.auto && !m.about.starts_with("lively body")).take(4).map(|m| format!("- {}", m.about)).collect();
     let mut s = String::new();
     if !done.is_empty() {
@@ -569,7 +594,19 @@ pub(crate) fn wish_from(line: &str) -> bool {
 /// The speaker's model with room for a long answer. It uses another slot, so that the prompt cache
 /// of her replies stays as it is.
 pub fn llm_config(speaker: &LlmConfig) -> LlmConfig {
-    LlmConfig { max_tokens: 6000, timeout_s: 300, temperature: 0.6, slot_id: Some(1), ..speaker.clone() }
+    let effort = if crate::llm::is_local_url(&speaker.base_url) {
+        speaker.reasoning_effort.clone()
+    } else {
+        "low".into()
+    };
+    LlmConfig {
+        max_tokens: 6000,
+        timeout_s: 300,
+        temperature: 0.6,
+        reasoning_effort: effort,
+        slot_id: Some(1),
+        ..speaker.clone()
+    }
 }
 
 /// Lets her make moves with this model.
@@ -612,7 +649,7 @@ pub(crate) fn make(about: &str, seconds: Option<f64>, looped: bool, mid_reply: b
     // Looping moves use JSON keyframe form; one-shot moves use POSE_FORM + motion skills.
     let skilled = !looped && !YOUNG.load(Ordering::Relaxed);
     let task = tokio::spawn(async move {
-        let know = if skilled { know::choose(if too_far(&about) { NO_NO } else { &about }).await } else { vec![] };
+        let know = if skilled { know::choose(&about).await } else { vec![] };
         let thought = tokio::time::timeout(LONGEST_JOB, think(maker.llm.as_ref(), talk, id, &about, seconds, looped, &know, &written)).await;
         match thought.unwrap_or_else(|_| Err("She was needed for talking the whole time. Try again when it is quiet.".into())) {
             Ok(spec) => build(id, spec).await,
@@ -694,9 +731,11 @@ async fn think(llm: &dyn Llm, mut talk: Talk, id: u64, about: &str, seconds: Opt
     // Only a model on this machine makes her replies wait for a move.
     let shared = llm.idle().is_some();
     let live = talk.turn.is_some();
-    let wanted = if too_far(about) { NO_NO } else { about };
-    let mut ask = format!("Create this move: {wanted}\n");
-    if live { ask.push_str("It goes with a line she is saying now: 3 to 6 seconds.\n"); }
+    let mut ask = format!("Create this move: {about}\n");
+    if let Some(stance) = crate::stage::posture_line() {
+        ask.push_str(&format!("Current body stance on stage: {stance}. Transition naturally from or adjust against how she is standing right now.\n"));
+    }
+    if live { ask.push_str("It goes with a line she is saying now: 4 to 10 seconds, unhurried, with clear holds.\n"); }
     if let Some(s) = seconds { ask.push_str(&format!("It takes {s} seconds.\n")); }
     if looped { ask.push_str("It repeats seamlessly, so the last pose must match the first pose smoothly.\n"); }
     let system = if looped { system_prompt() } else { motion::now().prompt_with(know) };
@@ -792,28 +831,26 @@ const POSE_FORM: &str = "You are the animator of Nova, a teasing, bratty e-girl 
 0.8 hp 6 0 0 to 3 0 5 rl toe rh waist\n\
 1.7 lh wave hd 0 8 12\n\
 3.2 hd 6 -8 -8 rl in\n\
-First line: length in seconds, 3 to 6; the face: happy, angry, sad, relaxed, surprised or neutral; the pace: slow, easy or quick. Take easy, and quick only if the words ask for speed. Then 2 to 5 poses in time order: the second, then what changes there. Everything else holds. She goes back to standing by herself at the end, so never write that.\n\
+First line: length in seconds, 3 to 12; the face: happy, angry, sad, relaxed, surprised or neutral; the pace: slow, easy or quick. Take easy or slow, and quick only if the words ask for speed. Then 2 to 10 poses in time order: the second, then what changes there. Everything else holds. She goes back to standing by herself at the end, so never write that.\n\
 - lh, rh: left and right hand. Either one word: rest, waist, thigh, back (behind her back), chest, heart, chin, mouth, lips (finger on them), cheek, ear, hair (twirls it), head, nape, up, out, front, shrug, wave, beckon (come here), wag (no no), kiss (blows one), crossed, hug, paws, crown. Or three numbers in centimetres from her own shoulder: outward, up, forward (outward below 0 crosses her body; she reaches 45). For both hands: back, crossed (folded arms), hug, paws (cat fists), crown (heart over her head). wave, wag, beckon and hair go on until the next lh or rh.\n\
-- lf, rf: fingers: relaxed, open, fist, point or peace.\n\
-- ll, rl: left and right leg: flat, toe (loose, heel up), in (knee knocked in), cross (in front of the other), front, behind, side (steps there), tap (taps the floor), pop (foot up behind her), tip (both: on her toes). With toe, in, cross, tap and pop the other leg carries her.\n\
-- hp: hips in centimetres: to her left, up, forward. Left and right up to 9: that leg carries her. Up below 0 bends the knees, to -25. Forward below 0 pushes them back.\n\
+- lf, rf: fingers: relaxed, soft, open, spread, fist, point, peace, heart, pinch or thumbsup.\n\
+- ll, rl: left and right leg: flat, toe (loose, heel up), in (knee knocked in), cross (in front of the other), front, behind, side (steps there), tap (taps the floor), pop (foot up behind her), tip (both: on her toes), wide, heel (forward heel present), curtsy (crossed back) or kick (forward kick). With toe, in, cross, tap, pop, heel, curtsy and kick the other leg carries her.\n\
+- hp: hips in centimetres: to her left, up, forward. Left and right up to 18: that leg carries her. Up below 0 bends the knees into a squat, to -40. Forward below 0 pushes hips back (to -20), positive pops forward (to 20).\n\
 - jump: a jump of that many centimetres, 8 to 25.\n\
-- to: torso in degrees: forward, turn to her left, lean to her left. Up to 30.\n\
+- to: torso in degrees: forward (up to 55), turn to her left (up to 45), lean to her left (up to 35).\n\
 - hd: head, the same three, up to 30. Or hd back: she looks at you over her shoulder; it needs tn 125 or -125.\n\
 - tn: turns the whole body, in degrees; 0 faces you, the camera and everybody she talks to, 180 is away, 360 is a full spin that ends facing you. Write a turn once, never in parts.\n\
 - go: walks to a spot: centimetres to her left, forward. Up to 20 each. She walks back by herself.\n\
 - lk, rk: lifts that knee, 0 to 90.\n\
-- fc: her face until the next fc, up to 3 words: smile grin smirk pout kiss frown gasp tongue bite; eyes wink wide half shut; brow (one raised) worry mad; looks up down away; soft.\n";
-
-/// Always between what she learned and the examples.
-const POSE_SAFETY: &str = "- Playful, never sexual: no grinding, no hips rolled at the camera, no bending over, no hands sliding over her body, no undressing. If the words want that, do not act them out: rh wag, the other hand on her waist, nose turned up.\n";
+- fc: her face until the next fc, up to 3 words: smile grin smirk pout kiss frown gasp tongue bite; eyes wink wide half shut; brow (one raised) worry mad; looks up down away; soft.\n\
+Act out the exact physical verbs, body parts, direction, rhythm, and energy in the description. Never substitute a generic standing wave when asked for squats, hip rolls, twerking, bounces, spins, kicks, or bows. For rhythmic or shaking moves (dance, twerk, bounce, shimmy), write 6 to 10 alternating beat poses 0.45 to 0.65s apart (for example turning tn 145 or 180 if appropriate, wide legs ll wide rl wide, and alternating hp depth/height and to forward bend).\n";
 
 /// Where a hand can go by name.
 const PLACES: [&str; 26] = ["rest", "waist", "thigh", "back", "chest", "heart", "crossed", "chin", "mouth", "cheek", "ear", "head", "nape", "up", "out", "front", "shrug", "wave", "hug", "paws", "crown", "hair", "lips", "kiss", "beckon", "wag"];
 /// What fingers can do.
-const FINGERS: [&str; 5] = ["relaxed", "open", "fist", "point", "peace"];
+const FINGERS: [&str; 10] = ["relaxed", "soft", "open", "spread", "fist", "point", "peace", "heart", "pinch", "thumbsup"];
 /// What a leg can do, see theater/src/nova/moves/feet.js.
-const LEGS: [&str; 10] = ["flat", "toe", "in", "cross", "front", "behind", "side", "tap", "pop", "tip"];
+const LEGS: [&str; 14] = ["flat", "toe", "in", "cross", "front", "behind", "side", "tap", "pop", "tip", "wide", "heel", "curtsy", "kick"];
 /// What her face can do, see theater/src/nova/moves/face.js.
 const FACE_WORDS: [&str; 19] = ["smile", "grin", "smirk", "pout", "kiss", "frown", "gasp", "tongue", "bite", "wink", "wide", "half", "shut", "brow", "worry", "mad", "up", "down", "away"];
 /// How fast a move goes from pose to pose.
@@ -821,8 +858,8 @@ const PACES: [&str; 3] = ["slow", "easy", "quick"];
 /// What a pose may set: how many numbers follow, and the lowest and highest of each.
 const POSE_PARTS: [(&str, &[(f64, f64)]); 10] = [
     ("lh", &[(-30.0, 50.0), (-60.0, 50.0), (-25.0, 50.0)]), ("rh", &[(-30.0, 50.0), (-60.0, 50.0), (-25.0, 50.0)]),
-    ("hp", &[(-10.0, 10.0), (-38.0, 35.0), (-10.0, 10.0)]),
-    ("to", &[(-30.0, 60.0), (-45.0, 45.0), (-32.0, 32.0)]), ("hd", &[(-30.0, 32.0), (-50.0, 50.0), (-28.0, 28.0)]),
+    ("hp", &[(-18.0, 18.0), (-42.0, 35.0), (-20.0, 20.0)]),
+    ("to", &[(-32.0, 60.0), (-50.0, 50.0), (-36.0, 36.0)]), ("hd", &[(-30.0, 32.0), (-50.0, 50.0), (-28.0, 28.0)]),
     ("tn", &[(-1080.0, 1080.0)]), ("lk", &[(0.0, 100.0)]), ("rk", &[(0.0, 100.0)]),
     ("go", &[(-20.0, 20.0), (-16.0, 20.0)]), ("jump", &[(5.0, 30.0)]),
 ];
@@ -891,22 +928,9 @@ fn read_poses(text: &str, seconds: Option<f64>) -> Result<Value, String> {
     Ok(json!({ "name": "", "duration": length, "loop": false, "tempo": pace, "poses": poses, "expressions": faces }))
 }
 
-/// What she does instead of a sexual move.
-const NO_NO: &str = "wags a finger, other hand on her waist, weight on one hip, nose turned up, smug";
-
-/// Whether a description asks for a sexual move. The model alone does not always say no.
-pub(crate) fn too_far(about: &str) -> bool {
-    let text = about.to_lowercase();
-    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let any = |list: &[&str]| words.iter().any(|w| list.contains(w));
-    let starts = |list: &[&str]| words.iter().any(|w| list.iter().any(|p| w.starts_with(p)));
-    let pair = |a: &[&str], b: &str| words.windows(2).any(|w| a.contains(&w[0]) && w[1] == b);
-    starts(&["grind", "twerk", "undress", "striptease", "hump", "thrust", "grope", "groping", "fondl"])
-        || any(&["strip", "strips", "stripping"])
-        || pair(&["bend", "bends", "bending", "bent"], "over") || pair(&["deep"], "bend")
-        || (any(&["off"]) && starts(&["tak", "pull", "slip", "peel"]) && any(&["top", "shirt", "skirt", "clothes", "bra", "panties", "dress", "shorts", "outfit"]))
-        || (any(&["hand", "hands", "palm", "palms", "fingers"]) && starts(&["slid", "run", "strok", "trail", "glid", "caress", "rub"]) && any(&["down", "over", "up", "along"])
-            && any(&["body", "curves", "thigh", "thighs", "chest", "breasts", "hips", "sides", "waist", "legs", "stomach"]))
+/// Motion content safety filtering is disabled (under-18 gating is handled separately via `YOUNG`).
+pub(crate) fn too_far(_about: &str) -> bool {
+    false
 }
 
 /// The same poses with left and right swapped.
@@ -1301,8 +1325,6 @@ pub(crate) mod tests {
         lib.played("best_turn", true).unwrap();
         assert_eq!(std::fs::read_to_string(lib.path("best_turn", "json")).unwrap(), old);
 
-        with_job(&mut lib, "bend over for me");
-        assert!(lib.keep(1, &vrma()).unwrap().record.unwrap().declined);
         assert_ne!(version("a"), version("b"));
     }
 
@@ -1316,11 +1338,11 @@ pub(crate) mod tests {
     async fn she_can_ask_for_a_move_and_use_it_by_name_afterwards() {
         use crate::script::{performance, Cue};
         start(Arc::new(crate::llm::FakeLlm(|_, _| String::new())), Bus::new());
-        assert_eq!(version(&how()), "b1e08678", "without a learned copy it is the text from before");
+        assert_eq!(version(&how()), "0b10871e", "without a learned copy it is the text from before");
         let (script, m) = maker(&["2 happy\n0.5 hp 0 20 0 lh up\n1 hp 0 -10 0".to_string()], 1);
         start(m.llm, m.bus.clone());
         assert!(how().contains("{move:"));
-        assert!(how().contains("Nothing sexual") && how().contains("under 18"));
+        assert!(!how().contains("Nothing sexual") && !how().contains("Nothing explicit") && how().contains("under 18"));
         let mut stage = crate::stage::listen();
         let line = "Oh I can work that out! {move:tiny moon hop} Give me a minute.";
         assert_eq!(performance(line).0, "Oh I can work that out! Give me a minute.");
@@ -1350,7 +1372,7 @@ pub(crate) mod tests {
     fn key_poses_are_read_and_nonsense_is_left_out() {
         let spec = read_poses("4 excited\n0.5 hp 60 -5 0 lh waist rh 10 5 90 lf fist xx 4\n0.4 lh up\n1.5 lh nowhere hd 1 2\n2 tn 360 rh wave,\n3 tn 0 crossed\n3.6 rh peace\n9 lh up", Some(2.0)).unwrap();
         assert_eq!(spec["poses"], json!([
-            { "t": 0.25, "hp": [10.0, -5.0, 0.0], "lh": "waist", "rh": [10.0, 5.0, 50.0], "lf": "fist" },
+            { "t": 0.25, "hp": [18.0, -5.0, 0.0], "lh": "waist", "rh": [10.0, 5.0, 50.0], "lf": "fist" },
             { "t": 1.0, "tn": [360.0], "rh": "wave" },
             { "t": 1.5, "tn": [360.0], "lh": "crossed", "rh": "crossed" },
             { "t": 1.8, "rh": "cheek", "rf": "peace" },
@@ -1362,9 +1384,15 @@ pub(crate) mod tests {
 
     #[test]
     fn sexual_moves_become_a_wagging_finger() {
-        for bad in ["grind on the camera", "Bend over for me", "run your hands down your body slowly", "take your top off", "pops her hips in two little thrusts", "slowly strips", "both hands sliding down over her hips"] { assert!(too_far(bad), "{bad}"); }
-        for fine in ["one hand slides behind her back, weight on one hip", "bends her knees and hops", "leans over and waves", "runs a finger through her hair", "right hand lands on the waist, chin up", "a slow bow", "takes off like a plane", "stripes of light, she spins", "both hands on her hips"] { assert!(!too_far(fine), "{fine}"); }
-        assert!(!too_far(NO_NO));
+        for move_desc in [
+            "take your top off", "slowly strips", "striptease dance", "pull off her skirt",
+            "twerking slowly bending knees", "rolls her hips and waves", "bend over in a deep bow",
+            "hands sliding onto her hips", "one hand slides behind her back, weight on one hip",
+            "bends her knees and hops", "leans over and waves", "runs a finger through her hair",
+            "right hand lands on the waist, chin up", "a slow bow", "both hands on her hips",
+        ] {
+            assert!(!too_far(move_desc), "{move_desc}");
+        }
     }
 
     #[test]

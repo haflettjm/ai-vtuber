@@ -2,13 +2,14 @@
 // face and gestures. The wardrobe, face and camera parts come from Nova's own avatar page.
 import { buildMove, makeClip, makeMove } from './moves';
 import { withoutCues } from './cues';
-import { FaceLayer } from './moves/faceLayer.js';
+import { FaceLayer, glide } from './moves/faceLayer.js';
 import * as THREE from 'three';
 import { vrmEngine } from '@/core/vrmEngine';
 import { sceneManager } from '@/core/scene/sceneManager';
 import { setHeavyPreloadOverride } from '@/lib/heavyPreload';
 import { AsyncChunkQueue } from '@/director/hostAudio';
 import { APP_CONFIG } from '@/config';
+import { MOTION_CATALOG } from '@/motion/catalog';
 import { loadDevDrawerSettings, storeDevDrawerSettings } from '@/components/dev-drawer/storage';
 import { saveLook, setLook } from './look';
 import { isNovaDesktop } from './mode';
@@ -55,6 +56,8 @@ const meshShapeKeys = new Map();
 const baselineMaterials = new Map();
 const swatchTexCache = new Map();
 let catalogAvatars = [], currentAvatarId = '', currentManifest = null, currentValues = {};
+let wardrobeVersion = 0;
+let initialAvatarId = null, loadedAvatarId = null, avatarLoad = null;
 function setMeshShapeKey(meshName, skName, value) {
   const list = meshShapeKeys.get(normMesh(meshName))?.get(skName);
   if (!list) return;
@@ -226,6 +229,7 @@ function applyWardrobe(manifest, values) {
 
 const bindings = new Map(), meshMorphs = new Map();
 function install(model) {
+  if (!vrm && !avatarLoad) loadedAvatarId = initialAvatarId;
   vrm = model;
   for (const m of [sceneMeshes, meshShapeKeys, baselineMaterials, bindings, meshMorphs]) m.clear();
   const push = (map, key, value) => { if (!map.has(key)) map.set(key, []); map.get(key).push(value); };
@@ -267,22 +271,66 @@ const feel = {
   surprised: { surprised: .9 }, shy: { shy: 1 }, angry: { angry: .9 }, calm: { relaxed: .6 }, relaxed: { relaxed: .6 },
 };
 const presets = { happy: 'happy', excited: 'happy', teasing: 'playful', sad: 'sad', annoyed: 'angry', angry: 'angry', surprised: 'surprised', shy: 'shy', calm: 'relaxed' };
-function expression(name) {
-  emotion = String(name || 'neutral').toLowerCase();
-  faceUntil = performance.now() + 4000;
+const ARTICULATORY_CHANNELS = new Set([
+  'jawForward', 'jawLeft', 'jawRight', 'jawOpen',
+  'mouthClose', 'mouthFunnel', 'mouthPucker', 'mouthLeft', 'mouthRight',
+  'mouthStretchLeft', 'mouthStretchRight', 'mouthRollLower', 'mouthRollUpper',
+  'mouthShrugLower', 'mouthShrugUpper', 'mouthPressLeft', 'mouthPressRight',
+  'mouthLowerDownLeft', 'mouthLowerDownRight', 'mouthUpperUpLeft', 'mouthUpperUpRight',
+]);
+const PROSODY_CHANNELS = new Set([
+  'mouthSmileLeft', 'mouthSmileRight', 'mouthDimpleLeft', 'mouthDimpleRight',
+  'browInnerUp', 'browOuterUpLeft', 'browOuterUpRight', 'cheekSquintLeft', 'cheekSquintRight',
+]);
+// 0 = expression-only (no audio noise), 0.22 = gentle vocal prosody, 1.0 = speech articulation
+const NEURO_SCALE = Float32Array.from(ARKIT_52, n => ARTICULATORY_CHANNELS.has(n) ? 1.0 : PROSODY_CHANNELS.has(n) ? 0.22 : 0.0);
+const morphSprings = Array.from({ length: 52 }, () => ({ x: 0, v: 0 }));
+const affectSpring = { happy: { x: 0, v: 0 }, sad: { x: 0, v: 0 }, angry: { x: 0, v: 0 }, surprised: { x: 0, v: 0 }, relaxed: { x: 0, v: 0 } };
+const lookSpring = { tease: { x: 0, v: 0 }, annoy: { x: 0, v: 0 }, shy: { x: 0, v: 0 }, laugh: { x: 0, v: 0 } };
+const VRM_PRESET_CLEAR = ['happy', 'gentle_smile', 'playful', 'angry', 'sad', 'surprised', 'relaxed', 'aa', 'ou'];
+let liveEnvelope = 0, lastExprChangeAt = 0;
+
+function expression(name, opts = {}) {
+  const next = String(name || 'neutral').toLowerCase();
+  const now = performance.now();
+  if (!opts.explicit && next !== emotion && emotion !== 'neutral' && now - lastExprChangeAt < 1600) {
+    return;
+  }
+  if (next !== emotion) lastExprChangeAt = now;
+  emotion = next;
+  faceUntil = now + 4500;
   if (vrm && bindings.size < 24) vrmEngine.setExpression(preset = presets[emotion] ?? 'neutral');
 }
 function moveFace(dt) {
-  if (!speaking && performance.now() > faceUntil) emotion = 'neutral';
+  const now = performance.now();
+  if (!speaking && now > faceUntil) emotion = 'neutral';
   const goal = feel[emotion] ?? {};
-  for (const k in affect) affect[k] = damp(affect[k], goal[k] ?? 0, 6, dt);
-  for (const k in look) look[k] = damp(look[k], goal[k] ?? 0, 6, dt);
-  look.laugh = damp(look.laugh, head.laugh > 0 ? 1 : 0, 7, dt);
-  const live = speaking && performance.now() - faceAt < 200;
+  for (const k in affect) affect[k] = glide(affectSpring[k], goal[k] ?? 0, 3.6, dt);
+  for (const k in look) look[k] = glide(lookSpring[k], k === 'laugh' ? (head.laugh > 0 ? 1 : 0) : (goal[k] ?? 0), 3.6, dt);
+
+  const faceAge = now - faceAt;
+  const liveTarget = speaking && faceAge < 480 ? (faceAge < 300 ? 1 : 1 - (faceAge - 300) / 180) : 0;
+  liveEnvelope = damp(liveEnvelope, liveTarget, liveTarget > liveEnvelope ? 22 : 9, dt);
+
   const player = vrmEngine.motionPipeline.universalMotion;
   faces.update(dt, looks.list, player.getLastUrl() === looks.url ? player.getPlayback()?.time ?? null : null, speaking);
-  for (let i = 0; i < 52; i++) morphState[i] = damp(morphState[i], live ? morphTarget[i] : 0, 26, dt);
-  for (const k in mouth) mouth[k] = damp(mouth[k], live && viseme === k ? weight : 0, 24, dt);
+  for (let i = 0; i < 52; i++) {
+    const scale = NEURO_SCALE[i];
+    if (scale === 0) {
+      morphState[i] = 0;
+      continue;
+    }
+    const tgt = morphTarget[i] * scale * liveEnvelope;
+    if (scale < 0.5) {
+      morphState[i] = glide(morphSprings[i], tgt, 3.8, dt);
+    } else {
+      morphState[i] = damp(morphState[i], tgt, tgt > morphState[i] ? 20 : 13, dt);
+    }
+  }
+  for (const k in mouth) {
+    const tgt = viseme === k ? weight * liveEnvelope : 0;
+    mouth[k] = damp(mouth[k], tgt, tgt > mouth[k] ? 22 : 13, dt);
+  }
   if (bindings.size < 24) {
     for (const k in mouth) vrm.expressionManager?.setValue(k, mouth[k]);
     // One mood shape moves this whole face, so it makes room while a move shows a face of its own, and goes when the mood is over.
@@ -291,8 +339,18 @@ function moveFace(dt) {
     return;
   }
   {
+    // On ARKit-52 avatars, neutralize vrmEngine preset overlays so expressions never double-stack.
+    if (vrm.expressionManager) {
+      for (const k of VRM_PRESET_CLEAR) vrm.expressionManager.setValue(k, 0);
+    }
+    const rawBlink = clamp(vrmEngine.gazeController?.currentBlink ?? vrm.expressionManager?.getValue('blink') ?? 0, 0, 1);
+    if (bindings.has('eyeBlinkLeft') && vrm.expressionManager?.getExpression?.('blink')) {
+      vrm.expressionManager.setValue('blink', 0);
+    }
+    eyeClose = rawBlink;
+
     const m = name => morphState[ARKIT_IDX[name]];
-    const rawJaw = Math.max(m('jawOpen') * 1.35, weight * .9) * (1 - m('mouthClose') * .65);
+    const rawJaw = Math.max(m('jawOpen') * 1.25, weight * liveEnvelope * .85) * (1 - m('mouthClose') * .65);
     const openDuck = clamp(1 - .55 * clamp(rawJaw, 0, 1), 0, 1);
     const blinkDuck = clamp(1 - eyeClose, 0, 1);
     const { tease, annoy, shy, laugh } = look;
@@ -315,47 +373,47 @@ function moveFace(dt) {
     const said = add.slice();
     add.fill(0);
 
-    // Conversational emotion expressions
-    if (affect.happy > .05 || laugh > .01) {
-      const h = Math.max(affect.happy, .85 * laugh);
-      bump('mouthSmileLeft', h * .78 * openDuck);
-      bump('mouthSmileRight', h * .78 * openDuck);
-      bump('cheekSquintLeft', h * .65 * blinkDuck);
-      bump('cheekSquintRight', h * .65 * blinkDuck);
-      bump('browInnerUp', h * .28);
+    // Conversational emotion expressions (softened peaks for natural continuity)
+    if (affect.happy > .03 || laugh > .01) {
+      const h = Math.max(affect.happy, .8 * laugh);
+      bump('mouthSmileLeft', h * .68 * openDuck);
+      bump('mouthSmileRight', h * .68 * openDuck);
+      bump('cheekSquintLeft', h * .48 * blinkDuck);
+      bump('cheekSquintRight', h * .48 * blinkDuck);
+      bump('browInnerUp', h * .22);
     }
     if (tease > .01) {
-      bump('mouthSmileLeft', .68 * tease * openDuck);
-      bump('mouthSmileRight', .32 * tease * openDuck);
-      bump('eyeSquintLeft', .55 * tease * blinkDuck);
-      bump('browOuterUpRight', .45 * tease);
+      bump('mouthSmileLeft', .58 * tease * openDuck);
+      bump('mouthSmileRight', .26 * tease * openDuck);
+      bump('eyeSquintLeft', .30 * tease * blinkDuck);
+      bump('browOuterUpRight', .34 * tease);
     }
-    if (affect.sad > .05) {
-      bump('browInnerUp', affect.sad * .82);
-      bump('mouthFrownLeft', affect.sad * .65 * openDuck);
-      bump('mouthFrownRight', affect.sad * .65 * openDuck);
+    if (affect.sad > .03) {
+      bump('browInnerUp', affect.sad * .66);
+      bump('mouthFrownLeft', affect.sad * .52 * openDuck);
+      bump('mouthFrownRight', affect.sad * .52 * openDuck);
     }
-    if (affect.angry > .05 || annoy > .01) {
-      const a = Math.max(affect.angry, .65 * annoy);
-      bump('browDownLeft', a * .8);
-      bump('browDownRight', a * .8);
-      bump('eyeSquintLeft', a * .45 * blinkDuck);
-      bump('eyeSquintRight', a * .45 * blinkDuck);
-      bump('mouthFrownLeft', a * .4 * openDuck);
-      bump('mouthFrownRight', a * .4 * openDuck);
+    if (affect.angry > .03 || annoy > .01) {
+      const a = Math.max(affect.angry, .6 * annoy);
+      bump('browDownLeft', a * .64);
+      bump('browDownRight', a * .64);
+      bump('eyeSquintLeft', a * .32 * blinkDuck);
+      bump('eyeSquintRight', a * .32 * blinkDuck);
+      bump('mouthFrownLeft', a * .34 * openDuck);
+      bump('mouthFrownRight', a * .34 * openDuck);
     }
-    if (affect.surprised > .05) {
-      bump('eyeWideLeft', affect.surprised * .85 * blinkDuck);
-      bump('eyeWideRight', affect.surprised * .85 * blinkDuck);
-      bump('browInnerUp', affect.surprised * .75);
-      bump('browOuterUpLeft', affect.surprised * .75);
-      bump('browOuterUpRight', affect.surprised * .75);
-      bump('jawOpen', affect.surprised * .32);
+    if (affect.surprised > .03) {
+      bump('eyeWideLeft', affect.surprised * .58 * blinkDuck);
+      bump('eyeWideRight', affect.surprised * .58 * blinkDuck);
+      bump('browInnerUp', affect.surprised * .56);
+      bump('browOuterUpLeft', affect.surprised * .56);
+      bump('browOuterUpRight', affect.surprised * .56);
+      bump('jawOpen', affect.surprised * .22);
     }
     if (shy > .01) {
-      bump('mouthSmileLeft', .38 * shy * openDuck);
-      bump('mouthSmileRight', .38 * shy * openDuck);
-      bump('browInnerUp', .42 * shy);
+      bump('mouthSmileLeft', .34 * shy * openDuck);
+      bump('mouthSmileRight', .34 * shy * openDuck);
+      bump('browInnerUp', .36 * shy);
     }
 
     // The face of a move takes the place of her mood, part by part.
@@ -371,43 +429,271 @@ function moveFace(dt) {
 
     for (let i = 0; i < 52; i++) {
       const n = ARKIT_52[i];
-      const val = (n === 'eyeBlinkLeft' || n === 'eyeBlinkRight')
-        ? add[i]
-        : Math.max(morphState[i], said[i], add[i], faces.standard[n] ?? 0);
+      let val;
+      if (n === 'eyeBlinkLeft' || n === 'eyeBlinkRight') {
+        val = Math.max(add[i], (faces.standard[n] ?? 0) * .8, rawBlink * (1 - .8 * faces.over.eyes));
+      } else {
+        val = Math.max(morphState[i], said[i], add[i], (faces.standard[n] ?? 0) * .8);
+      }
       const setter = bindings.get(n);
       if (setter) setter(clamp(val, 0, 1));
     }
   }
 }
 
-// Gestures. Head moves go on top of whatever the body does; the rest are clips for the upper body.
+// Gestures and scripted mocap emotes. Head moves go on top of whatever the body does; the rest play full MOTION_CATALOG clips.
+const CATALOG_BY_LOWER = new Map(Object.keys(MOTION_CATALOG).map(id => [id.toLowerCase(), id]));
 const clips = {
-  wave: ['singleHandWave', 'waving'], present: ['explainPoint', 'detailNarrate'], point: ['explainPoint'], think: ['fistThinking', 'thinking'],
-  bow: ['bowSalute'], victory: ['cheerUp'], cheer: ['cheerUp'], dance: ['rumbaDance'], stretch: ['relaxStretch'], slump: ['sleepyNod'], hug: ['handHeart'], heart: ['handHeart'],
+  wave: ['singleHandWave', 'waving'], big_wave: ['waving'],
+  present: ['detailNarrate', 'gentleEncourage'], narrate: ['detailNarrate'], encourage: ['gentleEncourage'],
+  point: ['explainPoint'], think: ['fistThinking', 'thinking'],
+  bow: ['bowSalute'], salute: ['bowSalute'],
+  victory: ['cheerUp'], cheer: ['cheerUp', 'joyfulJump'], jump: ['joyfulJump'],
+  dance: ['rumbaDance', 'bellyDanceWave', 'bellyDance'],
+  rumba: ['rumbaDance'], belly_dance: ['bellyDanceWave', 'bellyDance'], model_pose: ['modelPose'],
+  stretch: ['relaxStretch'], slump: ['sleepyNod'], sleepy: ['sleepyNod'], sway: ['swayIdle'], walk: ['casualWalk'],
+  hug: ['handHeart'], heart: ['handHeart'],
+  paws: ['catPaws', 'puppyPaws'], cat_paws: ['catPaws'], puppy_paws: ['puppyPaws'], cute_fists: ['fistCute'],
+  dimple: ['pokeDimple'], fidget: ['pokeFingers'],
+  pout: ['poutHum'], shh: ['shhLean'], impatient: ['impatientWait'], tantrum: ['angryJump'],
+  showcase: ['showFullBody'], look_around: ['gazeObserve'], frame: ['fingerObserve'],
+  check_time: ['checkTime'], airplane: ['airplaneGlide'], struggle: ['liftedStruggle'],
 };
-const whole = new Set(['bow', 'dance', 'stretch', 'slump']);
-const head = { nod: 0, shake: 0, laugh: 0, shrug: 0, sigh: 0 };
-const span = { nod: 1.1, shake: 1.2, laugh: 1.8, shrug: 1.5, sigh: 1.6 };
-const alias = { laugh_hard: 'laugh', scoff: 'laugh', gasp: 'sigh', dismiss: 'shake' };
-function gesture(raw, tries = 0) {
-  const name = alias[raw] ?? raw;
-  if (name in head) { head[name] = span[name]; if (name === 'laugh') faceUntil = performance.now() + 2200; return; }
-  const list = clips[name], own = learned.get(name);
+const CLIP_LOOKS = {
+  shhLean: [{ t: .3, w: ['smirk', 'brow'], s: .85 }, { t: 4.1, w: ['wink', 'smile'], s: 1 }, { t: 5.1, w: ['smile'], s: .8 }],
+  pokeDimple: [{ t: .55, w: ['wink', 'grin'], s: 1 }, { t: 1.45, w: ['grin'], s: .85 }],
+  poutHum: [{ t: .2, w: ['pout', 'mad', 'away'], s: .95 }, { t: 2.2, w: ['pout', 'soft'], s: .7 }],
+  catPaws: [{ t: .25, w: ['grin', 'wide'], s: .9 }, { t: 1.6, w: ['wink', 'grin'], s: .95 }],
+  puppyPaws: [{ t: .25, w: ['grin', 'wide'], s: .9 }],
+  fistCute: [{ t: .25, w: ['smile', 'wink'], s: .85 }, { t: 1.4, w: ['grin'], s: .85 }],
+  handHeart: [{ t: .35, w: ['smile', 'soft'], s: .95 }, { t: 1.8, w: ['wink', 'smile'], s: .95 }],
+  joyfulJump: [{ t: .2, w: ['grin', 'wide'], s: 1 }, { t: 1.9, w: ['grin', 'shut'], s: .9 }],
+  cheerUp: [{ t: .2, w: ['grin', 'wide'], s: .95 }],
+  angryJump: [{ t: .2, w: ['mad', 'pout'], s: .95 }],
+  impatientWait: [{ t: .25, w: ['frown', 'half', 'brow'], s: .85 }],
+  pokeFingers: [{ t: .2, w: ['soft', 'down', 'away'], s: .85 }],
+  sleepyNod: [{ t: .7, w: ['shut', 'soft'], s: .95 }, { t: 2.5, w: ['wide', 'gasp'], s: .75 }, { t: 3.1, w: ['smile'], s: .7 }],
+};
+const FILLER_CLIPS = new Set(['think', 'nod']);
+const BACKEND_GESTURES = new Set([
+  'present', 'dismiss', 'wave', 'big_wave', 'nod', 'shake', 'shrug', 'bow', 'salute', 'point',
+  'laugh', 'think', 'sigh', 'scoff', 'gasp', 'stretch', 'laugh_hard', 'victory', 'cheer', 'slump',
+  'dance', 'heart', 'hug', 'paws', 'cat_paws', 'puppy_paws', 'cute_fists', 'dimple', 'fidget',
+  'pout', 'shh', 'look_around', 'frame', 'impatient', 'jump', 'tantrum', 'showcase', 'model_pose',
+  'rumba', 'belly_dance', 'check_time', 'airplane', 'encourage', 'narrate', 'struggle',
+]);
+const head = { nod: 0, shake: 0, laugh: 0, shrug: 0, sigh: 0, scoff: 0, gasp: 0 };
+const span = { nod: 1.35, shake: 1.5, laugh: 2.15, shrug: 1.85, sigh: 1.95, scoff: 1.25, gasp: 1.15 };
+const alias = {
+  laugh_hard: 'laugh', dismiss: 'shake',
+  hand_heart: 'heart', handheart: 'heart', joyful_jump: 'jump', happy_jump: 'jump', hop: 'jump',
+  catpaws: 'cat_paws', puppypaws: 'puppy_paws', cute: 'cat_paws', fist_cute: 'cute_fists',
+  poke_cheek: 'dimple', poke_dimple: 'dimple', poke_fingers: 'fidget', shy_fidget: 'fidget', shy: 'fidget',
+  pout_hum: 'pout', sulk: 'pout', shush: 'shh', shh_lean: 'shh', quiet: 'shh',
+  impatient_wait: 'impatient', tap_foot: 'impatient', wait: 'impatient',
+  angry_jump: 'tantrum', stomp: 'tantrum',
+  show_off: 'showcase', show_full_body: 'showcase', full_body: 'showcase', outfit: 'showcase',
+  groove: 'dance', boogie: 'dance', shimmy: 'dance', vibe: 'dance', belly_wave: 'belly_dance', bellydance: 'belly_dance',
+  pose: 'model_pose', catwalk: 'model_pose',
+  observe: 'look_around', gaze_observe: 'look_around', finger_observe: 'frame',
+  watch: 'check_time', time: 'check_time', glide: 'airplane', airplane_glide: 'airplane',
+  gentle_encourage: 'encourage', lifted_struggle: 'struggle', flail: 'struggle',
+};
+const HEAD_COOLDOWN_MS = 2800, CLIP_HOLD_MS = 3400, CLIP_COOLDOWN_MS = 9500, AUTO_MOVE_REST_MS = 10500, MOVE_TIME_SCALE = .9, CLIP_TIME_SCALE = .94;
+let headUntil = 0, nextAutoClipAt = 0, nextAutoMoveAt = 0;
+let lastPlayedKey = '', lastPlayedAt = 0;
+const explicitReplyCues = new Map();
+let hasExplicitReplyEmote = false;
+const replyTimers = [];
+function addExplicitCue(name) {
+  explicitReplyCues.set(name, (explicitReplyCues.get(name) ?? 0) + 1);
+}
+function takeExplicitCue(name) {
+  const n = explicitReplyCues.get(name) ?? 0;
+  if (n <= 0) return false;
+  if (n === 1) explicitReplyCues.delete(name);
+  else explicitReplyCues.set(name, n - 1);
+  return true;
+}
+function clearReplyCues() {
+  explicitReplyCues.clear();
+  hasExplicitReplyEmote = false;
+  while (replyTimers.length) clearTimeout(replyTimers.pop());
+}
+function lookupClipIds(name) {
+  const key = alias[name] ?? name;
+  if (clips[key]) return { key, list: clips[key] };
+  const direct = CATALOG_BY_LOWER.get(name) ?? CATALOG_BY_LOWER.get(name.replace(/_/g, ''));
+  if (direct) return { key: name, list: [direct] };
+  return null;
+}
+let activeClipId = '', activeMoveName = '';
+function playScriptedClip(clipId, label) {
+  const now = performance.now();
+  gestureUntil = now + CLIP_HOLD_MS;
+  lastPlayedKey = label;
+  lastPlayedAt = now;
+  activeClipId = clipId;
+  activeMoveName = '';
+  stageTel.gesturesInWindow.add(label);
+  const catUrl = MOTION_CATALOG[clipId]?.url ?? '';
+  looks = CLIP_LOOKS[clipId] ? { list: CLIP_LOOKS[clipId], url: catUrl } : { list: null, url: '' };
+  if (CLIP_LOOKS[clipId]) faceUntil = now + 4500;
+  vrmEngine.playMotion(clipId, { loop: false, fadeDuration: .8, timeScale: CLIP_TIME_SCALE })
+    .then(({ duration }) => {
+      const wallMs = Math.max(2000, ((duration || 3.4) / CLIP_TIME_SCALE - .45) * 1000);
+      gestureUntil = performance.now() + wallMs;
+      if (comboQueue.length > 0 && !comboTimer) comboTimer = setTimeout(runNextComboStep, Math.max(400, wallMs - 450));
+    })
+    .catch(e => {
+      console.warn('emote', label, clipId, e);
+      if (comboQueue.length > 0 && !comboTimer) comboTimer = setTimeout(runNextComboStep, 300);
+    });
+}
+const comboQueue = [];
+let comboTimer = 0;
+function clearCombo() {
+  clearTimeout(comboTimer);
+  comboTimer = 0;
+  comboQueue.length = 0;
+}
+function runNextComboStep() {
+  clearTimeout(comboTimer);
+  comboTimer = 0;
+  const next = comboQueue.shift();
+  if (!next) return;
+  if (next.kind === 'learned') return perform(next.move, { fromCombo: true, auto: next.auto });
+  if (next.kind === 'head') {
+    headUntil = performance.now() + HEAD_COOLDOWN_MS;
+    head[next.name] = span[next.name];
+    if (next.name === 'laugh') faceUntil = performance.now() + 2400;
+    if (comboQueue.length > 0) comboTimer = setTimeout(runNextComboStep, Math.round(span[next.name] * 850));
+    return;
+  }
+  playScriptedClip(next.clipId, next.name);
+}
+function resolveComboStep(raw, auto) {
+  const clean = String(raw || '').trim().toLowerCase();
+  const name = alias[clean] ?? clean;
+  if (learned.has(clean)) return { kind: 'learned', move: learned.get(clean), auto };
+  if (learned.has(name)) return { kind: 'learned', move: learned.get(name), auto };
+  const found = lookupClipIds(clean) ?? lookupClipIds(name);
+  if (found) return { kind: 'clip', name: found.key, clipId: found.list[Math.floor(Math.random() * found.list.length)] };
+  if (name in head) return { kind: 'head', name };
+  return null;
+}
+function performCombo(parts, opts = {}) {
+  const isAuto = Boolean(opts.auto);
+  const steps = parts.slice(0, 4).map(p => resolveComboStep(p, isAuto)).filter(Boolean);
+  if (!steps.length) return;
+  if (!isAuto) clearCombo();
+  for (const step of steps) {
+    if (comboQueue.length < 4) comboQueue.push(step);
+  }
+  const wait = Math.max(ownUntil, gestureUntil) - 450 - performance.now();
+  if (wait <= 0) runNextComboStep();
+  else if (!comboTimer) comboTimer = setTimeout(runNextComboStep, wait);
+}
+function scheduleExplicitFromReply(lines, cues = []) {
+  clearReplyCues();
+  const parseCueText = (rawText, delayMs = 0) => {
+    const inner = String(rawText || '').trim().replace(/^\{|\}$/g, '').trim().toLowerCase();
+    if (!inner || inner === 'pause' || inner === 'beat') return;
+    let rawCue = '';
+    if (inner.includes(':')) {
+      const [k, v] = inner.split(':', 2).map(s => s.trim());
+      if (k === 'gesture' || k === 'emote') rawCue = v;
+      else return;
+    } else {
+      rawCue = inner;
+    }
+    if (!rawCue) return;
+    const parts = rawCue.split(/\s*(?:\+|->|,)\s*/).map(s => s.trim()).filter(Boolean).slice(0, 4);
+    if (!parts.length || !parts.every(p => resolveComboStep(p, false))) return;
+    hasExplicitReplyEmote = true;
+    const isBackendScheduled = p => {
+      const mapped = alias[p] ?? p;
+      return BACKEND_GESTURES.has(p) || BACKEND_GESTURES.has(mapped) || learned.has(p) || learned.has(mapped);
+    };
+    const backendParts = parts.filter(isBackendScheduled);
+    const localOnlyParts = parts.filter(p => !isBackendScheduled(p));
+    for (const p of backendParts) {
+      addExplicitCue(p);
+      const mapped = alias[p] ?? p;
+      if (mapped !== p) addExplicitCue(mapped);
+    }
+    if (localOnlyParts.length) {
+      const localCue = localOnlyParts.join(' + ');
+      replyTimers.push(setTimeout(() => gesture(localCue, 0, { auto: false }), delayMs));
+    }
+  };
+  for (const cue of (cues ?? [])) parseCueText(cue, 0);
+  let spokenChars = 0;
+  for (const ln of (lines ?? [])) {
+    const text = String(ln?.text ?? '');
+    let rest = text;
+    while (rest.length) {
+      const m = rest.match(/[\{<\[]([^\}\>\]]*)[\}>\] ]?/);
+      const pos = m?.index ?? -1;
+      if (pos < 0) {
+        spokenChars += rest.replace(/\s+/g, '').length;
+        break;
+      }
+      spokenChars += rest.slice(0, pos).replace(/\s+/g, '').length;
+      const open = rest[pos];
+      const close = open === '{' ? '}' : open === '[' ? ']' : '>';
+      const end = rest.indexOf(close, pos + 1);
+      if (end < 0) break;
+      const inner = rest.slice(pos + 1, end).trim().toLowerCase();
+      rest = rest.slice(end + 1);
+      if (open !== '{' || !inner) continue;
+      parseCueText(inner, Math.min(5500, Math.round(spokenChars * 52)));
+    }
+  }
+}
+function gesture(raw, tries = 0, opts = {}) {
+  const parts = String(raw || '').toLowerCase().split(/\s*(?:\+|->|,)\s*/).map(s => s.trim()).filter(Boolean).slice(0, 4);
+  if (!parts.length) return;
+  if (parts.length > 1) {
+    const wait = line && !line.moving ? 250 : line ? Math.max(0, line.moving + 350 - performance.now()) : 0;
+    if (wait > 0 && tries < 12) return void setTimeout(() => gesture(raw, tries + 1, opts), wait);
+    return performCombo(parts, opts);
+  }
+  const clean = parts[0];
+  const name = alias[clean] ?? clean;
+  const now = performance.now();
+  if (name in head) {
+    if (opts.auto && now < headUntil) return;
+    headUntil = now + HEAD_COOLDOWN_MS;
+    head[name] = span[name];
+    stageTel.gesturesInWindow.add(name);
+    if (name === 'laugh') faceUntil = now + 2200;
+    return;
+  }
+  const own = learned.get(clean) ?? learned.get(name);
+  const found = own ? null : (lookupClipIds(clean) ?? lookupClipIds(name));
   // A new line clears the clip that is playing, so a gesture on its first words waits for the body to start.
   const wait = line && !line.moving ? 250 : line ? Math.max(0, line.moving + 350 - performance.now()) : 0;
-  if ((list || own) && wait > 0 && tries < 12) return void setTimeout(() => gesture(raw, tries + 1), wait);
-  if (own) return perform(own);
-  // Her own move says it all; a stock gesture would cut it off.
-  if (performance.now() < ownUntil) return;
-  if (list) {
-    gestureUntil = performance.now() + 1400;
-    vrmEngine.playMotion(list[Math.floor(Math.random() * list.length)], { loop: false, fadeDuration: .45, mask: whole.has(name) ? 'all' : 'upperBody' })
-      .catch(e => console.warn('gesture', name, e));
+  if ((found || own) && wait > 0 && tries < 12) return void setTimeout(() => gesture(raw, tries + 1, opts), wait);
+  if (own) return perform(own, { auto: Boolean(opts.auto) && Boolean(own.auto) });
+  if (!found) return;
+  const isFiller = Boolean(opts.auto) && FILLER_CLIPS.has(name);
+  if (found.key === lastPlayedKey && now - lastPlayedAt < 1600) return;
+  if (now < Math.max(ownUntil, gestureUntil)) {
+    if (isFiller) return;
+    if (comboQueue.length < 3) {
+      comboQueue.push({ kind: 'clip', name: found.key, clipId: found.list[Math.floor(Math.random() * found.list.length)] });
+      if (!comboTimer) comboTimer = setTimeout(runNextComboStep, Math.max(100, Math.max(ownUntil, gestureUntil) - 450 - now));
+    }
+    return;
   }
+  if (isFiller && now < nextAutoClipAt) return;
+  if (isFiller) nextAutoClipAt = now + CLIP_COOLDOWN_MS;
+  playScriptedClip(found.list[Math.floor(Math.random() * found.list.length)], found.key);
 }
 // Moves made from a description. Nova keeps the files; this is her list of them.
 const learned = new Map();
-let round = 0, ownUntil = 0, gestureUntil = 0, upNext = 0, onStage = null;
+let round = 0, ownUntil = 0, gestureUntil = 0, onStage = null;
 const MOVES = '/avatar/animations/', fileOf = move => `${MOVES}${move.name}.vrma?v=${move.made}`;
 function learn(moves) {
   learned.clear();
@@ -431,31 +717,57 @@ function ended(finished) {
   const { name, timer } = onStage;
   clearTimeout(timer);
   onStage = null;
+  if (activeMoveName === name) activeMoveName = '';
   if (clipsOnly) return window.parent.postMessage({ type: 'nova-clip-over', name, finished }, location.origin);
   fetch(`/avatar/moves/${encodeURIComponent(name)}/played`, { method: 'POST', body: JSON.stringify({ finished }), headers: { 'content-type': 'application/json', 'x-vtuber': '1' } }).catch(() => {});
 }
-function perform(move) {
-  clearTimeout(upNext);
-  // Every line she says brings a move of its own. One that is still going finishes first, and flows into the next.
-  const left = ownUntil - 500 - performance.now();
-  if (move.auto && left > 0 && left < 4000) { upNext = setTimeout(() => { ownUntil = 0; perform(move); }, left); return; }
+function perform(move, opts = {}) {
+  const isAuto = opts.auto ?? Boolean(move.auto);
+  const now = performance.now(), left = ownUntil - 550 - now;
+  if (!opts.fromCombo) {
+    if (!isAuto) {
+      clearCombo();
+    } else if (left > 0) {
+      // Never cut an active move short for an auto move; queue up to two follow-ups so combos flow cleanly.
+      if (comboQueue.length < 2 && (opts.combo || now < nextAutoMoveAt + 4000)) {
+        comboQueue.push({ kind: 'learned', move, auto: true });
+        if (!comboTimer) comboTimer = setTimeout(runNextComboStep, left);
+      }
+      return;
+    } else if (isAuto && !opts.combo && now < nextAutoMoveAt) {
+      return;
+    }
+  }
   ended(false);
+  activeMoveName = move.name;
+  activeClipId = '';
+  stageTel.gesturesInWindow.add(`move:${move.name}`);
   const url = fileOf(move), mine = ++round;
+  const timeScale = move.loop ? 1 : MOVE_TIME_SCALE;
   looks = { list: move.looks, url };
-  ownUntil = performance.now() + move.seconds * 1000;
-  vrmEngine.playMotion(url, { loop: move.loop, fadeDuration: left > 0 ? 1.1 : .5, enableFootIK: true }).then(({ duration }) => {
+  ownUntil = now + (move.seconds / timeScale) * 1000;
+  nextAutoMoveAt = ownUntil + AUTO_MOVE_REST_MS;
+  vrmEngine.playMotion(url, { loop: move.loop, fadeDuration: (left > 0 || opts.fromCombo) ? 1.15 : .75, timeScale, enableFootIK: true }).then(({ duration }) => {
+    const wallDuration = (duration || move.seconds) / timeScale;
     // Fast parts get more time than was asked for, so the file knows best.
-    if (mine === round && !move.loop) ownUntil = performance.now() + (duration || move.seconds) * 1000;
+    if (mine === round && !move.loop) {
+      ownUntil = performance.now() + wallDuration * 1000;
+      nextAutoMoveAt = ownUntil + AUTO_MOVE_REST_MS;
+    }
     // In the last part she only stands still, and the next move may begin there. Any other clip in between cut this one short.
-    const long = move.loop ? move.seconds : (duration || move.seconds) - .65;
-    if (mine === round) onStage = { name: move.name, timer: setTimeout(() => ended(vrmEngine.motionPipeline.universalMotion.getLastUrl() === url), long * 1000) };
-    if (move.face) { expression(move.face); faceUntil = performance.now() + (move.looks?.at(-1)?.t ?? move.seconds) * 1000; }
+    const long = move.loop ? move.seconds : Math.max(.2, wallDuration - .6);
+    if (mine === round) onStage = { name: move.name, timer: setTimeout(() => {
+      ended(vrmEngine.motionPipeline.universalMotion.getLastUrl() === url);
+      if (mine === round && comboQueue.length > 0) runNextComboStep();
+    }, long * 1000) };
+    if (move.face) { expression(move.face); faceUntil = performance.now() + ((move.looks?.at(-1)?.t ?? move.seconds) / timeScale) * 1000; }
     // A repeating move goes on for a while, then she stands still again.
     const player = vrmEngine.motionPipeline.universalMotion;
     if (move.loop) setTimeout(() => { if (mine === round && player.isPlaying() && player.getLastUrl() === url) vrmEngine.stopMotion(); }, Math.max(12, move.seconds * 3) * 1000);
   }).catch(e => {
     console.warn('move', move.name, e);
     if (clipsOnly) window.parent.postMessage({ type: 'nova-clip-failed', name: move.name, error: String(e?.message ?? e) }, location.origin);
+    else if (mine === round && comboQueue.length > 0) runNextComboStep();
   });
 }
 /** On the learning page a stage only shows single moves from their poses. It hears nothing and tells Nova nothing. */
@@ -480,9 +792,9 @@ function moveHead(dt) {
   const at = {};
   for (const k in head) { head[k] = Math.max(0, head[k] - dt); const u = 1 - head[k] / span[k]; at[k] = head[k] ? { u, e: Math.sin(Math.PI * u) } : { u: 0, e: 0 }; }
   const wave = (k, n) => Math.sin(at[k].u * Math.PI * 2 * n) * at[k].e;
-  add('head', .24 * Math.abs(wave('nod', 1)) + .05 * wave('laugh', 5) - .1 * at.laugh.e + .16 * at.sigh.e, .3 * wave('shake', 2), .1 * at.shrug.e);
-  add('neck', .1 * Math.abs(wave('nod', 1)) + .06 * at.sigh.e, .12 * wave('shake', 2), 0);
-  add('upperChest', .035 * wave('laugh', 5) + .07 * at.sigh.e, 0, 0);
+  add('head', .24 * Math.abs(wave('nod', 1)) + .05 * wave('laugh', 5) - .1 * at.laugh.e + .16 * at.sigh.e - .12 * at.gasp.e - .04 * at.scoff.e, .3 * wave('shake', 2) + .24 * at.scoff.e, .1 * at.shrug.e + .12 * at.scoff.e);
+  add('neck', .1 * Math.abs(wave('nod', 1)) + .06 * at.sigh.e - .06 * at.gasp.e, .12 * wave('shake', 2) + .08 * at.scoff.e, 0);
+  add('upperChest', .035 * wave('laugh', 5) + .07 * at.sigh.e - .05 * at.gasp.e, 0, 0);
   const up = .32 * at.shrug.e + .04 * Math.abs(wave('laugh', 5));
   add('leftShoulder', 0, 0, up); add('rightShoulder', 0, 0, -up);
 }
@@ -519,21 +831,65 @@ const stats = { lines: 0 };
 
 function moodLabelToExpr(lbl) {
   const s = (lbl || '').trim().toLowerCase();
-  if (/playful|cheeky|smug|sassy|sarcastic|wry|mischievous/.test(s)) return 'teasing';
-  if (/amused|happy|glad|warm|joy|cheer/.test(s)) return 'happy';
+  if (/flirty|playful|cheeky|smug|sassy|sarcastic|wry|mischievous|bratty|showoff/.test(s)) return 'teasing';
+  if (/amused|happy|glad|warm|joy|cheer|fond|pleased|delighted|hopeful/.test(s)) return 'happy';
   if (/hyped|excited|pumped|eager/.test(s)) return 'excited';
   if (/wistful|sad|melancholy|lonely|down|hurt/.test(s)) return 'sad';
-  if (/salty|annoyed|unimpressed|skeptical|dry|deadpan/.test(s)) return 'annoyed';
-  if (/angry|mad|furious|defensive/.test(s)) return 'angry';
-  if (/curious|surprised|alert|shocked|intrigued/.test(s)) return 'surprised';
+  if (/salty|annoyed|unimpressed|skeptical|dry|deadpan|impatient/.test(s)) return 'annoyed';
+  if (/angry|mad|furious|defensive|feisty/.test(s)) return 'angry';
+  if (/curious|surprised|alert|shocked|intrigued|confused|caught/.test(s)) return 'surprised';
   if (/shy|flustered|awkward/.test(s)) return 'shy';
-  if (/chill|calm|relaxed|attentive|ready/.test(s)) return 'calm';
+  if (/chill|calm|relaxed|attentive|ready|focused|determined|patient|easy|honest|candid|cooperative|opinionated/.test(s)) return 'calm';
   return null;
 }
 
-let thinkingSince = 0, spokeSince = 0;
-function state(name) { if (name === 'thinking') thinkingSince = performance.now(); if (!speaking) vrmEngine.setTurnState(name); }
+let thinkingSince = 0, spokeSince = 0, turnPhase = 'idle', stateTimer = 0;
+function state(name) {
+  turnPhase = name;
+  if (name === 'thinking') thinkingSince = performance.now();
+  clearTimeout(stateTimer);
+  if (speaking) return;
+  if (name === 'listening' || name === 'thinking') {
+    const attempt = () => {
+      if (speaking || turnPhase !== name) return;
+      const busyLeft = Math.max(ownUntil, gestureUntil) - performance.now();
+      if (busyLeft > 0) {
+        stateTimer = setTimeout(attempt, Math.min(1200, Math.max(150, busyLeft + 60)));
+        return;
+      }
+      vrmEngine.setTurnState(name);
+    };
+    stateTimer = setTimeout(attempt, name === 'listening' ? 700 : 1500);
+    return;
+  }
+  if (name === 'idle') {
+    const busyLeft = Math.max(ownUntil, gestureUntil) - performance.now();
+    if (busyLeft > 0) {
+      stateTimer = setTimeout(() => {
+        if (!speaking && turnPhase === 'idle') vrmEngine.setTurnState('idle');
+      }, Math.min(2500, Math.max(120, busyLeft + 60)));
+      return;
+    }
+  }
+  vrmEngine.setTurnState(name);
+}
 let endTimer = 0, laterMood = null;
+let talkMotionTimer = 0, talkClipIdx = 0;
+const TALK_FALLBACK_CLIPS = ['narrate', 'present', 'encourage'];
+function scheduleTalkMotionCheck(delayMs = 420) {
+  clearTimeout(talkMotionTimer);
+  talkMotionTimer = setTimeout(() => {
+    if (!speaking) return;
+    const now = performance.now();
+    const clipBusy = now < Math.max(ownUntil, gestureUntil) || Boolean(vrmEngine.motionPipeline?.universalMotion?.isPlaying?.());
+    const emageBusy = Boolean(vrmEngine.motionPipeline?.emage?.isPlaying?.());
+    if (!clipBusy && !emageBusy) {
+      const pick = TALK_FALLBACK_CLIPS[talkClipIdx++ % TALK_FALLBACK_CLIPS.length];
+      gesture(pick, 0, { auto: false });
+    }
+    if (speaking) scheduleTalkMotionCheck(2600);
+  }, delayMs);
+}
 // In the full app her words also show in the bubble, so a muted voice does not look like no answer.
 let bubbleTimer;
 function bubble(key, text = '', isError = false) {
@@ -548,34 +904,58 @@ function receive({ type, data, wall }) {
     if (type === 'llm_error') bubble('speaking', /tcp connect|refused/.test(data?.error ?? '') ? 'My AI model is switched off right now.' : 'I could not think of a reply.', true);
   }
   switch (type) {
-    case 'voice_start': endPageReply(); state('listening'); break;
-    case 'voice_end': case 'voice_discard': state('idle'); break;
-    case 'user_turn': endPageReply(); state('thinking'); break;
+    case 'reply': scheduleExplicitFromReply(data?.lines, data?.cues); break;
+    case 'voice_start': clearReplyCues(); endPageReply(); if (!speaking) stopLine(false); state('listening'); break;
+    case 'voice_end': case 'voice_discard':
+      if (turnPhase === 'listening') state('idle');
+      break;
+    case 'user_turn': clearReplyCues(); endPageReply(); state('thinking'); break;
     case 'llm_error': state('idle'); break;
     case 'thought': laterMood = data?.mood?.label ? moodLabelToExpr(data.mood.label) : null; break;
-    case 'speech_start': spokeSince = performance.now(); clearTimeout(endTimer); speaking = true; break;
+    case 'speech_start':
+      spokeSince = performance.now();
+      clearTimeout(endTimer);
+      speaking = true;
+      if (!data?.filler) scheduleTalkMotionCheck(420);
+      break;
     case 'speech_viseme': {
-      if (Date.now() / 1000 - wall > .95) break;
+      if (Date.now() / 1000 - wall > .95) { stageTel.visemesDroppedStale++; break; }
+      if (!speaking) stageTel.visemesDroppedNotSpeaking++;
+      else stageTel.visemesOk++;
       faceAt = performance.now();
       viseme = data.viseme in mouth ? data.viseme : '';
       weight = viseme ? clamp(data.weight, 0, 1) : 0;
+      if (weight > stageTel.jawOpenMax) stageTel.jawOpenMax = weight;
       if (data.morphs?.length === 52) for (let i = 0; i < 52; i++) morphTarget[i] = clamp(data.morphs[i], 0, 1);
       else morphTarget.fill(0);
       break;
     }
     case 'speech_end':
       speaking = false;
+      clearTimeout(talkMotionTimer);
+      stopLine(false);
       // A line without sound, for example while her voice is off, never moves the body, so nothing else ends the turn.
-      if (!line && !vrmEngine.chatDirector.speaking && thinkingSince < spokeSince) state('idle');
+      if (!vrmEngine.chatDirector.speaking && thinkingSince < spokeSince) state('idle');
       faceUntil = performance.now() + 4000;
       clearTimeout(endTimer);
-      endTimer = setTimeout(() => { if (laterMood) expression(laterMood); }, 4000);
+      endTimer = setTimeout(() => { if (laterMood) expression(laterMood, { explicit: false }); }, 4000);
       break;
-    case 'speech_cancel': case 'turn_cancel': case 'session_end':
+    case 'speech_cancel': case 'turn_cancel':
+      if (data?.reason === 'input_mute_changed' && (data?.silent === true || !speaking)) {
+        if (turnPhase === 'listening' || turnPhase === 'thinking') state('idle');
+        break;
+      }
+      // fall through
+    case 'session_end':
       speaking = false;
-      clearTimeout(upNext);
+      clearTimeout(talkMotionTimer);
+      clearReplyCues();
+      clearCombo();
+      clearTimeout(stateTimer);
       ownUntil = 0;
       gestureUntil = 0;
+      activeClipId = '';
+      activeMoveName = '';
       looks = null;
       faceUntil = 0;
       ended(false);
@@ -583,14 +963,27 @@ function receive({ type, data, wall }) {
       vrmEngine.stopMotion?.(.28);
       state('idle');
       break;
-    case 'avatar_state':
+    case 'avatar_state': {
       if (data.allowed !== true || !data.cmd) break;
-      if (data.cmd.op === 'expression') expression(data.cmd.emotion);
-      else if (data.cmd.op === 'gesture') gesture(data.cmd.name.toLowerCase());
+      if (data.cmd.op === 'expression') expression(data.cmd.emotion, { explicit: true });
+      else if (data.cmd.op === 'gesture') {
+        const rawName = String(data.cmd.name || '').toLowerCase();
+        const mapped = alias[rawName] ?? rawName;
+        const explicit = takeExplicitCue(rawName) || (mapped !== rawName && takeExplicitCue(mapped));
+        if (!explicit && hasExplicitReplyEmote && (FILLER_CLIPS.has(mapped) || mapped in head)) break;
+        gesture(rawName, 0, { auto: !explicit });
+      }
       break;
-    case 'avatar_changed': if (data?.manifest) void dress(data.active_id !== currentAvatarId); break;
+    }
+    case 'avatar_changed':
+      if (typeof data?.active_id === 'string') {
+        wardrobeVersion++;
+        void wear(data).catch(e => console.warn('wardrobe', e));
+      }
+      break;
     case 'avatar_options':
       if (data?.values && (!data.active_id || data.active_id === currentAvatarId)) {
+        wardrobeVersion++;
         currentValues = { ...currentValues, ...data.values };
         shareLook();
         applyWardrobe(currentManifest, currentValues);
@@ -598,15 +991,36 @@ function receive({ type, data, wall }) {
       break;
   }
 }
-async function dress(reload) {
-  const c = await (await fetch('/avatar/catalog', { cache: 'no-store' })).json();
+async function wear(c, { initial = false, firstOpen = false } = {}) {
   currentAvatarId = c.active_id;
   currentManifest = c.manifest ?? null;
   currentValues = { ...(currentManifest?.defaults || {}), ...(c.values || {}) };
   shareLook();
   adoptOldBody();
-  if (reload) await vrmEngine.swapOutfit(`/avatar/model.vrm?id=${encodeURIComponent(c.active_id)}`, 'custom.vrm');
-  else applyWardrobe(currentManifest, currentValues);
+  if (initial) initialAvatarId = c.active_id;
+  const starting = firstOpen && loadedAvatarId === null && initialAvatarId === c.active_id;
+  // The embed loads its first model. Subsequent requests compare with the installed model
+  // so reconnect can retry a download even when the selected ID has already changed.
+  if (initial || (!avatarLoad && (starting || loadedAvatarId === c.active_id))) {
+    applyWardrobe(currentManifest, currentValues);
+    return;
+  }
+  const request = {};
+  avatarLoad = request;
+  const url = c.active_id ? `/avatar/model.vrm?id=${encodeURIComponent(c.active_id)}` : '/avatar/model.vrm';
+  try {
+    if (await vrmEngine.swapOutfit(url, 'custom.vrm')) loadedAvatarId = c.active_id;
+  } finally {
+    if (avatarLoad === request) avatarLoad = null;
+  }
+}
+
+async function dress(options) {
+  const version = wardrobeVersion;
+  const response = await fetch('/avatar/catalog', { cache: 'no-store' });
+  if (!response.ok) throw new Error(`Could not load the avatar catalog (${response.status})`);
+  const catalog = await response.json();
+  if (version === wardrobeVersion) await wear(catalog, options);
 }
 
 // All of her, ears to feet, with her feet near the bottom edge.
@@ -622,26 +1036,99 @@ function standInWindow(room = 1) {
   controls.update();
 }
 
+let autoCamResetTimer = null;
+let currentFacingDeg = 0;
+let currentCameraShot = 'default';
+let currentCameraMovement = 'none';
+let wantSnapshot = false;
+let lastAutoSnapshotMs = 0;
+
+function clearAutoCamReset() {
+  if (autoCamResetTimer !== null) {
+    clearTimeout(autoCamResetTimer);
+    autoCamResetTimer = null;
+  }
+}
+
+function setBodyFacingDeg(deg) {
+  const numeric = Number(deg);
+  if (!Number.isFinite(numeric)) return;
+  const clamped = Math.max(-180, Math.min(180, numeric));
+  currentFacingDeg = clamped;
+  vrmEngine.setEnableBodyTurn(true);
+  if (vrmEngine.motionPipeline) {
+    vrmEngine.motionPipeline.targetYawOffset = (clamped * Math.PI) / 180;
+  }
+}
+
+function runStreamerCamera(cam) {
+  if (isNovaDesktop() || !cam || typeof cam.shot !== 'string') return;
+  clearAutoCamReset();
+  currentCameraShot = cam.shot;
+  currentCameraMovement = typeof cam.movement === 'string' && cam.movement ? cam.movement : 'none';
+  if (cam.shot === 'default') {
+    currentCameraMovement = 'none';
+    void vrmEngine.resetCamera();
+    return;
+  }
+  const movement = typeof cam.movement === 'string' && cam.movement && cam.movement !== 'none'
+    ? cam.movement
+    : undefined;
+  void vrmEngine.transitionCamera({
+    shot: cam.shot,
+    ...(movement ? { movement } : {}),
+    durationSec: movement ? 3.2 : 1.4,
+  });
+  autoCamResetTimer = setTimeout(() => {
+    autoCamResetTimer = null;
+    currentCameraShot = 'default';
+    currentCameraMovement = 'none';
+    void vrmEngine.resetCamera();
+  }, 22000);
+}
+
 // Settings and moves from the control page. Every open stage gets the same ones.
+function setBowRoomLights(set) {
+  const { bow_night: night, bow_key: key, bow_fill: fill, bow_practical: practical } = set;
+  if ([night, key, fill, practical].some(Number.isFinite)) vrmEngine.setBowRoomLighting({ night, key, fill, practical });
+}
+
 function control({ set = {}, do: act = {} }, first) {
   // On the desktop she has no scene behind her, and the user frames her with the window and the wheel.
   if (isNovaDesktop()) {
     set = { ...set, scene: null, shot: null };
-    act = { ...act, move: null };
+    act = { ...act, move: null, cam: null };
     if (first) standInWindow();
   }
   if (set.scene) void sceneManager.setScene(set.scene, false);
   if (set.time) vrmEngine.setEnvironmentTime(set.time);
   if (set.light) vrmEngine.setGlobalLight(set.light);
+  setBowRoomLights(set);
   if ('wind' in set) vrmEngine.setStoryWind(set.wind);
   if ('gaze' in set) vrmEngine.setEnableGaze(set.gaze);
   if ('turn' in set) vrmEngine.setEnableBodyTurn(set.turn);
-  if (set.shot) void (set.shot === 'default' ? vrmEngine.resetCamera() : vrmEngine.transitionCamera({ shot: set.shot, durationSec: first ? .3 : 1.2 }));
-  if (act.move) void vrmEngine.transitionCamera({ shot: 'medium', movement: act.move, durationSec: 5 }).then(() => vrmEngine.resetCamera());
-  if (act.expression) expression(act.expression);
-  if (act.gesture) gesture(act.gesture);
-  if (learned.has(act.clip)) perform(learned.get(act.clip));
-  else if (act.clip) vrmEngine.playMotion(act.clip, { loop: false, fadeDuration: .45 }).catch(e => console.warn('clip', act.clip, e));
+  if (set.shot) {
+    clearAutoCamReset();
+    currentCameraShot = set.shot;
+    currentCameraMovement = 'none';
+    void (set.shot === 'default' ? vrmEngine.resetCamera() : vrmEngine.transitionCamera({ shot: set.shot, durationSec: first ? .3 : 1.2 }));
+  }
+  if (act.move) {
+    clearAutoCamReset();
+    currentCameraShot = 'medium';
+    currentCameraMovement = act.move;
+    void vrmEngine.transitionCamera({ shot: 'medium', movement: act.move, durationSec: 5 }).then(() => {
+      currentCameraShot = 'default';
+      currentCameraMovement = 'none';
+      return vrmEngine.resetCamera();
+    });
+  }
+  if (typeof act.turn_deg === 'number') setBodyFacingDeg(act.turn_deg);
+  if (act.cam) runStreamerCamera(act.cam);
+  if (act.expression) expression(act.expression, { explicit: true });
+  if (act.gesture) gesture(act.gesture, 0, { auto: false });
+  if (learned.has(act.clip)) perform(learned.get(act.clip), { auto: false });
+  else if (act.clip) playScriptedClip(act.clip, act.clip);
 }
 
 async function camera_for(token) {
@@ -691,7 +1178,12 @@ function listenForStudioVisibility() {
   visibilityListening = true;
   let pausedByStudio = false, previousHostPaused = false, pauseGuard = null;
   window.addEventListener('message', event => {
-    if (event.origin !== location.origin || event.source !== window.parent || event.data?.type !== 'nova-stage-visibility' || typeof event.data.active !== 'boolean') return;
+    if (event.origin !== location.origin || event.source !== window.parent) return;
+    if (event.data?.type === 'nova-bow-room-light-preview' && event.data.set) {
+      setBowRoomLights(event.data.set);
+      return;
+    }
+    if (event.data?.type !== 'nova-stage-visibility' || typeof event.data.active !== 'boolean') return;
     if (!event.data.active && !pausedByStudio) {
       pausedByStudio = true;
       previousHostPaused = vrmEngine.hostPaused;
@@ -704,6 +1196,7 @@ function listenForStudioVisibility() {
       clearInterval(pauseGuard);
       pauseGuard = null;
       vrmEngine.hostPaused = previousHostPaused;
+      resetStageTelemetry();
       if (!document.hidden) vrmEngine.resumeRendering();
     }
   });
@@ -711,20 +1204,422 @@ function listenForStudioVisibility() {
   window.parent.postMessage({ type: 'nova-stage-request-visibility' }, location.origin);
 }
 
+const TEL_BONES = [
+  'head', 'neck', 'spine', 'chest', 'upperChest',
+  'leftUpperArm', 'leftLowerArm', 'rightUpperArm', 'rightLowerArm',
+  'hips', 'leftUpperLeg', 'rightUpperLeg',
+];
+const TEL_FINGER_BONES = [
+  'leftThumbProximal', 'leftIndexProximal', 'leftIndexIntermediate', 'leftMiddleProximal',
+  'rightThumbProximal', 'rightIndexProximal', 'rightIndexIntermediate', 'rightMiddleProximal',
+];
+const telHeadW = new THREE.Vector3(), telMouthW = new THREE.Vector3(), telHandW = new THREE.Vector3();
+const pHips = new THREE.Vector3(), pChest = new THREE.Vector3(), pHead = new THREE.Vector3();
+const pLFoot = new THREE.Vector3(), pRFoot = new THREE.Vector3(), pLHand = new THREE.Vector3(), pRHand = new THREE.Vector3();
+const pMid = new THREE.Vector3(), pDelta = new THREE.Vector3(), pFwd = new THREE.Vector3();
+const qHips = new THREE.Quaternion(), qHead = new THREE.Quaternion(), qYawInv = new THREE.Quaternion();
+const eYaw = new THREE.Euler();
+const telBaseQ = new Map(), telPrevQ = new Map(), telFingerBaseQ = new Map();
+
+function wrap180(deg) {
+  let d = deg % 360;
+  if (d > 180) d -= 360;
+  if (d < -180) d += 360;
+  return d;
+}
+
+function classifyHandZone(handPos, hipsPos, chestPos, headPos, yawInv) {
+  if (handPos.y > headPos.y + 0.06) return 'raised overhead';
+  if (handPos.distanceTo(headPos) < 0.24) return 'near face/hair';
+  pDelta.copy(handPos).sub(hipsPos).applyQuaternion(yawInv);
+  if (pDelta.z < -0.10 && handPos.y < chestPos.y + 0.06) return 'behind back';
+  if (Math.abs(handPos.y - (hipsPos.y + 0.07)) < 0.12 && Math.abs(pDelta.x) < 0.27) return 'on hip/waist';
+  if (handPos.y > hipsPos.y + 0.15 && Math.abs(pDelta.x) < 0.16 && pDelta.z > 0.07) return 'at chest';
+  if (Math.hypot(pDelta.x, pDelta.z) > 0.34) return 'extended out';
+  return 'at side';
+}
+
+function sampleBodyPosture(model) {
+  const h = model?.humanoid;
+  if (!h) return { posture_summary: '', posture: null };
+  const nHips = h.getNormalizedBoneNode('hips');
+  const nChest = h.getNormalizedBoneNode('chest') || h.getNormalizedBoneNode('spine');
+  const nHead = h.getNormalizedBoneNode('head');
+  const nLFoot = h.getNormalizedBoneNode('leftFoot');
+  const nRFoot = h.getNormalizedBoneNode('rightFoot');
+  const nLHand = h.getNormalizedBoneNode('leftHand');
+  const nRHand = h.getNormalizedBoneNode('rightHand');
+  if (!nHips || !nChest || !nHead || !nLFoot || !nRFoot) return { posture_summary: '', posture: null };
+
+  nHips.getWorldPosition(pHips);
+  nChest.getWorldPosition(pChest);
+  nHead.getWorldPosition(pHead);
+  nLFoot.getWorldPosition(pLFoot);
+  nRFoot.getWorldPosition(pRFoot);
+  nHips.getWorldQuaternion(qHips);
+  nHead.getWorldQuaternion(qHead);
+
+  const restHipY = h.normalizedRestPose?.hips?.position?.[1] || 0.92;
+  const floorY = Math.min(pLFoot.y, pRFoot.y);
+  const crouchCm = Math.round((restHipY - (pHips.y - floorY)) * 100);
+  const stance = crouchCm > 26
+    ? 'deep squat'
+    : crouchCm > 12
+      ? 'crouched / knees bent'
+      : crouchCm > 4
+        ? 'knees soft'
+        : crouchCm < -4
+          ? 'up on toes / mid-hop'
+          : 'standing upright';
+
+  const footWidthCm = Math.round(Math.hypot(pLFoot.x - pRFoot.x, pLFoot.z - pRFoot.z) * 100);
+  const footLiftCm = (pLFoot.y - pRFoot.y) * 100;
+  const feet = footLiftCm > 4.5
+    ? 'left foot lifted'
+    : footLiftCm < -4.5
+      ? 'right foot lifted'
+      : footWidthCm > 32
+        ? `wide stance (${footWidthCm} cm)`
+        : footWidthCm < 14
+          ? `feet together (${footWidthCm} cm)`
+          : `natural stance (${footWidthCm} cm)`;
+
+  pFwd.set(0, 0, 1).applyQuaternion(qHips);
+  const bodyYawDeg = Math.round(Math.atan2(pFwd.x, pFwd.z) * 180 / Math.PI);
+  pFwd.set(0, 0, 1).applyQuaternion(qHead);
+  const headYawDeg = Math.round(Math.atan2(pFwd.x, pFwd.z) * 180 / Math.PI);
+  const headRelDeg = Math.round(wrap180(headYawDeg - bodyYawDeg));
+  const overShoulder = Math.abs(bodyYawDeg) > 105 && Math.abs(headYawDeg) < 75;
+  const facingText = overShoulder
+    ? `facing ${bodyYawDeg} deg (turned away, looking back over shoulder)`
+    : Math.abs(bodyYawDeg) > 125
+      ? `facing ${bodyYawDeg} deg (away from camera)`
+      : Math.abs(bodyYawDeg) < 18
+        ? `facing ${bodyYawDeg} deg (camera)`
+        : `facing ${bodyYawDeg} deg`;
+
+  qYawInv.setFromEuler(eYaw.set(0, -bodyYawDeg * Math.PI / 180, 0));
+
+  pMid.copy(pLFoot).add(pRFoot).multiplyScalar(0.5);
+  pDelta.copy(pHips).sub(pMid).applyQuaternion(qYawInv);
+  const latCm = pDelta.x * 100;
+  const weight = latCm > 3.5
+    ? 'weight on left leg'
+    : latCm < -3.5
+      ? 'weight on right leg'
+      : 'weight centered';
+
+  pDelta.copy(pChest).sub(pHips).applyQuaternion(qYawInv);
+  const torsoPitchDeg = Math.round(Math.atan2(pDelta.z, Math.max(0.1, pDelta.y)) * 180 / Math.PI);
+  const torsoRollDeg = Math.round(Math.atan2(pDelta.x, Math.max(0.1, pDelta.y)) * 180 / Math.PI);
+  const leanText = torsoPitchDeg > 12
+    ? `leaning forward (${torsoPitchDeg} deg)`
+    : torsoPitchDeg < -8
+      ? `leaning back (${torsoPitchDeg} deg)`
+      : Math.abs(torsoRollDeg) > 10
+        ? `leaning sideways (${torsoRollDeg} deg)`
+        : 'torso upright';
+
+  let leftHand = 'at side';
+  let rightHand = 'at side';
+  if (nLHand) {
+    nLHand.getWorldPosition(pLHand);
+    leftHand = classifyHandZone(pLHand, pHips, pChest, pHead, qYawInv);
+  }
+  if (nRHand) {
+    nRHand.getWorldPosition(pRHand);
+    rightHand = classifyHandZone(pRHand, pHips, pChest, pHead, qYawInv);
+  }
+
+  const posture_summary = `${stance}, ${feet}, ${weight}, ${facingText}, ${leanText}, left hand ${leftHand}, right hand ${rightHand}`;
+  return {
+    posture_summary,
+    posture: {
+      stance,
+      crouch_cm: crouchCm,
+      foot_width_cm: footWidthCm,
+      foot_lift_cm: Math.round(footLiftCm * 10) / 10,
+      weight,
+      body_yaw_deg: bodyYawDeg,
+      head_yaw_deg: headYawDeg,
+      head_rel_deg: headRelDeg,
+      over_shoulder: overShoulder,
+      torso_pitch_deg: torsoPitchDeg,
+      torso_roll_deg: torsoRollDeg,
+      left_hand: leftHand,
+      right_hand: rightHand,
+    },
+  };
+}
+const stageTel = {
+  lastPost: performance.now(),
+  frames: 0,
+  dtSum: 0,
+  dtMax: 0,
+  hitches: 0,
+  maxStepDeg: 0,
+  peakVelDegS: 0,
+  snapCount: 0,
+  worstBone: '',
+  spanMin: new Map(),
+  spanMax: new Map(),
+  fingerMin: new Map(),
+  fingerMax: new Map(),
+  gesturesInWindow: new Set(),
+  faceOccludedFrames: 0,
+  hipsMin: [Infinity, Infinity, Infinity],
+  hipsMax: [-Infinity, -Infinity, -Infinity],
+  minHandMouthCm: Infinity,
+  jawOpenMax: 0,
+  visemesOk: 0,
+  visemesDroppedStale: 0,
+  visemesDroppedNotSpeaking: 0,
+};
+function resetStageTelemetry(clearPrev = true) {
+  stageTel.lastPost = performance.now();
+  stageTel.frames = 0;
+  stageTel.dtSum = 0;
+  stageTel.dtMax = 0;
+  stageTel.hitches = 0;
+  stageTel.maxStepDeg = 0;
+  stageTel.peakVelDegS = 0;
+  stageTel.snapCount = 0;
+  stageTel.worstBone = '';
+  stageTel.spanMin.clear();
+  stageTel.spanMax.clear();
+  stageTel.fingerMin.clear();
+  stageTel.fingerMax.clear();
+  stageTel.gesturesInWindow.clear();
+  stageTel.faceOccludedFrames = 0;
+  stageTel.hipsMin = [Infinity, Infinity, Infinity];
+  stageTel.hipsMax = [-Infinity, -Infinity, -Infinity];
+  stageTel.minHandMouthCm = Infinity;
+  stageTel.jawOpenMax = 0;
+  stageTel.visemesOk = 0;
+  stageTel.visemesDroppedStale = 0;
+  stageTel.visemesDroppedNotSpeaking = 0;
+  telBaseQ.clear();
+  telFingerBaseQ.clear();
+  if (clearPrev) telPrevQ.clear();
+}
+function recordStageTelemetry(model, dt) {
+  if (clipsOnly || vrmEngine.hostPaused || !model?.humanoid || !(dt > 0 && dt < 1)) return;
+  stageTel.frames++;
+  stageTel.dtSum += dt;
+  if (dt > stageTel.dtMax) stageTel.dtMax = dt;
+  if (dt > 0.045) stageTel.hitches++;
+  for (const name of TEL_BONES) {
+    const node = model.humanoid.getNormalizedBoneNode(name);
+    if (!node) continue;
+    const qNow = node.quaternion;
+    let qBase = telBaseQ.get(name);
+    if (!qBase) {
+      qBase = qNow.clone();
+      telBaseQ.set(name, qBase);
+    }
+    const baseDeg = 2 * Math.acos(Math.min(1, Math.abs(qBase.dot(qNow)))) * 180 / Math.PI;
+    const lo = stageTel.spanMin.get(name);
+    const hi = stageTel.spanMax.get(name);
+    if (lo === undefined || baseDeg < lo) stageTel.spanMin.set(name, baseDeg);
+    if (hi === undefined || baseDeg > hi) stageTel.spanMax.set(name, baseDeg);
+    const qPrev = telPrevQ.get(name);
+    if (qPrev) {
+      const stepDeg = 2 * Math.acos(Math.min(1, Math.abs(qPrev.dot(qNow)))) * 180 / Math.PI;
+      const vel = stepDeg / dt;
+      if (stepDeg > stageTel.maxStepDeg) {
+        stageTel.maxStepDeg = stepDeg;
+        stageTel.worstBone = name;
+      }
+      if (vel > stageTel.peakVelDegS) stageTel.peakVelDegS = vel;
+      if (stepDeg > 7.5 && dt < 0.04) stageTel.snapCount++;
+      qPrev.copy(qNow);
+    } else {
+      telPrevQ.set(name, qNow.clone());
+    }
+  }
+  const hipsNode = model.humanoid.getNormalizedBoneNode('hips');
+  if (hipsNode) {
+    const arr = [hipsNode.position.x, hipsNode.position.y, hipsNode.position.z];
+    for (let k = 0; k < 3; k++) {
+      if (arr[k] < stageTel.hipsMin[k]) stageTel.hipsMin[k] = arr[k];
+      if (arr[k] > stageTel.hipsMax[k]) stageTel.hipsMax[k] = arr[k];
+    }
+  }
+  for (const name of TEL_FINGER_BONES) {
+    const node = model.humanoid.getNormalizedBoneNode(name);
+    if (!node) continue;
+    const qNow = node.quaternion;
+    let qBase = telFingerBaseQ.get(name);
+    if (!qBase) {
+      qBase = qNow.clone();
+      telFingerBaseQ.set(name, qBase);
+    }
+    const baseDeg = 2 * Math.acos(Math.min(1, Math.abs(qBase.dot(qNow)))) * 180 / Math.PI;
+    const lo = stageTel.fingerMin.get(name);
+    const hi = stageTel.fingerMax.get(name);
+    if (lo === undefined || baseDeg < lo) stageTel.fingerMin.set(name, baseDeg);
+    if (hi === undefined || baseDeg > hi) stageTel.fingerMax.set(name, baseDeg);
+  }
+  const headNode = model.humanoid.getNormalizedBoneNode('head');
+  if (headNode) {
+    headNode.getWorldPosition(telHeadW);
+    telMouthW.set(telHeadW.x, telHeadW.y - 0.06, telHeadW.z + 0.1);
+    let minD = Infinity;
+    for (const side of ['left', 'right']) {
+      const handNode = model.humanoid.getNormalizedBoneNode(side + 'Hand');
+      if (!handNode) continue;
+      handNode.getWorldPosition(telHandW);
+      const distCm = telHandW.distanceTo(telMouthW) * 100;
+      if (distCm < minD) minD = distCm;
+      if (distCm < stageTel.minHandMouthCm) stageTel.minHandMouthCm = distCm;
+    }
+    if (speaking && minD < 8.5) stageTel.faceOccludedFrames++;
+  }
+  if (performance.now() - stageTel.lastPost < 2000) return;
+  const span = name => Math.max(0, (stageTel.spanMax.get(name) ?? 0) - (stageTel.spanMin.get(name) ?? 0));
+  const fSpan = name => Math.max(0, (stageTel.fingerMax.get(name) ?? 0) - (stageTel.fingerMin.get(name) ?? 0));
+  const now = performance.now();
+  const player = vrmEngine.motionPipeline.universalMotion;
+  const playingUrl = player?.isPlaying?.() ? (player.getLastUrl?.() || '') : '';
+  const urlName = playingUrl ? playingUrl.split('/').pop().split('?')[0].replace(/\.vrma$/i, '') : '';
+  const liveVrma = (now < ownUntil && activeMoveName) ? activeMoveName : (now < gestureUntil && activeClipId) ? activeClipId : urlName;
+  const liveGestures = new Set(stageTel.gesturesInWindow);
+  for (const k in head) if (head[k] > 0) liveGestures.add(k);
+  if (now < gestureUntil && lastPlayedKey) liveGestures.add(lastPlayedKey);
+  if (now < ownUntil && activeMoveName) liveGestures.add(`move:${activeMoveName}`);
+  for (const step of comboQueue) {
+    const label = step.name || step.move?.name;
+    if (label) liveGestures.add(label);
+  }
+  const dtAvg = stageTel.frames ? stageTel.dtSum / stageTel.frames : 0;
+  const hipsShiftCm = stageTel.hipsMax[0] > -Infinity
+    ? Math.hypot(
+        stageTel.hipsMax[0] - stageTel.hipsMin[0],
+        stageTel.hipsMax[1] - stageTel.hipsMin[1],
+        stageTel.hipsMax[2] - stageTel.hipsMin[2],
+      ) * 100
+    : 0;
+  const { posture_summary, posture } = sampleBodyPosture(model);
+  const payload = {
+    fps: dtAvg > 0 ? 1 / dtAvg : 0,
+    dt_avg_ms: dtAvg * 1000,
+    dt_max_ms: stageTel.dtMax * 1000,
+    hitches: stageTel.hitches,
+    rig_tier: 'stage-3d',
+    phase: speaking ? 'speaking' : turnPhase,
+    emotion: emotion || 'neutral',
+    active_gestures: [...liveGestures],
+    active_vrma: liveVrma,
+    vrma_weight: liveVrma ? 1 : 0,
+    head_span_deg: span('head') + 0.5 * span('neck'),
+    torso_span_deg: span('spine') + span('chest') + span('upperChest'),
+    arms_span_deg: Math.max(span('leftUpperArm') + span('leftLowerArm'), span('rightUpperArm') + span('rightLowerArm')),
+    fingers_span_deg: Math.max(
+      fSpan('leftThumbProximal') + fSpan('leftIndexProximal') + fSpan('leftIndexIntermediate') + fSpan('leftMiddleProximal'),
+      fSpan('rightThumbProximal') + fSpan('rightIndexProximal') + fSpan('rightIndexIntermediate') + fSpan('rightMiddleProximal'),
+    ),
+    hips_legs_span_deg: Math.max(span('hips'), span('leftUpperLeg'), span('rightUpperLeg')),
+    hips_shift_cm: hipsShiftCm,
+    max_step_deg: stageTel.maxStepDeg,
+    peak_vel_deg_s: stageTel.peakVelDegS,
+    snap_count: stageTel.snapCount,
+    worst_bone: stageTel.worstBone,
+    min_hand_mouth_cm: Number.isFinite(stageTel.minHandMouthCm) ? stageTel.minHandMouthCm : 0,
+    face_occluded_frames: stageTel.faceOccludedFrames,
+    jaw_open_max: stageTel.jawOpenMax,
+    visemes_ok: stageTel.visemesOk,
+    visemes_dropped_stale: stageTel.visemesDroppedStale,
+    visemes_dropped_not_speaking: stageTel.visemesDroppedNotSpeaking,
+    scene: sceneManager.getCurrentSceneId?.() || '',
+    camera_shot: currentCameraShot,
+    camera_movement: currentCameraMovement,
+    facing_deg: currentFacingDeg,
+    posture_summary,
+    posture,
+  };
+  resetStageTelemetry(false);
+  fetch('/avatar/telemetry', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-vtuber': '1' },
+    body: JSON.stringify(payload),
+  }).catch(() => {});
+}
+
 export async function startNova() {
+  if (!clipsOnly) vrmEngine.pauseOnHidden = false;
   listenForStudioVisibility();
+  if (isNovaDesktop()) {
+    window.addEventListener('resize', () => standInWindow());
+  }
   if (!clipsOnly) setHeavyPreloadOverride('motion');
   // The empty scene belongs to the story and hides the chat box.
   if (location.pathname.startsWith('/theater') && sceneManager.getCurrentSceneId() === 'void') void sceneManager.setScene('dark', false);
-  await dress(false).catch(e => console.warn('wardrobe', e));
+  await dress({ initial: true }).catch(e => console.warn('wardrobe', e));
   const film = await camera_for(new URLSearchParams(location.hash.slice(1)).get('camera'));
   vrmEngine.novaPose = (model, dt) => {
     if (model !== vrm) install(model);
     moveFace(dt);
     moveHead(dt);
+    recordStageTelemetry(model, dt);
   };
   if (clipsOnly) return showClips();
-  if (film) vrmEngine.novaFrame = film;
+  const snapCanvas = document.createElement('canvas');
+  Object.assign(snapCanvas, { width: 640, height: 360 });
+  const snapCtx = snapCanvas.getContext('2d', { alpha: false });
+  let snapshotBusy = false;
+  const uploadSnapshot = () => {
+    if (snapshotBusy) return;
+    const srcCanvas = vrmEngine.getCanvas?.();
+    if (!srcCanvas || !snapCtx) return;
+    snapshotBusy = true;
+    try {
+      const grad = snapCtx.createRadialGradient(320, 160, 30, 320, 180, 380);
+      grad.addColorStop(0, '#2a3342');
+      grad.addColorStop(1, '#12151b');
+      snapCtx.fillStyle = grad;
+      snapCtx.fillRect(0, 0, 640, 360);
+      snapCtx.drawImage(srcCanvas, 0, 0, 640, 360);
+      snapCanvas.toBlob(blob => {
+        if (!blob) { snapshotBusy = false; return; }
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const data_url = typeof reader.result === 'string' ? reader.result : '';
+          if (!data_url) { snapshotBusy = false; return; }
+          fetch('/avatar/snapshot', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-vtuber': '1' },
+            body: JSON.stringify({
+              data_url,
+              width: 640,
+              height: 360,
+              scene: sceneManager.getCurrentSceneId?.() || '',
+              facing_deg: currentFacingDeg,
+              camera_shot: currentCameraShot,
+            }),
+          }).catch(() => {}).finally(() => { snapshotBusy = false; });
+        };
+        reader.onerror = () => { snapshotBusy = false; };
+        reader.readAsDataURL(blob);
+      }, 'image/jpeg', 0.76);
+    } catch {
+      snapshotBusy = false;
+    }
+  };
+  let pendingLook = null, initialLook = true;
+  vrmEngine.novaFrame = ms => {
+    if (pendingLook && vrmEngine.currentVRM) {
+      control({ set: pendingLook }, initialLook);
+      pendingLook = null;
+      initialLook = false;
+    }
+    if (film) film(ms);
+    const autoDue = !speaking && turnPhase === 'idle' && ms - lastAutoSnapshotMs > 12000;
+    if (vrmEngine.currentVRM && (wantSnapshot || autoDue)) {
+      wantSnapshot = false;
+      lastAutoSnapshotMs = ms;
+      uploadSnapshot();
+    }
+  };
   // All Nova pages share one set of live connections.
   await new Promise(done => {
     const script = document.createElement('script');
@@ -735,20 +1630,49 @@ export async function startNova() {
   const feed = new EventSource('/events');
   feed.onmessage = e => receive(JSON.parse(e.data));
   // After a lost connection, catch up on look changes that were missed.
-  let lost = false;
-  feed.onerror = () => { lost = true; trouble('offline', true); };
-  feed.onopen = () => { trouble('offline', false); if (lost) { lost = false; const was = currentAvatarId; void dress(false).then(() => { if (currentAvatarId !== was) return dress(true); }).catch(() => {}); } };
+  let firstOpen = true;
+  feed.onerror = () => { firstOpen = false; trouble('offline', true); };
+  feed.onopen = () => {
+    trouble('offline', false);
+    void dress({ firstOpen }).catch(e => console.warn('wardrobe', e));
+    firstOpen = false;
+  };
+  const scheduleBuildMove = (job) => {
+    const started = performance.now();
+    const attempt = () => {
+      if ((turnPhase === 'listening' || speaking) && performance.now() - started < 4000) {
+        setTimeout(attempt, 350);
+        return;
+      }
+      const run = () => buildMove(job, vrm).catch(e => console.warn('new move', e));
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 600 });
+      else setTimeout(run, 0);
+    };
+    attempt();
+  };
   const heard = new EventSource('/avatar/voice');
   heard.onmessage = e => {
     const m = JSON.parse(e.data);
-    if (m.t === 'stage') control(m);
+    if (m.t === 'stage') {
+      const settings = m.set ?? {};
+      if (m.snapshot || Object.keys(settings).length) {
+        if (window.parent !== window) window.parent.postMessage({
+          type: 'nova-stage-look', settings, snapshot: m.snapshot === true,
+        }, location.origin);
+        pendingLook = m.snapshot ? settings : { ...pendingLook, ...settings };
+      }
+      if (pendingLook && vrmEngine.currentVRM) {
+        control({ set: pendingLook, do: m.do }, initialLook);
+        pendingLook = null;
+        initialLook = false;
+      } else if (m.do) control({ do: m.do });
+    }
+    else if (m.t === 'snapshot') wantSnapshot = true;
     else if (m.t === 'moves') learn(m.moves);
-    else if (m.t === 'build') buildMove(m, vrm).catch(e => console.warn('new move', e));
+    else if (m.t === 'build') scheduleBuildMove(m);
     else voice(m);
   };
   heard.onopen = () => { catchUp().catch(e => console.warn('moves', e)); };
-  const look = await fetch('/avatar/stage', { cache: 'no-store' }).then(r => r.json()).catch(() => ({}));
-  const settle = setInterval(() => { if (vrmEngine.currentVRM) { clearInterval(settle); control({ set: look }, true); } }, 200);
   vrmEngine.onOutfitChange(() => { bodyNow = ''; if (vrm) applyBody(); });
   window.nova = { receive, voice, stats, gesture, expression, vrmEngine, makeMove, visible: () => (currentManifest?.all_meshes ?? []).filter(n => sceneMeshes.get(normMesh(n))?.some(x => x.visible)), get face() { return bindings.size; } };
 }

@@ -588,7 +588,9 @@ uniform float uMatSaturation;
           // NPR 边缘光与冷暖阴影调配
           if (isFaceSkin) {
             const isBody = name.includes('body');
-            mesh.receiveShadow = isBody; // 纯面部不接收投射阴影防黑斑；身体/锁骨/胸口必须接收投射阴影！
+            // Disable shadow-map receiving on both face and body skin so coarse directional shadow texels
+            // never cause self-shadowing grey acne dots across curved skin. Ground shadow stays via castShadow.
+            mesh.receiveShadow = false;
             const skinNpr = isBody ? APP_CONFIG.mtoon.skin.body : APP_CONFIG.mtoon.skin.face;
             const skinOffset = APP_CONFIG.mtoon.skin.polygonOffset;
 

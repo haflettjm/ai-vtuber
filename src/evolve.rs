@@ -42,10 +42,12 @@ use serde::{Deserialize, Deserializer};
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct EvolveConfig {
+    /// Set to false only when the owner explicitly disables learning on the /learning page.
+    pub enabled: bool,
     /// Proposes and judges. On this computer, or at the provider she already speaks with:
     /// recorded talk goes to no other place.
     pub base_url: String,
-    /// Empty: learning is off.
+    /// Empty: inherits the model from `[llm]`.
     pub model: String,
     /// Name of the variable with the key. Empty: the one from `[llm]` when it is the same provider.
     pub api_key_env: String,
@@ -73,6 +75,7 @@ pub struct EvolveConfig {
 impl Default for EvolveConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             base_url: "http://127.0.0.1:8080/v1".into(),
             model: String::new(),
             api_key_env: String::new(),
@@ -81,9 +84,9 @@ impl Default for EvolveConfig {
             dir: "data/evolve".into(),
             parallel: 1,
             max_calls: 600,
-            idle: false,
-            idle_after_min: 20.0,
-            idle_every_h: 6.0,
+            idle: true,
+            idle_after_min: 15.0,
+            idle_every_h: 2.0,
             idle_daily_tokens: 1_000_000,
         }
     }
@@ -110,9 +113,17 @@ fn place(url: &str) -> Result<(String, Option<u16>)> {
 /// The model that proposes and judges. Fails when learning is off, and for any place that would be
 /// new to recorded talk: only this computer and the provider in `speaker` are allowed.
 pub fn helper_config(cfg: &EvolveConfig, speaker: &LlmConfig) -> Result<LlmConfig> {
-    if cfg.model.trim().is_empty() { bail!("learning is off: set model (and base_url) under [evolve] in the config"); }
+    if !cfg.enabled { bail!("learning is off"); }
     if speaker.backend == "api" { place(&speaker.base_url)?; }
-    let to = place(&cfg.base_url)?;
+    let (base_url, model) = if cfg.model.trim().is_empty() {
+        if speaker.backend != "api" || speaker.model.trim().is_empty() {
+            bail!("learning is off: set model (and base_url) under [evolve] in the config");
+        }
+        (speaker.base_url.trim().to_string(), speaker.model.trim().to_string())
+    } else {
+        (cfg.base_url.trim().to_string(), cfg.model.trim().to_string())
+    };
+    let to = place(&base_url)?;
     let same = speaker.backend == "api" && place(&speaker.base_url)? == to;
     let local = matches!(to.0.as_str(), "127.0.0.1" | "localhost" | "[::1]");
     if !same && !local { bail!("{} is neither this computer nor the provider she speaks with, so recorded talk is not sent there", to.0); }
@@ -120,8 +131,8 @@ pub fn helper_config(cfg: &EvolveConfig, speaker: &LlmConfig) -> Result<LlmConfi
     let base = if same { speaker.clone() } else { LlmConfig::default() };
     Ok(LlmConfig {
         backend: "api".into(),
-        base_url: cfg.base_url.trim().into(),
-        model: cfg.model.trim().into(),
+        base_url,
+        model,
         api_key_env: if cfg.api_key_env.trim().is_empty() { base.api_key_env.clone() } else { cfg.api_key_env.clone() },
         reasoning_effort: cfg.reasoning_effort.clone(),
         temperature: 0.3,
@@ -137,10 +148,15 @@ mod tests {
     use crate::config::Config;
 
     #[test]
-    fn learning_is_off_until_a_model_is_set_and_a_bad_section_does_not_stop_her() {
+    fn learning_is_on_by_default_and_a_bad_section_does_not_stop_her() {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.evolve, EvolveConfig::default());
-        assert!(!cfg.evolve.auto_apply && helper_config(&cfg.evolve, &cfg.llm).unwrap_err().to_string().contains("off"));
+        assert!(cfg.evolve.enabled && cfg.evolve.idle && !cfg.evolve.auto_apply);
+        let inherited = helper_config(&cfg.evolve, &cfg.llm).unwrap();
+        assert_eq!(inherited.model, cfg.llm.model);
+        assert_eq!(inherited.base_url, cfg.llm.base_url);
+        let disabled = EvolveConfig { enabled: false, ..cfg.evolve.clone() };
+        assert!(helper_config(&disabled, &cfg.llm).unwrap_err().to_string().contains("off"));
         let cfg: Config = toml::from_str("[evolve]\nmodel = 'm'\nauto_aply = true\n").unwrap();
         assert_eq!((cfg.evolve.model.as_str(), cfg.evolve.auto_apply), ("m", false));
         let cfg: Config = toml::from_str("[evolve]\nmodel = 5\nauto_apply = true\n").unwrap();

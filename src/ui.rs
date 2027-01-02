@@ -68,11 +68,29 @@ struct AppState {
     avatar_tuning: Arc<Mutex<crate::avatar::AvatarTuning>>,
     /// The last 180 samples from the stage, the oldest first.
     avatar_telemetry: Arc<Mutex<std::collections::VecDeque<Value>>>,
+    /// Latest JPEG snapshot captured from the live 3D stage.
+    stage_snapshot: Arc<Mutex<Option<StageSnapshot>>>,
+    snapshot_notify: Arc<tokio::sync::Notify>,
     voice_samples: crate::voice_sample::VoiceSamples,
     machine: Arc<crate::perf::Machine>,
     learner: Option<Arc<crate::evolve::learner::Learner>>,
     battle: crate::battle::BattleTracker,
     desktop_avatar: Arc<DesktopAvatar>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+struct StageSnapshot {
+    data_url: String,
+    width: u32,
+    height: u32,
+    #[serde(default)]
+    scene: String,
+    #[serde(default)]
+    facing_deg: f32,
+    #[serde(default)]
+    camera_shot: String,
+    #[serde(default)]
+    wall: f64,
 }
 
 struct RunningDesktop {
@@ -396,6 +414,12 @@ pub async fn serve_with_avatar_and_mumble(
     // The pages and their files, then the data behind them.
     let battle = brain.as_ref().map(|b| b.battle()).unwrap_or_default();
     let app = Router::new()
+        .route("/favicon.png", get(|| async {
+            ([(CONTENT_TYPE, "image/png"), (CACHE_CONTROL, "no-cache")], &include_bytes!("ui/favicon.png")[..])
+        }))
+        .route("/favicon.ico", get(|| async {
+            ([(CONTENT_TYPE, "image/x-icon"), (CACHE_CONTROL, "no-cache")], &include_bytes!("ui/favicon.ico")[..])
+        }))
         .route("/avatar", get(|| async {
             ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/avatar.html")))
         }))
@@ -412,6 +436,9 @@ pub async fn serve_with_avatar_and_mumble(
         .route("/avatar/assets/{avatar_id}/textures/{file}", get(get_avatar_texture))
         .route("/avatar/tuning", get(get_avatar_tuning).post(set_avatar_tuning))
         .route("/avatar/telemetry", get(get_avatar_telemetry).post(post_avatar_telemetry))
+        .route("/avatar/self", get(get_avatar_self))
+        .route("/avatar/snapshot", get(get_stage_snapshot).post(post_stage_snapshot))
+        .route("/avatar/snapshot/capture", post(capture_stage_snapshot))
         .route("/avatar/motion", get(|| async {
             ([(CONTENT_TYPE, "application/octet-stream"), (CACHE_CONTROL, "max-age=3600")], &include_bytes!("ui/people.motion")[..])
         }))
@@ -443,7 +470,7 @@ pub async fn serve_with_avatar_and_mumble(
         }))
         .route("/studio", get(|| async { Redirect::temporary("/studio/") }))
         .route("/studio/", get(|| async {
-            ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/studio/index.html").replacen("<head>", "<head><script src=\"/feed.js\"></script>", 1)))
+            ([(CACHE_CONTROL, "no-store")], Html(include_str!("ui/studio/index.html")))
         }))
         .route("/studio/studio.js", get(|| async {
             ([(CONTENT_TYPE, "text/javascript; charset=utf-8"), (CACHE_CONTROL, "no-store")], include_str!("ui/studio/studio.js"))
@@ -503,6 +530,10 @@ pub async fn serve_with_avatar_and_mumble(
         .route("/integrations/discord", get(discord_status).post(discord_connect))
         .route("/integrations/discord/disconnect", post(discord_disconnect))
         .route("/situation", get(get_situation).post(set_situation))
+        .route("/flirtiness", get(get_flirtiness).post(set_flirtiness))
+        .route("/safety/age", get(get_age_safety))
+        .route("/safety/age/clear", post(clear_age_safety))
+        .route("/mode", get(get_persona_mode).post(set_persona_mode))
         .route("/speakers", get(get_speakers))
         .route("/speakers/enroll", post(enroll_speaker))
         .route("/chat", post(post_chat))
@@ -510,6 +541,12 @@ pub async fn serve_with_avatar_and_mumble(
         .route("/stream/battle", get(get_stream_battle))
         .route("/pi/status", get(get_pi_status))
         .route("/pi/task", post(post_pi_task))
+        .route("/rag/status", get(get_rag_status))
+        .route("/rag/docs", get(get_rag_docs))
+        .route("/rag/ingest", post(post_rag_ingest))
+        .route("/rag/search", post(post_rag_search))
+        .route("/rag/forget", post(post_rag_forget))
+        .route("/rag/visual", get(get_rag_visual).post(post_rag_visual))
         .route("/status", get(|State(s): State<AppState>| async move {
             Json(s.status.lock().unwrap().clone())
         }))
@@ -563,6 +600,8 @@ pub async fn serve_with_avatar_and_mumble(
             animations_dir,
             avatar_tuning,
             avatar_telemetry,
+            stage_snapshot: Arc::new(Mutex::new(None)),
+            snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             voice_samples: Default::default(),
             machine: Arc::default(),
             learner,
@@ -1109,31 +1148,61 @@ async fn set_voice(headers: HeaderMap, axum::Json(body): axum::Json<VoiceBody>) 
 }
 
 #[derive(serde::Deserialize)]
-struct BrainBody { brain: String }
-
-/// The models she can run on. With only one there is nothing to choose, and the console hides it.
-async fn get_brains() -> Response {
-    let Some(b) = crate::llm::brains::Brains::shared() else { return Json(json!({"brain": null, "choices": []})).into_response() };
-    let choices: Vec<Value> = b.list().iter().map(|c| json!({"key": c.key, "label": c.label, "note": c.note})).collect();
-    Json(json!({"brain": b.now().key, "choices": choices})).into_response()
+struct BrainBody {
+    brain: String,
+    #[serde(default)]
+    role: Option<crate::llm::brains::BrainRole>,
 }
 
-/// Changes the model she runs on, and its name in the header of the page. 502 when it does not
-/// answer.
+/// The models she can run on, per role (speaker, thinker, vision).
+async fn get_brains() -> Response {
+    use crate::llm::brains::BrainRole;
+    let Some(b) = crate::llm::brains::Brains::shared() else {
+        return Json(json!({"brain": null, "speaker": null, "thinker": null, "vision": null, "choices": []})).into_response();
+    };
+    let choices: Vec<Value> = b
+        .list()
+        .iter()
+        .map(|c| json!({"key": c.key, "label": c.label, "note": c.note, "vision": c.has_vision()}))
+        .collect();
+    Json(json!({
+        "brain": b.now_for(BrainRole::Speaker).key,
+        "speaker": b.now_for(BrainRole::Speaker).key,
+        "thinker": b.now_for(BrainRole::Thinker).key,
+        "vision": b.now_for(BrainRole::Vision).key,
+        "choices": choices,
+    }))
+    .into_response()
+}
+
+/// Changes one role's model (or all roles when `role` is omitted). 502 when it does not answer.
 async fn set_brain(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<BrainBody>) -> Response {
+    use crate::llm::brains::BrainRole;
     if let Err(r) = require_vtuber(&headers) { return r; }
     let Some(b) = crate::llm::brains::Brains::shared() else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Nova's brain is off") };
-    let was = b.now().llm.model.clone();
-    match b.choose(&body.brain).await {
+    let res = match body.role {
+        Some(role) => b.choose_role(role, &body.brain).await,
+        None => b.choose(&body.brain).await,
+    };
+    match res {
         Ok(c) => {
+            let spk = b.now_for(BrainRole::Speaker);
+            let thk = b.now_for(BrainRole::Thinker);
+            let vis = b.now_for(BrainRole::Vision);
             let mut status = s.status.lock().unwrap();
             if s.brain.is_some() {
-                let line = status["brain"].as_str().unwrap_or_default();
-                let line = if status["ok"] == true { line.replacen(&was, &c.llm.model, 1) } else { format!("brain: {}", c.llm.model) };
                 status["ok"] = json!(true);
-                status["brain"] = json!(line);
+                status["brain"] = json!(format!("brain: {} (thinker: {}, eyes: {})", spk.llm.model, thk.llm.model, vis.llm.model));
             }
-            Json(json!({"brain": c.key, "label": c.label})).into_response()
+            Json(json!({
+                "brain": spk.key,
+                "role": body.role,
+                "label": c.label,
+                "speaker": spk.key,
+                "thinker": thk.key,
+                "vision": vis.key,
+            }))
+            .into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, e.to_string()),
     }
@@ -1188,6 +1257,38 @@ async fn set_situation(
     Json(snap).into_response()
 }
 
+#[derive(serde::Deserialize)]
+struct ModeBody {
+    mode: String,
+}
+
+async fn get_persona_mode(State(s): State<AppState>) -> Response {
+    let mode = s
+        .brain
+        .as_ref()
+        .map(|b| b.persona_mode())
+        .unwrap_or_default();
+    Json(json!({ "mode": mode.as_str() })).into_response()
+}
+
+async fn set_persona_mode(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<ModeBody>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let Some(brain) = &s.brain else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    let Some(mode) = crate::situation::PersonaMode::parse(&body.mode) else {
+        return err_resp(StatusCode::BAD_REQUEST, "mode must be assistant or streamer");
+    };
+    let snap = brain.set_persona_mode(mode).await;
+    Json(json!({ "mode": mode.as_str(), "situation": snap })).into_response()
+}
+
 /// The voices she can tell apart.
 async fn get_speakers(State(s): State<AppState>) -> Response {
     let profiles: Vec<Value> = s
@@ -1202,6 +1303,61 @@ async fn get_speakers(State(s): State<AppState>) -> Response {
         })
         .unwrap_or_default();
     Json(json!({ "speakers": profiles })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct FlirtinessBody {
+    level: u32,
+}
+
+async fn get_flirtiness(State(s): State<AppState>) -> Response {
+    let Some(brain) = &s.brain else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    match brain.flirtiness().await {
+        Ok(level) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(json!({"level": level}))).into_response(),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the flirtiness setting"),
+    }
+}
+
+async fn set_flirtiness(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<FlirtinessBody>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    if body.level > 100 {
+        return err_resp(StatusCode::BAD_REQUEST, "Flirtiness must be between 0 and 100");
+    }
+    let Some(brain) = &s.brain else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    match brain.set_flirtiness(body.level as u8).await {
+        Ok(()) => Json(json!({"level": body.level})).into_response(),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the flirtiness setting"),
+    }
+}
+
+async fn get_age_safety(State(s): State<AppState>) -> Response {
+    let Some(brain) = &s.brain else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(brain.age_safety_status().await)).into_response()
+}
+
+async fn clear_age_safety(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    let Some(brain) = &s.brain else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    match brain.clear_age_safety().await {
+        Ok(()) => Json(brain.age_safety_status().await).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1239,18 +1395,75 @@ struct ChatBody {
     #[serde(default)]
     platform: String,
     text: String,
+    #[serde(default)]
+    emotes: Vec<crate::memory::VisualMediaTag>,
+    #[serde(default)]
+    gif: Option<crate::memory::VisualMediaTag>,
+}
+
+async fn expand_and_cache_visuals(
+    brain: Option<&Arc<Brain>>,
+    platform: &str,
+    text: String,
+    emotes: &[crate::memory::VisualMediaTag],
+    gif: Option<&crate::memory::VisualMediaTag>,
+) -> String {
+    let Some(b) = brain else { return text };
+    let mem = b.memory();
+    for tag in emotes {
+        if !tag.name.trim().is_empty() && !tag.description.trim().is_empty() {
+            let _ = mem
+                .upsert_visual_media(
+                    Some(b.embedder().as_ref()),
+                    crate::memory::VisualMediaInput {
+                        kind: if tag.kind.trim().is_empty() { "emote".into() } else { tag.kind.clone() },
+                        platform: platform.to_string(),
+                        name: tag.name.clone(),
+                        description: tag.description.clone(),
+                        safe: tag.safe,
+                    },
+                )
+                .await;
+        }
+    }
+    if let Some(tag) = gif && !tag.name.trim().is_empty() && !tag.description.trim().is_empty() {
+        let _ = mem
+            .upsert_visual_media(
+                Some(b.embedder().as_ref()),
+                crate::memory::VisualMediaInput {
+                    kind: "gif".into(),
+                    platform: platform.to_string(),
+                    name: tag.name.clone(),
+                    description: tag.description.clone(),
+                    safe: tag.safe,
+                },
+            )
+            .await;
+    }
+    mem.expand_chat_visuals(platform, &text, emotes, gif).await
 }
 
 /// A chat message from a stream tool or a test. Long ones are cut: text at 500 characters, the
 /// author at 64, the platform at 32.
 async fn post_stream_event(
     State(s): State<AppState>,
-    Json(ev): Json<crate::battle::StreamEvent>,
+    Json(mut ev): Json<crate::battle::StreamEvent>,
 ) -> Response {
-    let stim = s.battle.apply_event(ev, &s.bus);
+    if let crate::battle::StreamEvent::Chat { platform, text, emotes, gif, .. } = &mut ev {
+        let expanded = expand_and_cache_visuals(s.brain.as_ref(), platform, text.clone(), emotes, gif.as_ref()).await;
+        *text = expanded;
+    }
+    let (stim, rag_docs) = s.battle.apply_event_with_rag(ev, &s.bus);
     let queued = stim.is_some();
     if let (Some(stim), Some(b)) = (stim, s.brain.as_ref()) {
         b.push_stimulus(stim);
+    }
+    if !rag_docs.is_empty() && let Some(b) = s.brain.clone() {
+        tokio::spawn(async move {
+            for doc in rag_docs {
+                let _ = b.ingest_rag(doc).await;
+            }
+        });
     }
     Json(json!({ "ok": true, "queued": queued, "battle": s.battle.snapshot() })).into_response()
 }
@@ -1285,11 +1498,20 @@ async fn post_pi_task(State(s): State<AppState>, Json(body): Json<PiTaskBody>) -
     });
     let label = if body.label.trim().is_empty() { "ui_task".into() } else { body.label.trim().to_string() };
     match pi.run_task(
-        crate::pi_harness::PiTaskRequest { prompt, trusted: true, label, model: body.model },
+        crate::pi_harness::PiTaskRequest { prompt: prompt.clone(), trusted: true, label, model: body.model },
         crate::harness::CancelToken::new(),
     ).await {
         Ok(res) => {
             if let Some(b) = s.brain.as_ref() && !res.answer.is_empty() {
+                let _ = b.ingest_rag(crate::memory::RagDocInput {
+                    doc_key: format!("pi:{}", res.trace_id),
+                    source: "pi_research".into(),
+                    title: format!("Pi research: {}", crate::memory::one_line(&prompt, 80)),
+                    text: res.answer.clone(),
+                    keywords: crate::memory::one_line(&prompt, 160),
+                    importance: 7,
+                    ..Default::default()
+                }).await;
                 b.push_stimulus(crate::harness::Stimulus {
                     id: 0,
                     priority: crate::harness::Priority::ToolResult,
@@ -1303,6 +1525,180 @@ async fn post_pi_task(State(s): State<AppState>, Json(body): Json<PiTaskBody>) -
             Json(res).into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, &format!("{e:#}")),
+    }
+}
+
+async fn get_rag_status(State(s): State<AppState>) -> Response {
+    let Some(b) = s.brain.as_ref() else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    match b.memory().rag_status().await {
+        Ok(st) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(st)).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct RagDocsQuery {
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn get_rag_docs(State(s): State<AppState>, axum::extract::Query(q): axum::extract::Query<RagDocsQuery>) -> Response {
+    let Some(b) = s.brain.as_ref() else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    match b.memory().list_rag_docs(q.source.as_deref(), q.limit.unwrap_or(50)).await {
+        Ok(docs) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(json!({ "docs": docs }))).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct RagIngestBody {
+    #[serde(default)]
+    doc_key: String,
+    #[serde(default = "default_rag_source")]
+    source: String,
+    title: String,
+    text: String,
+    #[serde(default)]
+    keywords: String,
+    #[serde(default = "default_rag_imp")]
+    importance: i64,
+    #[serde(default)]
+    append: bool,
+}
+
+fn default_rag_source() -> String { "note".into() }
+fn default_rag_imp() -> i64 { 6 }
+
+async fn post_rag_ingest(State(s): State<AppState>, Json(body): Json<RagIngestBody>) -> Response {
+    let Some(b) = s.brain.as_ref() else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    let title = body.title.trim().to_string();
+    let text = body.text.trim().to_string();
+    if title.is_empty() || text.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "title and text are required");
+    }
+    let doc_key = if body.doc_key.trim().is_empty() {
+        let slug: String = title
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let slug = slug.trim_matches('-');
+        format!("{}:{}", body.source.trim().to_ascii_lowercase(), if slug.is_empty() { "doc" } else { slug })
+    } else {
+        body.doc_key.trim().to_string()
+    };
+    match b
+        .ingest_rag(crate::memory::RagDocInput {
+            doc_key,
+            source: body.source,
+            title,
+            text,
+            keywords: body.keywords,
+            importance: body.importance,
+            append: body.append,
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct RagSearchBody {
+    query: String,
+    #[serde(default)]
+    k: Option<usize>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    max_distance: Option<f64>,
+}
+
+async fn post_rag_search(State(s): State<AppState>, Json(body): Json<RagSearchBody>) -> Response {
+    let Some(b) = s.brain.as_ref() else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    let query = body.query.trim();
+    if query.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "query is required");
+    }
+    let emb = match b.embed_text(query).await {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    };
+    let sources = body
+        .source
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s]);
+    let opts = crate::memory::RagQueryOpts {
+        k: body.k.unwrap_or(6).clamp(1, 20),
+        max_distance: body.max_distance.unwrap_or(0.65),
+        half_life_days: b.half_life_days(),
+        sources,
+        exclude_titles: vec![],
+        allowed_visibilities: vec![],
+    };
+    match b.memory().retrieve_rag(&emb, query, &opts).await {
+        Ok(hits) => Json(json!({ "hits": hits })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct RagForgetBody {
+    #[serde(default)]
+    doc_key: String,
+    #[serde(default)]
+    source: String,
+}
+
+async fn post_rag_forget(State(s): State<AppState>, Json(body): Json<RagForgetBody>) -> Response {
+    let Some(b) = s.brain.as_ref() else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    if !body.doc_key.trim().is_empty() {
+        return match b.memory().delete_rag_doc(body.doc_key.trim()).await {
+            Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+        };
+    }
+    if !body.source.trim().is_empty() {
+        return match b.memory().delete_rag_source(body.source.trim()).await {
+            Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+        };
+    }
+    err_resp(StatusCode::BAD_REQUEST, "doc_key or source is required")
+}
+
+async fn get_rag_visual(State(s): State<AppState>) -> Response {
+    let Some(b) = s.brain.as_ref() else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    match b.memory().list_visual_media(100).await {
+        Ok(items) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(json!({ "items": items }))).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+async fn post_rag_visual(State(s): State<AppState>, Json(input): Json<crate::memory::VisualMediaInput>) -> Response {
+    let Some(b) = s.brain.as_ref() else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "brain is off");
+    };
+    match b.memory().upsert_visual_media(Some(b.embedder().as_ref()), input).await {
+        Ok(row) => Json(row).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }
 }
 
@@ -1320,24 +1716,36 @@ async fn post_chat(
     }
     let author: String = body.author.trim().chars().take(64).collect();
     let platform: String = body.platform.trim().chars().take(32).collect();
+    let plat_label = if platform.is_empty() { "chat" } else { &platform };
+    let expanded = expand_and_cache_visuals(s.brain.as_ref(), plat_label, text, &body.emotes, body.gif.as_ref()).await;
     s.bus.publish(crate::events::Event::new(
         crate::events::CHAT_MESSAGE,
         json!({
             "author": if author.is_empty() { "viewer" } else { &author },
-            "platform": if platform.is_empty() { "chat" } else { &platform },
-            "text": text,
+            "platform": plat_label,
+            "text": expanded,
         }),
     ));
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// The model she wears. No part of the request names a file. A fresh checkout has no model of its
-/// own, so the built-in one is sent then.
-async fn avatar_model(State(s): State<AppState>, asked: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct AvatarModelQuery {
+    id: Option<String>,
+}
+
+/// The active model or a model named by its catalog ID. A fresh checkout uses the built-in model.
+async fn avatar_model(State(s): State<AppState>, Query(query): Query<AvatarModelQuery>, asked: HeaderMap) -> Response {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
     // The browser may keep it, and asks each time whether it is still the one she wears.
     let headers = [(CONTENT_TYPE, "model/gltf-binary"), (CACHE_CONTROL, "no-cache")];
-    let target = s.active_vrm_path.lock().unwrap().clone();
+    let target = match query.id.as_deref().filter(|id| !id.is_empty() && *id != "default") {
+        Some(id) => match scan_avatars(&s.avatars_root).into_iter().find(|entry| entry.id == id) {
+            Some(entry) => entry.vrm_path,
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        None => s.active_vrm_path.lock().unwrap().clone(),
+    };
     let plain = headers.iter().map(|(k, v)| (k.clone(), axum::http::HeaderValue::from_static(v))).collect();
     match crate::stage::send_file(&target, &asked, plain).await {
         Ok(answer) => answer,
@@ -1495,19 +1903,21 @@ async fn select_avatar(
     let Some(entry) = catalog.into_iter().find(|a| a.id == body.id) else {
         return err_resp(StatusCode::NOT_FOUND, format!("unknown avatar: {}", body.id));
     };
-    *s.active_vrm_path.lock().unwrap() = entry.vrm_path.clone();
-    let (values, saved) = {
+    let (payload, saved) = {
         let mut w = s.wardrobe.lock().unwrap();
+        *s.active_vrm_path.lock().unwrap() = entry.vrm_path.clone();
         w.active_id = entry.id.clone();
-        (merged_values_for(&entry.manifest, w.options_by_avatar.get(&entry.id)), w.save(&s.wardrobe_path))
+        let values = merged_values_for(&entry.manifest, w.options_by_avatar.get(&entry.id));
+        let saved = w.save(&s.wardrobe_path);
+        crate::wardrobe::wear(&entry.name, &entry.manifest, &values);
+        let payload = json!({
+            "active_id": entry.id,
+            "manifest": entry.manifest,
+            "values": values,
+        });
+        s.bus.publish(crate::events::Event::new(crate::events::AVATAR_CHANGED, payload.clone()));
+        (payload, saved)
     };
-    crate::wardrobe::wear(&entry.name, &entry.manifest, &values);
-    let payload = json!({
-        "active_id": entry.id,
-        "manifest": entry.manifest,
-        "values": values,
-    });
-    s.bus.publish(crate::events::Event::new(crate::events::AVATAR_CHANGED, payload.clone()));
     look_response(payload, saved)
 }
 
@@ -1541,7 +1951,7 @@ async fn set_avatar_options(
         return r;
     }
     let catalog = scan_avatars(&s.avatars_root);
-    let (active_id, merged, saved) = {
+    let (payload, saved) = {
         let mut w = s.wardrobe.lock().unwrap();
         let aid = if catalog.iter().any(|a| a.id == w.active_id) {
             w.active_id.clone()
@@ -1558,7 +1968,10 @@ async fn set_avatar_options(
         let manifest = catalog.iter().find(|a| a.id == aid).map(|a| &a.manifest).unwrap_or(&Value::Null);
         let merged = merged_values_for(manifest, Some(entry));
         if let Some(a) = catalog.iter().find(|a| a.id == aid) { crate::wardrobe::wear(&a.name, manifest, &merged); }
-        (aid, merged, w.save(&s.wardrobe_path))
+        let saved = w.save(&s.wardrobe_path);
+        let payload = json!({ "active_id": aid, "values": merged });
+        s.bus.publish(crate::events::Event::new(crate::events::AVATAR_OPTIONS, payload.clone()));
+        (payload, saved)
     };
     if let Some(brain) = &s.brain {
         let rig = brain.avatar_rig();
@@ -1574,8 +1987,6 @@ async fn set_avatar_options(
             }
         }
     }
-    let payload = json!({ "active_id": active_id, "values": merged });
-    s.bus.publish(crate::events::Event::new(crate::events::AVATAR_OPTIONS, payload.clone()));
     look_response(payload, saved)
 }
 
@@ -1709,6 +2120,7 @@ async fn post_avatar_telemetry(
         sample.wall = now_wall();
     }
     let warnings = sample.diagnose();
+    crate::stage::note_telemetry(&sample, &warnings);
     let payload = json!({ "sample": sample, "warnings": warnings });
     {
         let mut ring = s.avatar_telemetry.lock().unwrap();
@@ -1719,6 +2131,111 @@ async fn post_avatar_telemetry(
     }
     s.bus.publish(crate::events::Event::new(crate::events::AVATAR_TELEMETRY, payload));
     StatusCode::NO_CONTENT.into_response()
+}
+
+async fn get_avatar_self(State(s): State<AppState>) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    let now = now_wall();
+    let appearance = crate::wardrobe::snapshot();
+    let active_vrm = s.active_vrm_path.lock().unwrap().file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let tuning = s.avatar_tuning.lock().unwrap().clone();
+    let latest_sample = s.avatar_telemetry.lock().unwrap().back().cloned();
+    let connected = latest_sample
+        .as_ref()
+        .and_then(|v| v["sample"]["wall"].as_f64())
+        .is_some_and(|w| (now - w) <= 3.0);
+    let (mode, situation) = match &s.brain {
+        Some(b) => (b.persona_mode().as_str(), json!(b.current_situation())),
+        None => ("assistant", json!(null)),
+    };
+    let (speaker_sees, why_blind) = match &s.brain {
+        Some(b) => match b.sees().await {
+            Ok(()) => (true, None),
+            Err(why) => (false, Some(why)),
+        },
+        None => (false, Some("Nova's brain is off.".into())),
+    };
+    let snap_meta = s.stage_snapshot.lock().unwrap().as_ref().map(|snap| {
+        (true, (now - snap.wall).max(0.0))
+    }).unwrap_or((false, 0.0));
+    let learned_moves = crate::moves::show();
+    (
+        [(CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "appearance": appearance,
+            "active_vrm": active_vrm,
+            "stage": crate::stage::look(),
+            "mode": mode,
+            "situation": situation,
+            "animation": {
+                "connected": connected,
+                "stage_open": crate::stage::watched(),
+                "latest": latest_sample,
+                "live_motion": crate::stage::live_motion(),
+                "tuning": tuning,
+                "learned_moves": learned_moves,
+            },
+            "vision": {
+                "speaker_sees": speaker_sees,
+                "why_blind": why_blind,
+                "snapshot_available": snap_meta.0,
+                "snapshot_age_s": snap_meta.1,
+            },
+        })),
+    ).into_response()
+}
+
+const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
+
+async fn post_stage_snapshot(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(mut snap): Json<StageSnapshot>,
+) -> Response {
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    if !snap.data_url.starts_with("data:image/jpeg;base64,") {
+        return err_resp(StatusCode::BAD_REQUEST, "snapshot must be a JPEG data URL");
+    }
+    if snap.data_url.len() > MAX_SNAPSHOT_BYTES {
+        return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "snapshot exceeds 512 KB");
+    }
+    if snap.wall <= 0.0 {
+        snap.wall = now_wall();
+    }
+    crate::stage::note_snapshot(snap.wall, &snap.data_url);
+    *s.stage_snapshot.lock().unwrap() = Some(snap);
+    s.snapshot_notify.notify_waiters();
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn get_stage_snapshot(State(s): State<AppState>) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    let snap = s.stage_snapshot.lock().unwrap().clone();
+    match snap {
+        Some(v) => ([(CACHE_CONTROL, "no-store")], Json(v)).into_response(),
+        None => err_resp(StatusCode::NOT_FOUND, "no stage snapshot captured yet"),
+    }
+}
+
+async fn capture_stage_snapshot(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    use axum::http::header::CACHE_CONTROL;
+    if let Err(r) = require_vtuber(&headers) {
+        return r;
+    }
+    if crate::stage::watched() {
+        let notified = s.snapshot_notify.notified();
+        crate::stage::request_snapshot();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), notified).await;
+    }
+    let snap = s.stage_snapshot.lock().unwrap().clone();
+    match snap {
+        Some(v) => ([(CACHE_CONTROL, "no-store")], Json(v)).into_response(),
+        None => err_resp(StatusCode::NOT_FOUND, "no live stage snapshot available yet"),
+    }
 }
 
 /// The last samples and what they come to. `connected`: one came in the last 3 seconds.
@@ -1991,6 +2508,12 @@ mod tests {
         let response = get("avatar/model.vrm?path=config.toml").await.unwrap();
         assert_eq!(response.headers()["content-type"], "model/gltf-binary");
         assert_eq!(response.bytes().await.unwrap().as_ref(), b"glTF-test");
+        let alternate = dir.path().join("alternate");
+        std::fs::create_dir(&alternate).unwrap();
+        std::fs::write(alternate.join("model.vrm"), b"glTF-alternate").unwrap();
+        let response = get("avatar/model.vrm?id=alternate").await.unwrap();
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"glTF-alternate");
+        assert_eq!(get("avatar/model.vrm?id=..%2Fsample.vrm").await.unwrap().status(), StatusCode::NOT_FOUND);
         assert_eq!(get("avatar/config.toml").await.unwrap().status(), StatusCode::NOT_FOUND);
         // The stage's files are served last, so Nova's own addresses never fall through to them.
         for path in ["voices", "status", "perf", "perf.js", "nova.css", "nav.js", "studio/", "avatar", "memory", "learning", "usage", "avatar/motion"] {

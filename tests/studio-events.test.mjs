@@ -132,3 +132,26 @@ test('keeps problems and unsaved messages when the saved conversation cannot be 
   assert.deepEqual(store.messages().map(m => m.source), ['typed', 'system']);
   assert.deepEqual(states.at(-1), { busy: false, failed: '', more: false });
 });
+
+test('captures allowed avatar expressions, gestures, and custom body moves while skipping speaking flags', () => {
+  const store = createStudioEvents();
+  store.ingest(event('avatar_state', { allowed: true, cmd: { op: 'expression', emotion: 'teasing' } }, 10));
+  store.ingest(event('avatar_state', { allowed: true, cmd: { op: 'gesture', name: 'wave' } }, 11));
+  store.ingest(event('avatar_state', { allowed: true, cmd: { op: 'turn', deg: 30 } }, 11.2));
+  store.ingest(event('avatar_state', { allowed: true, cmd: { op: 'camera', shot: 'close_up', movement: 'push_in' } }, 11.5));
+  store.ingest(event('avatar_state', { allowed: true, cmd: { op: 'speaking', on: true } }, 12));
+  store.ingest(event('avatar_state', { allowed: false, cmd: { op: 'gesture', name: 'shrug' } }, 13));
+  store.ingest(event('body_move', { about: 'happy jump', name: 'happy_jump' }, 14));
+  store.ingest(event('body_move', { emote: 'kind:sway', thought_of_s: 2.5 }, 15));
+  store.ingest(event('avatar_telemetry', { sample: { fps: 60, active_vrma: 'shhLean', active_gestures: ['shh', 'dimple'], emotion: 'teasing', fingers_span_deg: 24.5 } }, 16));
+  const logs = store.logs();
+  assert.equal(logs.length, 7);
+  assert.deepEqual(logs.map(l => l.eventType), ['avatar_state', 'avatar_state', 'avatar_state', 'avatar_state', 'body_move', 'body_move', 'avatar_telemetry']);
+  assert.deepEqual(logs.slice(0, 6).map(l => l.message), ['Expression: teasing', 'Gesture: wave', 'Turn: 30°', 'Camera: close_up (push_in)', 'happy jump', 'kind:sway']);
+  assert.deepEqual(logs[5].metrics, { thought_of_s: 2.5 });
+  assert.equal(logs[6].active_vrma, 'shhLean');
+  assert.deepEqual(logs[6].active_gestures, ['shh', 'dimple']);
+  assert.equal(logs[6].emotion, 'teasing');
+  assert.equal(logs[6].metrics.fingers_span_deg, 24.5);
+  assert.equal(logs[6].message, 'Clip: shhLean · Gestures: shh, dimple · Face: teasing');
+});

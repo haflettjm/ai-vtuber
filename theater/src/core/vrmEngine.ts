@@ -42,10 +42,11 @@ import { langFromSystemPrompt } from '@/llm/prompts';
 // ── 抽离子系统导入 ──
 import { LineworkWorld } from './scene/lineworkWorld';
 import { Beach3DWorld } from './scene/beach3d/beach3dWorld';
+import { BowRoomWorld } from './scene/bowRoomWorld';
 import { VoidWorld } from './scene/void/voidWorld';
 import type { EnvironmentTimeMode, EnvironmentTimeOptions, EnvironmentTimeState } from './scene/environmentTime';
 import { resolveEffectiveHour } from './scene/beach3d/beach3dTime';
-import type { SceneThemeId, LineworkTheme } from '@/types/config';
+import type { BowRoomLighting, SceneThemeId, LineworkTheme } from '@/types/config';
 import { passthroughManager } from './scene/passthroughManager';
 import { StudioLighting } from './lighting/studioLighting';
 import {
@@ -274,6 +275,8 @@ export class VRMEngine {
   public readonly lineworkWorld = new LineworkWorld();
   /** 海滩 3D 场景 (beach3d): 纯 Three.js 天空 / 云 / 远山 / 沙地 + 海 / 棕榈 / 礁石; 首次进入该场景时构建; 其余场景隐藏 (0 次绘制), 资源保留到引擎 dispose。 */
   public readonly beach3d = new Beach3DWorld();
+  public readonly bowRoom = new BowRoomWorld();
+  private readonly bowRoomLighting: BowRoomLighting = { ...APP_CONFIG.bowRoomLighting };
   /** 虚空静谧场景 (void): 双层径向光晕 + 浮游微尘，营造专注静谧的纯背景感 */
   public readonly voidWorld = new VoidWorld();
   private _currentSceneTheme: SceneThemeId = 'light';
@@ -441,6 +444,8 @@ export class VRMEngine {
   public lockWheelZoom = false;
   /** /embed 专用: 宿主显式 xc.pause 后为 true, resumeRendering() 会被忽略直到 xc.resume。 */
   public hostPaused = false;
+  /** Live VTuber stages set this false so focusing another window never freezes animation. */
+  public pauseOnHidden = true;
   /** document.visibilitychange → 后台 suspend / 前台 resume */
   private visibilityPauseHandler: (() => void) | null = null;
   /** 当前 WebGL 上下文属性指纹（antialias / preserveDrawingBuffer / powerPreference） */
@@ -580,7 +585,7 @@ export class VRMEngine {
   private bindVisibilityPause(): void {
     if (typeof document === 'undefined' || this.visibilityPauseHandler) return;
     this.visibilityPauseHandler = () => {
-      if (document.hidden) {
+      if (this.pauseOnHidden && document.hidden) {
         this.suspendRendering();
       } else {
         this.resumeForeground();
@@ -604,7 +609,7 @@ export class VRMEngine {
   }
 
   private onPageFreeze = (): void => {
-    this.suspendRendering();
+    if (this.pauseOnHidden) this.suspendRendering();
   };
 
   private onPageResume = (): void => {
@@ -612,7 +617,7 @@ export class VRMEngine {
   };
 
   private onPageHide = (): void => {
-    this.suspendRendering();
+    if (this.pauseOnHidden) this.suspendRendering();
   };
 
   private onPageShow = (): void => {
@@ -633,7 +638,7 @@ export class VRMEngine {
 
   /** 仅当前台可见时恢复；后台 pageshow/resume 不把 GPU 叫醒。 */
   private resumeForeground(): void {
-    if (typeof document !== 'undefined' && document.hidden) return;
+    if (this.pauseOnHidden && typeof document !== 'undefined' && document.hidden) return;
     this.resumeRendering();
   }
 
@@ -1573,6 +1578,7 @@ export class VRMEngine {
       this.lineworkWorld.setTheme(theme, this.scene);
     }
     this.beach3d.setActive(theme === 'beach3d');
+    this.bowRoom.setActive(theme === 'bowroom', this.scene);
     this.voidWorld.setActive(theme === 'void', this.scene);
 
     if (theme === 'transparent' || theme === 'beach3d') {
@@ -1634,6 +1640,7 @@ export class VRMEngine {
     this.lighting.clearEnvironmentLight();
     this.shadow.setOpacityScale(1);
     this.lighting.applyTheme(theme);
+    if (theme === 'bowroom') this.bowRoom.applyLighting(this.bowRoomLighting, this.lighting.channels.globalMult);
     this.shadow.applyTheme(theme);
     this.chatDirector.vocalProcessor.applySceneTheme(theme);
   }
@@ -1713,6 +1720,17 @@ export class VRMEngine {
 
   public setGlobalLight(mult: number): void {
     this.lighting.setGlobalMult(mult);
+    if (this._currentSceneTheme === 'bowroom') this.bowRoom.applyLighting(this.bowRoomLighting, mult);
+  }
+
+  public setBowRoomLighting(patch: Partial<BowRoomLighting>): void {
+    for (const key of ['night', 'key', 'fill', 'practical'] as const) {
+      const value = patch[key];
+      if (typeof value !== 'number' || !Number.isFinite(value)) continue;
+      this.bowRoomLighting[key] = THREE.MathUtils.clamp(value, 0, key === 'night' ? 1 : 2);
+    }
+    this.lighting.setBowRoomLighting(this.bowRoomLighting);
+    if (this._currentSceneTheme === 'bowroom') this.bowRoom.applyLighting(this.bowRoomLighting, this.lighting.channels.globalMult);
   }
 
   public setMaterialSaturation(settings: Partial<MaterialSaturationSettings>): void {
@@ -3778,7 +3796,7 @@ export class VRMEngine {
 
   private startAnimation(): void {
     this.bindVisibilityPause();
-    if (typeof document !== 'undefined' && document.hidden) {
+    if (this.pauseOnHidden && typeof document !== 'undefined' && document.hidden) {
       this.suspendRendering();
       return;
     }
@@ -4192,6 +4210,7 @@ export class VRMEngine {
     this.lineworkWorld.dispose(this.scene);
     this.voidWorld.dispose(this.scene);
     this.beach3d.dispose(this.scene);
+    this.bowRoom.dispose();
     // ponytail: 角色阴影系统释放 (含 shadowPlane geometry/material + mask texture)
     this.shadow.dispose();
     this.postFx.dispose();

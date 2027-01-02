@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' blob: data:; img-src blob: data:; frame-src 'self'; worker-src 'self'; base-uri 'none'">
-<link rel="icon" href="data:,">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' blob: data:; img-src 'self' blob: data:; frame-src 'self'; worker-src 'self'; base-uri 'none'">
+<link rel="icon" type="image/png" href="/favicon.png">
 <title>Avatar studio</title>
 <script src="/feed.js"></script>
 <script>
@@ -71,11 +71,22 @@ section+section { border-top:1px solid var(--line) }
 h2 { font:600 11px/1.4 system-ui,sans-serif; letter-spacing:.13em; text-transform:uppercase; color:var(--muted); margin:0 0 10px }
 .grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px }
 #expressions { grid-template-columns:repeat(2,minmax(0,1fr)) }
-button { font:500 13px system-ui,sans-serif; color:inherit; border:1px solid #443942; border-radius:9px; min-height:36px; background:#242027; cursor:pointer; padding:6px; overflow-wrap:anywhere }
-button:hover:not(:disabled) { border-color:#887581; background:#332b34 }
+button { font:500 13px system-ui,sans-serif; color:inherit; border:0; border-radius:9px; min-height:36px; background:#28242b; cursor:pointer; padding:6px; overflow-wrap:anywhere; transition: transform .08s ease, background-color .15s ease }
+button:hover:not(:disabled) { background:#38303a }
+button:active:not(:disabled) { transform: scale(0.95); background:#563b2e }
 button:disabled { opacity:.55; cursor:default }
-button:focus-visible,aside:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
-button[aria-pressed=true] { background:#38251e; border-color:#835137; color:#ffd5b6 }
+button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
+button[aria-pressed=true] { background:#4a3126; color:#ffd5b6 }
+.control-group { margin-block:7px; border-radius:12px; background:#221f25 }
+.control-group summary { display:flex; align-items:center; gap:8px; min-height:38px; padding:8px 10px; border-radius:12px; list-style:none; font-weight:600; cursor:pointer }
+.control-group summary::-webkit-details-marker { display:none }
+.control-group summary::before { content:''; width:6px; height:6px; margin-right:3px; border-right:1px solid currentColor; border-bottom:1px solid currentColor; transform:rotate(-45deg); color:var(--accent) }
+.control-group[open] summary::before { transform:rotate(45deg) }
+.control-group summary:hover { background:#302a32 }
+.control-group > section { padding:2px 10px 10px }
+.stage-pick { display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:13px }
+.stage-pick + .stage-pick { margin-top:8px }
+.stage-pick select { min-height:36px; width:58%; padding:4px 7px; border:0; border-radius:8px; background:#332d36; color:inherit; font:inherit }
 #open { font-weight:650; flex:1 }
 #status { display:block; margin:6px 3px 0; overflow-wrap:anywhere; max-height:5em; overflow:auto; color:var(--muted); font-size:12px }
 #status:empty { display:none }
@@ -121,7 +132,7 @@ button[aria-pressed=true] { background:#38251e; border-color:#835137; color:#ffd
   <div id="empty" class="hud"><b>Loading avatar</b>Drop a .vrm here or open a local file</div>
   <footer class="hud"><span id="phase">Idle</span><span id="hint">Drag to orbit · Scroll to zoom</span></footer>
 </main>
-<aside class="hud" aria-label="Preview controls" tabindex="0">
+<aside class="hud" aria-label="Preview controls">
   <div class="control-head">
     <div class="control-tabs" role="tablist" aria-label="Avatar controls">
       <button type="button" id="tab-outfit" role="tab" aria-controls="panel-outfit" aria-selected="true"><span class="glyph" aria-hidden="true">◇</span>Outfit</button>
@@ -137,32 +148,36 @@ button[aria-pressed=true] { background:#38251e; border-color:#835137; color:#ffd
       <input id="file" type="file" accept=".vrm,.vrma" hidden>
     </section>
     <section id="avatar-sec" hidden><h2>Avatar</h2><div id="avatar-list" class="grid avatar-grid"></div></section>
-    <section id="wardrobe-sec" hidden>
-      <h2>Wardrobe</h2>
+    <details id="wardrobe-sec" class="control-group" open hidden><summary>Wardrobe</summary><section>
       <div id="outfit-presets" class="grid"></div>
       <div id="wardrobe-tabs" class="grid wardrobe-tabs"></div>
       <div id="wardrobe-controls"></div>
-    </section>
+    </section></details>
   </div>
   <div id="panel-scene" role="tabpanel" aria-labelledby="tab-scene" hidden>
-    <section id="stage-sec" hidden>
-      <h2>Scene</h2>
-      <div id="scenes" class="grid"></div>
-      <div id="times-row" hidden><div id="times" class="grid"></div></div>
+    <details id="stage-sec" class="control-group" open hidden><summary>Scene</summary><section>
+      <label class="stage-pick">Backdrop <select id="scenes"></select></label>
+      <label id="times-row" class="stage-pick" hidden>Time of day <select id="times"></select></label>
+      <div id="bow-lighting" class="sliders" style="margin-top:12px" hidden>
+        <label class="slider-row"><span>Day to night</span><output id="level-bow_night" aria-hidden="true">0%</output><input id="look-bow_night" type="range" min="0" max="1" step="0.01" value="0"></label>
+        <label class="slider-row"><span>Key light</span><output id="level-bow_key" aria-hidden="true">100%</output><input id="look-bow_key" type="range" min="0" max="2" step="0.01" value="1"></label>
+        <label class="slider-row"><span>Fill light</span><output id="level-bow_fill" aria-hidden="true">100%</output><input id="look-bow_fill" type="range" min="0" max="2" step="0.01" value="1"></label>
+        <label class="slider-row"><span>Set lights</span><output id="level-bow_practical" aria-hidden="true">100%</output><input id="look-bow_practical" type="range" min="0" max="2" step="0.01" value="1"></label>
+      </div>
       <div class="sliders" style="margin-top:12px">
         <label class="slider-row"><span>Light</span><input id="look-light" type="range" min="0.2" max="2" step="0.05" value="1"></label>
         <label class="slider-row"><span>Wind</span><input id="look-wind" type="range" min="0" max="3" step="0.1" value="0"></label>
       </div>
       <div class="toggle-grid"><button id="look-gaze">Look at viewer</button><button id="look-turn">Turn body</button></div>
-    </section>
-    <section><h2>Camera</h2><div id="cameras" class="grid"></div><div id="moves" class="grid"></div></section>
-    <section id="call-sec" hidden><h2>Mumble video</h2><div class="row"><button id="call-camera" disabled style="flex:1">Start video</button></div><small id="call-state" role="status"></small></section>
-    <section><h2>Voice</h2><div class="row readout">Lip sync <div id="meter"><div id="level"></div></div><span id="viseme">Off</span></div></section>
+    </section></details>
+    <details class="control-group" open><summary>Camera</summary><section><div id="cameras" class="grid"></div><div id="moves" class="grid"></div></section></details>
+    <details class="control-group"><summary>Facing</summary><section><div id="facings" class="grid"></div></section></details>
+    <details id="call-sec" class="control-group" hidden><summary>Mumble video</summary><section><div class="row"><button id="call-camera" disabled style="flex:1">Start video</button></div><small id="call-state" role="status"></small></section></details>
+    <details class="control-group"><summary>Voice</summary><section><div class="row readout">Lip sync <div id="meter"><div id="level"></div></div><span id="viseme">Off</span></div></section></details>
   </div>
   <div id="panel-moves" role="tabpanel" aria-labelledby="tab-moves" hidden>
-    <section><h2>Expression</h2><div id="expressions" class="grid"></div></section>
-    <section id="make-sec" hidden>
-      <h2>Make a move</h2>
+    <details class="control-group" open><summary>Expression</summary><section><div id="expressions" class="grid"></div></section></details>
+    <details id="make-sec" class="control-group" hidden><summary>Make a move</summary><section>
       <form id="make">
         <input id="make-about" aria-label="Describe the move" placeholder="e.g. A happy jump" maxlength="200" autocomplete="off">
         <div class="row">
@@ -173,11 +188,10 @@ button[aria-pressed=true] { background:#38251e; border-color:#835137; color:#ffd
       </form>
       <small id="make-state" role="status"></small>
       <div id="own-moves"></div>
-    </section>
-    <section id="emotes-sec" hidden><h2>Emotes</h2><div id="emotes" class="grid"></div></section>
-    <section><h2>Gesture</h2><div id="gestures" class="grid"></div></section>
-    <section id="tuning-sec">
-      <h2>Motion tuning</h2>
+    </section></details>
+    <details id="emotes-sec" class="control-group" hidden><summary>Emotes</summary><section><div id="emotes" class="grid"></div></section></details>
+    <details class="control-group"><summary>Gesture</summary><section><div id="gestures" class="grid"></div></section></details>
+    <details id="tuning-sec" class="control-group"><summary>Motion tuning</summary><section>
       <div id="tune-presets" class="grid tune-presets"></div>
       <div class="sliders">
         <label class="slider-row"><span>Spring stiffness</span><output id="val-spring">1.00x</output><input id="tune-spring" type="range" min="0.4" max="2.2" step="0.05" value="1"></label>
@@ -186,7 +200,7 @@ button[aria-pressed=true] { background:#38251e; border-color:#835137; color:#ffd
         <label class="slider-row"><span>Idle sway</span><output id="val-sway">1.00x</output><input id="tune-sway" type="range" min="0" max="1.8" step="0.05" value="1"></label>
       </div>
       <small id="telemetry-line" class="readout" style="display:block;margin-top:8px">Waiting for timings</small>
-    </section>
+    </section></details>
   </div>
   <div id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" hidden>
     <section id="talk-sec" hidden>
@@ -231,6 +245,6 @@ button[aria-pressed=true] { background:#38251e; border-color:#835137; color:#ffd
     document.querySelector('#connection').textContent = 'Not connected';
   }
 </script>
-<script type="module" src="/avatar.js?v=11" onerror="noScript()"></script>
+<script type="module" src="/avatar.js?v=12" onerror="noScript()"></script>
 </body>
 </html>

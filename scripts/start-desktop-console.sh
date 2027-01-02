@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
 BIN="target/release/console"
 if [[ ! -x "$BIN" ]]; then

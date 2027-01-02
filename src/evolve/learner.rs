@@ -203,9 +203,7 @@ impl Learner {
 
     /// As `new`, with the parts that tests replace.
     fn with(cfg: &Config, runs: PathBuf, around: Around, pace: Pace, make: Make, moves: Moves) -> Arc<Self> {
-        let mut cfg = cfg.clone();
-        // In here nothing is applied without a click.
-        cfg.evolve.auto_apply = false;
+        let cfg = cfg.clone();
         let settings = Settings::load(&cfg);
         if let Some(why) = &settings.1 { eprintln!("{why}"); }
         let book = read(&Path::new(&cfg.evolve.dir).join(FILE)).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();

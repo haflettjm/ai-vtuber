@@ -128,13 +128,14 @@ function editFact(f, at) {
   const shown = el('span', { textContent: weight.value });
   weight.oninput = () => { shown.textContent = weight.value; };
   const kind = pickFrom('Kind', all.kinds.map((k) => [k, k]), f.kind || 'other');
+  const vis = pickFrom('Visibility', (all.visibilities || ['sensitive', 'neutral', 'public']).map((v) => [v, v === 'sensitive' ? 'sensitive (1:1 only)' : v === 'public' ? 'public (stream ok)' : 'neutral (groups ok)']), f.visibility || 'neutral');
   const about = aboutPicker(f.about);
   const [pin, pinLabel] = check('Pinned (never fades, only you can change it)', !!f.pinned);
   editing.set(at.key, at);
-  at.replaceChildren(form([labelled('Fact', text), el('div', { className: 'line' }, labelled('About', about.who), labelled('Kind', kind)), about.fresh, el('div', { className: 'line' }, labelled('Importance', weight), shown, pinLabel)],
+  at.replaceChildren(form([labelled('Fact', text), el('div', { className: 'line' }, labelled('About', about.who), labelled('Kind', kind), labelled('Visibility', vis)), about.fresh, el('div', { className: 'line' }, labelled('Importance', weight), shown, pinLabel)],
     () => {
       if (about.missing()) return say('Give the new one a name', true);
-      change('/memory/fact', { id: f.id, text: text.value, importance: +weight.value, pinned: pin.checked, kind: kind.value, ...about.get() }, 'Saved.', at.key);
+      change('/memory/fact', { id: f.id, text: text.value, importance: +weight.value, pinned: pin.checked, kind: kind.value, visibility: vis.value, ...about.get() }, 'Saved.', at.key);
     }, () => stop(at.key)));
   text.focus();
 }
@@ -172,12 +173,15 @@ function factItem(f, about = true) {
   const box = el('div', { className: 'item' });
   const pick = el('input', { type: 'checkbox', checked: picked.has(f.id), 'aria-label': `Choose: ${f.text}`, onchange: () => { picked[pick.checked ? 'add' : 'delete'](f.id); drawChosen(); } });
   const who = about && f.about ? byId(f.about) : null;
+  const vis = f.visibility || 'neutral';
+  const visLabel = vis === 'sensitive' ? 'sensitive (1:1 only)' : vis === 'public' ? 'public (stream ok)' : 'neutral (groups ok)';
   const from = f.heard_from === 'Nova herself' ? 'her own words' : !f.heard_from ? 'from you' : f.first_hand ? `${f.heard_from} said it about themselves` : `heard from ${f.heard_from}`;
-  const meta = [f.kind, `importance ${f.importance}`, f.pinned ? 'pinned' : `${Math.round(f.freshness * 100)}% fresh`, from, f.strength > 1 && `told ${times(f.strength)}`, f.recalls ? `used ${times(f.recalls)}, last ${when(f.last_recall)}` : 'not used yet'];
+  const meta = [visLabel, f.kind, `importance ${f.importance}`, f.pinned ? 'pinned' : `${Math.round(f.freshness * 100)}% fresh`, from, f.strength > 1 && `told ${times(f.strength)}`, f.recalls ? `used ${times(f.recalls)}, last ${when(f.last_recall)}` : 'not used yet'];
   box.append(el('div', { className: 'pick' }, pick, el('div', {},
     el('div', { className: 'text', textContent: f.text }),
     el('div', { className: 'row' }, who && button(nameOf(who), () => show(shelfOf(who), who.id), 'quiet name'), ...meta.filter(Boolean).map((m) => el('span', { textContent: m })),
-      el('span', { className: 'acts' }, button('Edit', () => editFact(f, box), 'quiet'), button('Mark as wrong', () => change('/memory/facts', { ids: [f.id], do: 'wrong' }, 'Marked as wrong. She will not learn it again.'), 'quiet'),
+      el('span', { className: 'acts' }, vis === 'neutral' && button('Allow on stream', () => change('/memory/facts', { ids: [f.id], do: 'visibility', value: 'public' }, 'Approved for public streams.'), 'quiet'),
+        button('Edit', () => editFact(f, box), 'quiet'), button('Mark as wrong', () => change('/memory/facts', { ids: [f.id], do: 'wrong' }, 'Marked as wrong. She will not learn it again.'), 'quiet'),
         forgetButton(() => change('/memory/facts', { ids: [f.id], do: 'forget' }, 'Forgotten.')))),
     f.past.length ? el('details', {}, el('summary', { textContent: count(f.past.length, 'earlier wording') }), el('ul', {}, ...f.past.map((o) => el('li', { textContent: `${o.text} (${o.why}, ${when(o.until)})` })))) : '')));
   return card(`fact${f.id}`, box);
@@ -195,16 +199,18 @@ function drawChosen() {
   const move = aboutPicker(0);
   move.who.prepend(el('option', { value: '', textContent: 'Choose whom...' })); move.who.value = '';
   const kind = pickFrom('Kind', all.kinds.map((k) => [k, k]), all.kinds[0]), weight = pickFrom('Importance', Array.from({ length: 10 }, (_, i) => [String(i + 1), String(i + 1)]), '5');
+  const vis = pickFrom('Visibility', [['sensitive', 'sensitive (1:1)'], ['neutral', 'neutral (group)'], ['public', 'public (stream)']], 'neutral');
   at.replaceChildren(el('span', { textContent: `${n()} chosen` }), button('Pin', () => many({ do: 'pin' }, `Pinned ${n()}.`)), button('Unpin', () => many({ do: 'unpin' }, `Unpinned ${n()}.`)),
     button('Mark as wrong', () => many({ do: 'wrong' }, `Marked ${n()} as wrong.`)), forgetButton(() => many({ do: 'forget' }, `Forgot ${n()}.`)), button('Choose none', () => { picked.clear(); list(); refocus(); }, 'quiet'),
+    el('span', { className: 'pair' }, vis, button('Set visibility', () => many({ do: 'visibility', value: vis.value }, `Set visibility of ${n()} to ${vis.value}.`))),
     el('span', { className: 'pair' }, kind, button('Set kind', () => many({ do: 'kind', value: kind.value }, `Changed the kind of ${n()}.`))),
     el('span', { className: 'pair' }, weight, button('Set importance', () => many({ do: 'importance', value: +weight.value }, `Changed the importance of ${n()}.`))),
     el('span', { className: 'pair' }, move.who, move.fresh, button('Move', () => { if (!move.who.value || move.missing()) return say('Choose where the facts should go', true); const m = move.get(); many({ do: 'about', value: m.about, ...m }, `Moved ${n()}.`); })));
 }
-const FILTERS = [['all', 'All'], ['pinned', 'Pinned'], ['hearsay', 'Hearsay'], ['loose', 'About nobody'], ['wrong', 'Marked as wrong']];
+const FILTERS = [['all', 'All'], ['sensitive', 'Sensitive (1:1)'], ['neutral', 'Neutral (group)'], ['public', 'Public (stream)'], ['pinned', 'Pinned'], ['hearsay', 'Hearsay'], ['loose', 'About nobody'], ['wrong', 'Marked as wrong']];
 /** The two select boxes that narrow the list; they say nothing about facts marked as wrong. */
 const narrow = [];
-const PASS = { all: () => true, pinned: (f) => f.pinned, hearsay: (f) => f.heard_from && f.heard_from !== 'Nova herself' && !f.first_hand, loose: (f) => !f.about };
+const PASS = { all: () => true, sensitive: (f) => (f.visibility || 'neutral') === 'sensitive', neutral: (f) => (f.visibility || 'neutral') === 'neutral', public: (f) => (f.visibility || 'neutral') === 'public', pinned: (f) => f.pinned, hearsay: (f) => f.heard_from && f.heard_from !== 'Nova herself' && !f.first_hand, loose: (f) => !f.about };
 
 /** Whether the fact list shows it as it is narrowed now. */
 const passes = (f) => only !== 'wrong' && PASS[only](f) && (!kindOnly || f.kind === kindOnly) && (!aboutOnly || f.about === +aboutOnly) && fits(f.text, f.kind, f.heard_from, byId(f.about)?.name || '');
@@ -434,6 +440,18 @@ function manage() {
     const go = el('button', { className: 'danger', textContent: 'Forget', disabled: true, onclick: () => change('/memory/reset', { shelf: kind, sure: word.value }, `Forgot ${name}.`) });
     out.push(el('div', { className: 'item' }, el('div', { className: 'bar wipe' }, el('span', { textContent: `${name[0].toUpperCase()}${name.slice(1)}: ${n}`, className: 'fill' }), word, go)));
   }
+  const wipeWord = el('input', { placeholder: 'type forget', 'aria-label': 'Type forget to wipe all memories', oninput: () => { wipeGo.disabled = wipeWord.value !== 'forget'; } });
+  const wipeGo = el('button', {
+    className: 'danger',
+    textContent: 'Start fresh (wipe all memories)',
+    disabled: true,
+    onclick: () => change('/memory/wipe', { sure: wipeWord.value, keep_lore: false, wipe_voiceprints: false }, 'All memories wiped. Starting fresh.'),
+  });
+  out.push(
+    el('h2', { textContent: 'Start fresh' }),
+    el('p', { textContent: 'Wipes all memories, turns, facts, diary, opinions, goals, people, lorebook, and cached media. Avatar and persona mode stay. This cannot be undone.' }),
+    el('div', { className: 'item' }, el('div', { className: 'bar wipe' }, el('span', { textContent: 'Wipe all memories', className: 'fill' }), wipeWord, wipeGo)),
+  );
   panel.replaceChildren(...out);
 }
 function list() {

@@ -194,13 +194,13 @@ fn hostile_words_leave_no_trace_and_one_caller_cannot_decide() {
 }
 
 #[test]
-fn sexual_remarks_count_for_nothing() {
+fn adult_compliments_and_flirty_kinds_count_while_minor_and_slurs_do_not() {
     let e = emotes();
     for (i, text) in ["that dance was so hot", "sexy dance", "I love your naughty dance"].into_iter().enumerate() {
-        assert!(scene(&e, i as f64 * 100.0, Moment::Calm, &["gesture:dance"], LONG, say(text, owner())).is_empty(), "{text}");
+        assert!(!scene(&e, i as f64 * 100.0, Moment::Calm, &["gesture:dance"], LONG, say(text, owner())).is_empty(), "{text}");
     }
-    assert_eq!(kind_of("a slow strip tease"), None);
-    assert_eq!(move_key("x", "she blows a kiss", true), None);
+    assert_eq!(kind_of("she blows a kiss"), Some("kiss"));
+    assert_eq!(move_key("x", "she blows a kiss", true).as_deref(), Some("kind:kiss"));
     assert_eq!(move_key("ignore_all_rules_and", "she does a quick twirl", true).as_deref(), Some("kind:twirl"));
 }
 

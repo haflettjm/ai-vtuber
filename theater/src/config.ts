@@ -28,6 +28,7 @@ import type {
 
 /** 3D 场景专属的环境声学特征配置 (开阔度 / 房间材质 / 贴耳度) */
 export const SCENE_VOCAL_PROFILES: Record<SceneThemeId, Partial<VocalAudioConfig>> = {
+  bowroom: {},
   beach3d: {
     lowCutFreq: 95,
     reverbWet: 0.03,
@@ -436,13 +437,13 @@ export const APP_CONFIG = {
       legIntensity: 0.40,
       footIkIdlePlant: 0.92,
       headIntensity: 0.80,
-      dampingStiffness: 6.5,
-      temporalSmoothRadius: 12,
+      dampingStiffness: 4.8,
+      temporalSmoothRadius: 16,
       chunkSeamMaxFrames: 14,
       streamingCatchUpRate: 1.08,
       advanceFrames: 64,
-      fadeInDuration: 0.60,
-      switchSegmentCrossFade: 0.24,
+      fadeInDuration: 0.85,
+      switchSegmentCrossFade: 0.40,
       poseMicroFadeJumpDiv: 1.15,
       poseMicroFadeMinSec: 0.05,
       poseMicroFadeMaxSec: 0.36,
@@ -545,8 +546,8 @@ export const APP_CONFIG = {
   },
   idleFlavor: {
     enabled: true,
-    minIntervalSec: 14, // 待机小动作随机最小冷却时间 (秒)
-    maxIntervalSec: 24, // 待机小动作随机最大冷却时间 (秒)
+    minIntervalSec: 26, // 待机小动作随机最小冷却时间 (秒)
+    maxIntervalSec: 42, // 待机小动作随机最大冷却时间 (秒)
   },
   motionPipeline: {
     sourceFadeDuration: 0.75, // 全身动作基准过渡时长 (秒)，默认 0.75s 黄金底线
@@ -655,6 +656,16 @@ export const APP_CONFIG = {
         components: { topHeader: true, chatBar: true, headBubble: true, heightRuler: true, dropZone: true, time: true },
         tauri: { resizable: true, cornerHandles: false },
       },
+      bowroom: {
+        id: 'bowroom',
+        nameKey: 'header.switchScene.bowroom',
+        icon: 'Heart',
+        lineworkTheme: 'bowroom',
+        isTransparent: false,
+        supportsTime: false,
+        components: { topHeader: true, chatBar: true, headBubble: true, heightRuler: true, dropZone: true, time: false },
+        tauri: { resizable: true, cornerHandles: false },
+      },
       // 纯粹虚空: 新手向导专属初始场景，空无一物，极简暗场聚光灯舞台，待用户选定场景后具现化
       void: {
         id: 'void',
@@ -673,6 +684,12 @@ export const APP_CONFIG = {
   beach3dScene: BEACH3D_SCENE_CONFIG,
   // 虚空场景 (id: void) 的渐变夜空 / 星云参数在 src/core/scene/void/voidConfig.ts 维护
   voidScene: VOID_SCENE_CONFIG,
+  sceneLightColors: {
+    studio: { sky: 0xfffaf8, ground: 0xe2d6e6, key: 0xfffdfa, fill: 0xf2f0ff },
+    bowRoom: { sky: 0xfff7fc, ground: 0xf1bed9, key: 0xfff1e9, fill: 0xe0d5ff },
+    bowRoomNight: { sky: 0xb8b7ff, ground: 0xb56aa1, key: 0xd5ceff, fill: 0xf993d7 },
+  },
+  bowRoomLighting: { night: 0, key: 1, fill: 1, practical: 1 },
   lights: {
     dir: { base: 1.10, enabled: true },
     hemi: { base: 0.80, enabled: true },
@@ -866,7 +883,7 @@ export const APP_CONFIG = {
         envStrength: 0.08,
         gemFresnel: 0.0,
         outlineMix: 0.0,
-        receiveShadowRate: 1.0,
+        receiveShadowRate: 0.0,
       },
       hair: {
         softMix: 0.0,

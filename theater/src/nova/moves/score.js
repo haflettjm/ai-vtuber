@@ -5,7 +5,7 @@ import { SKELETON } from './vrmaBuilder.js';
 import { FPS } from './timing.js';
 import { centre } from './balance.js';
 
-const BODY = Object.keys(SKELETON).filter(b => !/Index|Middle|Ring|Little/.test(b));
+const BODY = Object.keys(SKELETON).filter(b => !/Thumb|Index|Middle|Ring|Little/.test(b));
 const bend = new Euler();
 
 /** One track as a function of time. Finished moves have a key for every frame, a repeating one only a few. */

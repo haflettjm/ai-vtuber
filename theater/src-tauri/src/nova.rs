@@ -20,6 +20,11 @@ pub fn address(given: Option<String>) -> Result<Url, String> {
     url.join(PAGE).map_err(|e| e.to_string())
 }
 
+/// Uses the companion's validated origin, including its gateway port.
+pub fn studio_address(page: &Url) -> String {
+    format!("{}/studio/", page.origin().ascii_serialization())
+}
+
 pub fn is_up(page: &Url) -> bool {
     let ask = || -> std::io::Result<bool> {
         let at = SocketAddr::from(([127, 0, 0, 1], page.port().unwrap_or(80)));
@@ -54,5 +59,11 @@ mod tests {
         for bad in ["http://example.com:8766", "https://127.0.0.1:8766", "http://127.0.0.1", "http://127.0.0.1.evil.com:8766", "x"] {
             assert!(address(Some(bad.into())).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn studio_reuses_the_companions_origin() {
+        let page = address(Some("http://127.0.0.1:18840".into())).unwrap();
+        assert_eq!(studio_address(&page), "http://127.0.0.1:18840/studio/");
     }
 }

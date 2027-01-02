@@ -328,7 +328,7 @@ impl Session {
                     frames = None;
                     child = None;
                     for final_task in finals.drain(..) { final_task.abort(); }
-                    if uid != 0 {
+                    if seg.speaking() && uid != 0 {
                         bus.publish(Event::new(VOICE_DISCARD, json!({
                             "utterance_id": uid, "reason": "input_mute_changed", "mute_generation": state.generation,
                         })));

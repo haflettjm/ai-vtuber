@@ -4,6 +4,7 @@
 <script>if (new URLSearchParams(location.search).get('embed') === 'studio') document.documentElement.classList.add('studio-embed');</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="/favicon.png">
 <title>Nova Console</title>
 <link rel="stylesheet" href="/nova.css">
 <script src="/feed.js"></script>
@@ -77,6 +78,9 @@ aside>*{flex:none}
 .card label.field{display:grid;gap:4px;font-size:12.5px;color:var(--mute);margin-top:10px}
 label.check{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px}
 .card select{width:100%}
+.flirtiness-range{display:grid;grid-template-columns:minmax(0,1fr) 3ch;align-items:center;gap:10px}
+.flirtiness-range input{width:100%;margin:0;accent-color:var(--accent)}
+.flirtiness-range output{text-align:right;font-variant-numeric:tabular-nums}
 .actions{display:flex;gap:8px;margin-top:10px}
 .actions button{flex:1}
 details summary{cursor:pointer;font-size:13px;font-weight:600;padding:3px 0;border-radius:4px}
@@ -365,6 +369,18 @@ dt{color:var(--mute)}dd{margin:0;font-variant-numeric:tabular-nums;text-align:ri
           <option value="livestream">Livestream</option>
         </select>
       </label>
+    </div>
+    <div class="card">
+      <label class="field" style="margin:0" for="flirtiness">Flirtiness</label>
+      <div class="flirtiness-range">
+        <input id="flirtiness" type="range" min="0" max="100" value="50" aria-describedby="flirtiness-note" disabled>
+        <output id="flirtiness-value" for="flirtiness" aria-hidden="true">50</output>
+      </div>
+      <p class="sub" id="flirtiness-note" role="status">Applies to her next reply.</p>
+      <div id="age-safety-banner" class="actions" style="margin-top:8px;display:none">
+        <span class="sub bad" id="age-safety-label">Under-18 safe mode active</span>
+        <button id="age-safety-reset" type="button" class="quiet">Reset 18+ mode</button>
+      </div>
     </div>
     <div class="card">
       <div class="card-head"><h2>Recognize your voice</h2></div>
@@ -1270,29 +1286,67 @@ async function useVoice(p){
 }
 loadVoices();
 
-// ---- Brain ----
-let brainNow=null;
+// ---- Brain (separate Speaker, Thinker, and Vision selectors) ----
+let brainRoles={speaker:null,thinker:null,vision:null};
+let brainChoices=[];
+const BRAIN_ROLES=[
+  {key:'speaker',label:'Speaker (Voice and Script)'},
+  {key:'thinker',label:'Thinker (Long-Term Brain)'},
+  {key:'vision',label:'Vision (Eyes)',visionOnly:true},
+];
 async function loadBrains(){
   try{
     const r=await fetch('/brains');if(!r.ok)return;
-    const data=await r.json(),choices=data.choices||[],list=$('brain-list');brainNow=data.brain;
+    const data=await r.json(),choices=data.choices||[],list=$('brain-list');
+    brainChoices=choices;
+    brainRoles={
+      speaker:data.speaker||data.brain||null,
+      thinker:data.thinker||data.brain||null,
+      vision:data.vision||data.brain||null,
+    };
     $('brain-card').hidden=choices.length<2;list.textContent='';
-    for(const c of choices){
-      const row=make('div','voice'),choice=make('label'),radio=make('input'),name=make('span','',c.label);
-      radio.type='radio';radio.name='brain';radio.value=c.key;radio.checked=c.key===brainNow;
-      if(str(c.note))name.append(make('small','',c.note));
-      radio.addEventListener('change',()=>useBrain(c));choice.append(radio,name);row.append(choice);list.append(row);
+    for(const role of BRAIN_ROLES){
+      const opts=role.visionOnly?choices.filter(c=>c.vision):choices;
+      if(!opts.length)continue;
+      const wrap=make('div','voice'),field=make('label','field'),sel=make('select'),hint=make('small');
+      field.style.margin='0';field.style.width='100%';
+      sel.id='brain-select-'+role.key;
+      sel.dataset.role=role.key;
+      for(const c of opts){
+        const o=make('option','',c.label);
+        o.value=c.key;
+        sel.append(o);
+      }
+      const cur=brainRoles[role.key];
+      if(cur&&opts.some(c=>c.key===cur))sel.value=cur;
+      const active=opts.find(c=>c.key===sel.value);
+      set(hint,str(active?.note));
+      sel.addEventListener('change',()=>{
+        const picked=opts.find(c=>c.key===sel.value);
+        if(picked)useBrainRole(role,picked,sel,hint);
+      });
+      field.append(document.createTextNode(role.label),sel,hint);
+      wrap.append(field);
+      list.append(wrap);
     }
   }catch(_){} // Asked again when Nova is back.
 }
-async function useBrain(c){
-  const all=[...document.getElementsByName('brain')],note=$('brain-note');note.classList.remove('bad');
+async function useBrainRole(role,c,sel,hint){
+  const all=[...$('brain-list').querySelectorAll('select')],note=$('brain-note');note.classList.remove('bad');
   for(const el of all)el.disabled=true;
-  set(note,'Checking '+c.label);
-  const r=await post('/brain',{brain:c.key});note.classList.toggle('bad',!r.ok);
-  if(r.ok){brainNow=c.key;refreshStatus();}
-  for(const el of all){el.disabled=false;el.checked=el.value===brainNow;}
-  set(note,r.ok?'Nova now uses '+c.label+'.':'Her brain did not change. '+sentence(r.error));
+  set(note,'Checking '+c.label+' for '+role.key);
+  const r=await post('/brain',{role:role.key,brain:c.key});note.classList.toggle('bad',!r.ok);
+  if(r.ok){
+    brainRoles[role.key]=c.key;
+    set(hint,str(c.note));
+    refreshStatus();
+  }else{
+    sel.value=brainRoles[role.key]||'';
+    const prev=brainChoices.find(x=>x.key===sel.value);
+    set(hint,str(prev?.note));
+  }
+  for(const el of all)el.disabled=false;
+  set(note,r.ok?role.label+' now uses '+c.label+'.':'Could not change '+role.key+'. '+sentence(r.error));
 }
 loadBrains();
 
@@ -1309,6 +1363,68 @@ loadSituation();
 $('situation-select').addEventListener('change',async ev=>{
   const r=await post('/situation',{mode:ev.target.value});
   if(r.ok)showSituation(r.data);else{ev.target.value=situation;trouble='Could not change the conversation type. '+sentence(r.error);showNotices();}
+});
+const flirtinessSlider=$('flirtiness'),flirtinessNote=$('flirtiness-note');
+let savedFlirtiness=null,loadingFlirtiness=false,savingFlirtiness=false;
+function showFlirtiness(level){
+  savedFlirtiness=level;
+  flirtinessSlider.value=level;
+  set($('flirtiness-value'),String(level));
+}
+const validFlirtiness=level=>Number.isInteger(level)&&level>=0&&level<=100;
+async function loadFlirtiness(){
+  if(loadingFlirtiness||savingFlirtiness)return;
+  loadingFlirtiness=true;flirtinessSlider.disabled=true;
+  try{
+    const r=await fetch('/flirtiness');
+    if(!r.ok)throw new Error('The setting is unavailable');
+    const {level}=await r.json();
+    if(!validFlirtiness(level))throw new Error('Nova did not return a valid setting');
+    showFlirtiness(level);
+    flirtinessSlider.disabled=false;
+    flirtinessNote.classList.remove('bad');
+    set(flirtinessNote,'Applies to her next reply.');
+  }catch(_){
+    flirtinessNote.classList.add('bad');
+    set(flirtinessNote,'Could not read the flirtiness setting.');
+  }finally{loadingFlirtiness=false;}
+}
+loadFlirtiness();
+async function loadAgeSafety(){
+  const banner=$('age-safety-banner');if(!banner)return;
+  try{
+    const r=await fetch('/safety/age');if(!r.ok)return;
+    const d=await r.json();
+    banner.style.display=d.room_active?'flex':'none';
+    if(d.room_active){
+      const mins=Math.max(1,Math.round((d.room_remaining_s||0)/60));
+      set($('age-safety-label'),`Under-18 safe mode active (${mins} min left)`);
+    }
+  }catch{}
+}
+$('age-safety-reset')?.addEventListener('click',()=>once($('age-safety-reset'),async()=>{
+  const r=await post('/safety/age/clear',{});
+  if(r.ok){$('age-safety-banner').style.display='none';}
+}));
+loadAgeSafety();
+setInterval(loadAgeSafety,15000);
+flirtinessSlider.addEventListener('input',()=>set($('flirtiness-value'),flirtinessSlider.value));
+flirtinessSlider.addEventListener('change',async()=>{
+  const level=flirtinessSlider.valueAsNumber;
+  if(savingFlirtiness||loadingFlirtiness||savedFlirtiness===null||level===savedFlirtiness)return;
+  savingFlirtiness=true;flirtinessSlider.disabled=true;
+  flirtinessNote.classList.remove('bad');
+  set(flirtinessNote,'Saving...');
+  const r=await post('/flirtiness',{level});
+  if(r.ok&&validFlirtiness(r.data?.level)){
+    showFlirtiness(r.data.level);
+    set(flirtinessNote,'Applies to her next reply.');
+  }else{
+    showFlirtiness(savedFlirtiness);
+    flirtinessNote.classList.add('bad');
+    set(flirtinessNote,'Could not save. '+sentence(r.error||'Nova did not return the saved level'));
+  }
+  flirtinessSlider.disabled=false;savingFlirtiness=false;
 });
 $('enroll-btn').addEventListener('click',()=>once($('enroll-btn'),async()=>{
   const r=await post('/speakers/enroll',{name:'Host',role:'owner'});
@@ -1338,7 +1454,7 @@ function onMeter(m){
 let lostOnce=false;
 function connect(){
   const es=new EventSource('/events');
-  es.onopen=()=>{rig.reset();link='up';ended=false;setThinking(false);setLive('');setActivity('Idle');refreshCalls();refreshMutes();refreshStatus();loadSituation();if(lostOnce)retryStage();lostOnce=false;if(voicesFailed)loadVoices();loadBrains();showRoute();liveSession='';past?.sync().then(loadOlder);};
+  es.onopen=()=>{rig.reset();link='up';ended=false;setThinking(false);setLive('');setActivity('Idle');refreshCalls();refreshMutes();refreshStatus();loadSituation();if(lostOnce){retryStage();loadFlirtiness();loadAgeSafety();}lostOnce=false;if(voicesFailed)loadVoices();loadBrains();showRoute();liveSession='';past?.sync().then(loadOlder);};
   es.onerror=()=>{
     rig.reset('Disconnected');link='down';lostOnce=true;setThinking(false);setLive('');showRoute();
     if(es.readyState===2)setTimeout(connect,3000); // The browser gave up, so start again.

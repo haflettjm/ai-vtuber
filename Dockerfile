@@ -42,7 +42,7 @@ COPY persona ./persona
 COPY skills ./skills
 COPY licenses /app/licenses
 COPY assets/animations ./assets/animations
-RUN --mount=type=bind,target=/ctx if [ -d /ctx/stage ]; then cp -a /ctx/stage ./stage; fi
+COPY stage ./stage
 COPY scripts/mumble/nova_mumble.py scripts/mumble/nova_video.py ./scripts/mumble/
 COPY scripts/discord/package.json scripts/discord/nova-discord.mjs scripts/discord/audio.mjs scripts/discord/routes.mjs ./scripts/discord/
 COPY --from=discord-deps /discord/node_modules ./scripts/discord/node_modules

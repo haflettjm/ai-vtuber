@@ -2,6 +2,8 @@
 
 Run `cargo run --release --locked --bin listen -- --no-window` from the repository root with your usual audio and brain settings. Open [Avatar studio](http://127.0.0.1:8765/avatar) or use **Open her stage** in the console. No CDN, Node server, or VR app is needed. For a silent smoke test without models for ASR or an API key, run `cargo run --release --locked --example avatar_preview` and open the URL it prints. It cycles synthetic vowels, not audio.
 
+With the 3D stage built, select **Bow Room** in the scene picker for the sculpted red bow and two modeled Hello Kitty props. Use **Far** to see the full set. In the **Stage** tab, **Day to night** blends the room into its night palette. **Key light** and **Fill light** adjust the studio lighting, and **Set lights** dims the illuminated props and their spill. Nova remembers these settings for Bow Room.
+
 ## OBS
 
 Add a Browser Source at 1920 x 1080, 60 FPS. Use `http://127.0.0.1:8765/avatar?transparent=1&cam=half`. `cam=bust` (default), `half`, and `full` are fixed framings. `hud=0` also enables transparent capture. Enable hardware acceleration in the browser source. The stage caps rendering at 60 FPS and pixel ratio at 1.5, with no shadow maps or postprocessing. Each open tab or OBS source renders independently.

@@ -129,6 +129,20 @@ fn open_menu(window: WebviewWindow, pet: Shared) -> Result<(), String> {
     window.popup_menu(&pet.menu).map_err(|e| e.to_string())
 }
 
+async fn launch_studio(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        gtk::gio::AppInfo::launch_default_for_uri(&url, None::<&gtk::gio::AppLaunchContext>)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_studio(pet: Shared<'_>) -> Result<(), String> {
+    launch_studio(nova::studio_address(&pet.page)).await
+}
+
 /// Shows the waiting page until Nova answers, then her stage.
 fn load(app: &AppHandle) {
     let pet = app.state::<Pet>();
@@ -179,6 +193,23 @@ fn choose(app: &AppHandle, id: &str) {
             show(&window);
             let _ = window.set_focus();
             let _ = window.eval("window.dispatchEvent(new Event('nova-talk'))");
+        }
+        "studio" => {
+            let url = nova::studio_address(&pet.page);
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = launch_studio(url).await {
+                    let _ = window.run_on_main_thread(move || {
+                        let dialog = gtk::MessageDialog::builder()
+                            .text("Could not open Nova Studio")
+                            .secondary_text(error)
+                            .message_type(gtk::MessageType::Error)
+                            .buttons(gtk::ButtonsType::Close)
+                            .build();
+                        dialog.connect_response(|dialog, _| dialog.close());
+                        dialog.show();
+                    });
+                }
+            });
         }
         "on_top" => {
             let on = pet.on_top.is_checked().unwrap_or(true);
@@ -266,7 +297,7 @@ fn setup(app: &mut tauri::App, page: Url) -> Result<(), Box<dyn std::error::Erro
     let ghost = CheckMenuItem::with_id(app, "ghost", "Clicks pass through her", true, false, None::<&str>)?;
     let line = || PredefinedMenuItem::separator(app);
     let menu = Menu::with_items(app, &[
-        &item("talk", "Talk to Nova")?, &item("show", "Show or hide")?, &line()?,
+        &item("studio", "Open Studio")?, &item("talk", "Talk to Nova")?, &item("show", "Show or hide")?, &line()?,
         &on_top, &ghost, &item("reset", "Reset size and place")?, &item("reload", "Reload")?, &line()?,
         &item("quit", "Quit")?,
     ])?;
@@ -284,6 +315,7 @@ fn setup(app: &mut tauri::App, page: Url) -> Result<(), Box<dyn std::error::Erro
         "allow-update-alpha-bitmask",
         "allow-clamp-window-to-monitor",
         "allow-open-menu",
+        "allow-open-studio",
     ] {
         grant = grant.permission(allowed);
     }
@@ -350,6 +382,10 @@ fn main() {
     }
     // Nova's page is isolated, so it may share memory between threads. WebKitGTK keeps this off by default.
     std::env::set_var("JSC_useSharedArrayBuffer", "1");
+    // Avoid WebKitGTK Wayland DMA-BUF WebGL tile corruption on AMD Radeon GPUs.
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -359,7 +395,7 @@ fn main() {
         }))
         .invoke_handler(tauri::generate_handler![
             set_passthrough_enabled, set_is_interacting, set_dom_blocks_passthrough, update_interactive_rects,
-            update_alpha_bitmask, clamp_window_to_monitor, open_menu
+            update_alpha_bitmask, clamp_window_to_monitor, open_menu, open_studio
         ])
         .setup(move |app| setup(app, page))
         .build(tauri::generate_context!())

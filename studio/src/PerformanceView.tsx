@@ -38,6 +38,7 @@ type Props = {
 const eventNames: Record<string, string> = {
   perf: 'Voice detection', final_text: 'Transcription', operator_decision: 'Turn decision',
   reply: 'Reply', speech_end: 'Voice playback', avatar_telemetry: 'Avatar',
+  avatar_state: 'Avatar action', body_move: 'Custom move',
   turn_cancel: 'Reply stopped', error: 'Problem', llm_error: 'Model error',
 };
 const labels: Record<string, [string, string]> = {
@@ -53,8 +54,9 @@ const labels: Record<string, [string, string]> = {
   snap_count: ['Snaps', ''], min_hand_mouth_cm: ['Hand to mouth distance', ' cm'],
   face_occluded_frames: ['Face covered', ' frames'], jaw_open_max: ['Jaw opening', ''],
   visemes_dropped_stale: ['Stale visemes', ''], visemes_dropped_not_speaking: ['Visemes outside speech', ''],
+  thought_of_s: ['Lead time', ' s'],
 };
-const avatarSummary = new Set(['fps', 'dt_avg_ms', 'dt_max_ms', 'hitches', 'visemes_ok']);
+const avatarSummary = new Set(['fps', 'dt_avg_ms', 'dt_max_ms', 'hitches', 'visemes_ok', 'arms_span_deg', 'fingers_span_deg', 'hips_legs_span_deg']);
 const filters: [EventFilter, string][] = [['all', 'All'], ['avatar', 'Avatar'], ['voice', 'Voice & system']];
 const localTime = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
 
@@ -110,8 +112,9 @@ export function PerformanceView({ entries, tab, onTabChange, filter, onFilterCha
     if (!w || !w.count || w.p50 == null) return '--';
     return `${Math.round(w.p50)} / ${Math.round(w.p95 ?? w.p50)} / ${Math.round(w.p99 ?? w.p95 ?? w.p50)} ms`;
   };
+  const isAvatar = (t: string) => t === 'avatar_telemetry' || t === 'avatar_state' || t === 'body_move';
   const shown = tab === 'events' ? entries.filter(entry => filter === 'all'
-    || (filter === 'avatar' ? entry.eventType === 'avatar_telemetry' : entry.eventType !== 'avatar_telemetry')) : [];
+    || (filter === 'avatar' ? isAvatar(entry.eventType) : !isAvatar(entry.eventType))) : [];
 
   return <section className="view-panel performance-panel perf-panel" aria-label="Performance details">
     <div className="performance-toolbar">
@@ -131,7 +134,11 @@ export function PerformanceView({ entries, tab, onTabChange, filter, onFilterCha
       <div><dt>Speaker LLM</dt><dd>{fmt(snap.histograms.speaker_total_ms)}</dd></div>
       <div><dt>TTS first audio</dt><dd>{fmt(snap.histograms.tts_ttfa_ms)}</dd></div>
       <div><dt>Operator</dt><dd>{fmt(snap.histograms.operator_ms)}</dd></div>
+      <div><dt>Jev API</dt><dd>{fmt(snap.histograms.jev_ms)}</dd></div>
+      <div><dt>Jev ok / timeout</dt><dd>{snap.counters['operator.jev_ok'] ?? 0} / {snap.counters['operator.jev_timeout'] ?? 0}</dd></div>
       <div><dt>Memory</dt><dd>{fmt(snap.histograms.memory_retrieve_ms)}</dd></div>
+      <div><dt>RAG retrieve</dt><dd>{fmt(snap.histograms['brain.rag_retrieve_ms'])}</dd></div>
+      <div><dt>RAG docs / hits</dt><dd>{snap.counters['rag.docs_ingested'] ?? 0} / {snap.counters['rag.hits'] ?? 0}</dd></div>
       <div><dt>Pi harness</dt><dd>{fmt(snap.histograms.pi_run_ms)}</dd></div>
       <div><dt>Bus rate</dt><dd>{snap.bus_events_per_s.toFixed(1)}/s</dd></div>
       <div><dt>Bus lagged</dt><dd>{snap.counters.bus_lagged_total ?? 0}</dd></div>

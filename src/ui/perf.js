@@ -248,8 +248,15 @@ function drawUsage() {
   const parts = [];
   if (t.calls || money) parts.push(el('div', { className: 'tiles' },
     useTile('Tokens in', num(t.input), ''), useTile('From cache', num(t.cached), t.cache_hit_pct == null ? '' : pct(t.cache_hit_pct) + ' of tokens in'), useTile('Tokens out', num(t.output), ''),
-    useTile('Cost reported', usd(t.cost_usd), t.estimate_usd == null ? '' : usd(t.estimate_usd) + ' at list price'),
+    useTile(t.cost_usd != null ? 'Cost reported' : 'Estimated cost', usd(t.cost_usd ?? t.estimate_usd), t.cost_usd != null && t.estimate_usd != null ? usd(t.estimate_usd) + ' at list price' : ''),
     ...(money ? [useTile('Left on the account', usd(money.remaining_usd), money.at ? 'at ' + new Date(money.at * 1000).toLocaleTimeString() : money.error || '')] : [])));
+  if (u.jev && u.jev.calls) parts.push(
+    el('h3', { textContent: 'TypeSafe Jev (Turn & overlap decisions)' }),
+    el('div', { className: 'tiles' },
+      useTile('Jev decisions', num(u.jev.calls), [u.jev.failed && plural(u.jev.failed, 'failed', 'failed'), u.jev.cancelled && plural(u.jev.cancelled, 'timed out', 'timed out')].filter(Boolean).join(', ')),
+      useTile('Jev tokens in', num(u.jev.input_tokens), u.jev.avg_input_tokens == null ? '' : Math.round(u.jev.avg_input_tokens) + ' avg/call'),
+      useTile('Jev cost ($0.042/M)', usd(u.jev.effective_cost_usd), 'output free'),
+      useTile('Per 1k decisions', usd(u.jev.cost_per_1k_calls_usd), '')));
   if (t.calls) parts.push(
     el('h3', { textContent: 'By model' }), useTable('Token use by model', ['Model', ...heads],
       [...u.models.map(r => useRow(r.model, r.host, r)), ...(u.models.length > 1 ? [useRow('All models', '', t, true)] : [])]),

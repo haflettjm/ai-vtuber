@@ -10,7 +10,7 @@ import { SKELETON } from './vrmaBuilder.js';
 type Keys = { t: number; r: number[] }[];
 type Move = { duration: number; tracks: Record<string, Keys>; hips: { t: number; p: number[] }[] };
 type Body = Record<string, Vector3> & { turn: Record<string, Quaternion> };
-const BODY = Object.keys(SKELETON).filter(b => !/Index|Middle|Ring|Little/.test(b));
+const BODY = Object.keys(SKELETON).filter(b => !/Thumb|Index|Middle|Ring|Little/.test(b));
 const q = (r: number[]) => new Quaternion().setFromEuler(new Euler(...(r.map(MathUtils.degToRad) as [number, number, number]), 'XYZ'));
 /** Where her bones are in frame f. */
 function body(m: Move, f: number) {
@@ -165,4 +165,50 @@ describe('natural motion from key poses', () => {
 it('wags a finger', () => {
   const x = all(make(4, { t: 1, rh: 'wag' }, { t: 3, hd: [0, 0, 5] })).slice(80, 150).map(b => b.rightHand.x);
   expect(Math.max(...x) - Math.min(...x)).toBeGreaterThan(.05);
+});
+
+it('animates all 6 thumb joints, finger splay, and wrist/finger action life', () => {
+  const m = make(4.5, { t: .8, lf: 'peace', rf: 'fist', rh: 'wave' }, { t: 2.2, lh: 'hair', lf: 'pinch', rf: 'thumbsup' }, { t: 3.4, lf: 'relaxed', rf: 'relaxed' });
+  for (const bone of ['leftThumbMetacarpal', 'leftThumbProximal', 'leftThumbDistal', 'rightThumbMetacarpal', 'rightThumbProximal', 'rightThumbDistal']) {
+    expect(m.tracks[bone]?.length).toBeGreaterThan(10);
+    expect(m.tracks[bone].every(k => k.r.every(Number.isFinite))).toBe(true);
+  }
+  const peaceAt = (track: Keys, t: number) => track.filter(k => k.t <= t).at(-1)!.r;
+  // Peace spreads index and middle knuckles apart (opposite Y splay).
+  expect(peaceAt(m.tracks.leftIndexProximal, 1.0)[1]).toBeGreaterThan(4);
+  expect(peaceAt(m.tracks.leftMiddleProximal, 1.0)[1]).toBeLessThan(-4);
+  // Fist opposes thumb across the palm.
+  expect(Math.abs(peaceAt(m.tracks.rightThumbProximal, 1.0)[1])).toBeGreaterThan(15);
+  // Hair twirl moves wrist tilt (Y) dynamically.
+  const hairWristY = m.tracks.leftHand.filter(k => k.t > 2.2 && k.t < 3.2).map(k => k.r[1]);
+  expect(Math.max(...hairWristY) - Math.min(...hairWristY)).toBeGreaterThan(5);
+});
+
+it('moves hips in 3D contrapposto without losing balance', () => {
+  const m = make(4.5, { t: 1, hp: [8, -6, -7], to: [12, 8, -5] }, { t: 2.5, hp: [-8, -4, 6], to: [-6, -8, 6] });
+  const list = all(m);
+  for (const b of list) expect(falling(b)).toBeLessThan(.004);
+  const pelvisEuler = (f: number) => new Euler().setFromQuaternion(list[f].turn.hips, 'YXZ');
+  const xs = list.map((_, f) => pelvisEuler(f).x);
+  const ys = list.map((_, f) => pelvisEuler(f).y);
+  const zs = list.map((_, f) => pelvisEuler(f).z);
+  expect(Math.max(...xs) - Math.min(...xs)).toBeGreaterThan(.06);
+  expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(.06);
+  expect(Math.max(...zs) - Math.min(...zs)).toBeGreaterThan(.15);
+});
+
+it('keeps balance across wide, heel, curtsy, and kick leg stances', () => {
+  const poses = [
+    { t: .9, ll: 'wide', rl: 'wide', lh: 'waist', rh: 'out' },
+    { t: 2.0, ll: 'flat', rl: 'heel', hp: [6, 0, 0] },
+    { t: 3.1, ll: 'flat', rl: 'curtsy', hp: [6, -6, 0] },
+    { t: 4.2, ll: 'flat', rl: 'kick', hp: [6, 0, 0] },
+  ];
+  const m = animate({ duration: 5.2, tempo: 'easy', poses }) as Move;
+  const list = all(m);
+  for (const b of list) expect(falling(b)).toBeLessThan(.004);
+  // Final frame settles back at rest.
+  const last = list.at(-1)!;
+  expect(Math.abs(last.leftFoot.x - list[0].leftFoot.x)).toBeLessThan(.02);
+  expect(Math.abs(last.rightFoot.x - list[0].rightFoot.x)).toBeLessThan(.02);
 });

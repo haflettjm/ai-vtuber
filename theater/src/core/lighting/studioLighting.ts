@@ -1,6 +1,8 @@
 import * as THREE from 'three';
-import { APP_CONFIG, type LightConfig, type LineworkTheme } from '@/config';
+import { APP_CONFIG, type BowRoomLighting, type LightConfig, type LineworkTheme } from '@/config';
 import type { EnvironmentLightState } from '@/core/scene/environmentTime';
+
+const studioColors = APP_CONFIG.sceneLightColors.studio;
 
 /**
  * StudioLighting — 3 盏灯 (key + fill + ambient,Unity / Three.js 标准配置)。
@@ -15,13 +17,15 @@ import type { EnvironmentLightState } from '@/core/scene/environmentTime';
  * 场景退场时 clearEnvironmentLight 恢复默认。
  */
 export class StudioLighting {
-  public hemiLight = new THREE.HemisphereLight(0xfffaf8, 0xe2d6e6, 0.85);
-  public dirLight = new THREE.DirectionalLight(0xfffdfa, 0.90);
-  public fillLight = new THREE.DirectionalLight(0xf2f0ff, 0.65);
+  public hemiLight = new THREE.HemisphereLight(studioColors.sky, studioColors.ground, 0.85);
+  public dirLight = new THREE.DirectionalLight(studioColors.key, 0.90);
+  public fillLight = new THREE.DirectionalLight(studioColors.fill, 0.65);
 
   /** 场景接管灯光时的状态 (null = 使用默认灯色)。 */
   private envOverride: EnvironmentLightState | null = null;
   private theme: LineworkTheme = 'light';
+  private bowRoomLighting: BowRoomLighting = APP_CONFIG.bowRoomLighting;
+  private readonly nightColor = new THREE.Color();
 
   /** 主光目标点 (角色胸口高度)。 */
   private static readonly KEY_TARGET = new THREE.Vector3(0, 1.0, 0);
@@ -56,8 +60,8 @@ export class StudioLighting {
     this.dirLight.castShadow = true;
     this.dirLight.shadow.mapSize.width = 1024;
     this.dirLight.shadow.mapSize.height = 1024;
-    this.dirLight.shadow.bias = 0.00002;
-    this.dirLight.shadow.normalBias = 0.035;
+    this.dirLight.shadow.bias = -0.0005;
+    this.dirLight.shadow.normalBias = 0.02;
     this.dirLight.shadow.radius = 2.0;
     // 对称标准正交视锥：保持 6m×6m ([-3.0, 3.0])，完全保证人物与全身地面头影完整投影，绝不发生偏移与裁切
     // 6m 见方: 黄昏低角度下 1.6m 的角色会拉出 5m 以上的长影, 3m 的视锥会把影子从中间直角切断
@@ -87,12 +91,16 @@ export class StudioLighting {
   updateAll(): void {
     const m = this.channels.globalMult;
     const o = this.envOverride;
-    this.dirLight.intensity = this.channels.dir.enabled ? this.channels.dir.base * m * (o?.keyScale ?? 1) : 0;
-    this.hemiLight.intensity = this.channels.hemi.enabled ? this.channels.hemi.base * m * (o?.hemiScale ?? 1) : 0;
+    const bow = this.theme === 'bowroom' ? this.bowRoomLighting : null;
+    const keyScale = bow ? bow.key * (1 - 0.57 * bow.night) : (o?.keyScale ?? 1);
+    const hemiScale = bow ? 1 - 0.72 * bow.night : (o?.hemiScale ?? 1);
+    this.dirLight.intensity = this.channels.dir.enabled ? this.channels.dir.base * m * keyScale : 0;
+    this.hemiLight.intensity = this.channels.hemi.enabled ? this.channels.hemi.base * m * hemiScale : 0;
     // A little extra side fill separates dark fabric from the dark stage without
     // changing the saved lighting controls or lifting the face's key light.
     const darkStageFill = !o && this.theme === 'dark' ? 1.15 : 1;
-    this.fillLight.intensity = this.channels.fill.enabled ? this.channels.fill.base * m * (o?.fillScale ?? darkStageFill) : 0;
+    const fillScale = bow ? bow.fill * (1 - 0.40 * bow.night) : (o?.fillScale ?? darkStageFill);
+    this.fillLight.intensity = this.channels.fill.enabled ? this.channels.fill.base * m * fillScale : 0;
   }
 
   /**
@@ -124,15 +132,26 @@ export class StudioLighting {
   }
 
   /**
-   * 切场景时重置灯色 (统一所有场景包含 void 虚空使用同一套明亮通透的灯色，避免角色暗部发灰)。
+   * Reset the studio light colors when switching scenes.
    */
   applyTheme(theme: LineworkTheme): void {
     this.theme = theme;
-    this.hemiLight.color.setHex(0xfffaf8);
-    this.hemiLight.groundColor.setHex(0xe2d6e6);
-    this.dirLight.color.setHex(0xfffdfa);
-    this.fillLight.color.setHex(0xf2f0ff);
+    const palette = theme === 'bowroom' ? APP_CONFIG.sceneLightColors.bowRoom : studioColors;
+    const night = theme === 'bowroom' ? this.bowRoomLighting.night : 0;
+    const tint = (color: THREE.Color, channel: keyof typeof palette) => {
+      color.setHex(palette[channel]);
+      if (night > 0) color.lerp(this.nightColor.setHex(APP_CONFIG.sceneLightColors.bowRoomNight[channel]), night);
+    };
+    tint(this.hemiLight.color, 'sky');
+    tint(this.hemiLight.groundColor, 'ground');
+    tint(this.dirLight.color, 'key');
+    tint(this.fillLight.color, 'fill');
     this.updateAll();
+  }
+
+  setBowRoomLighting(settings: BowRoomLighting): void {
+    this.bowRoomLighting = settings;
+    if (this.theme === 'bowroom') this.applyTheme('bowroom');
   }
 
   setLight(key: string, enabled: boolean, value: number): void {

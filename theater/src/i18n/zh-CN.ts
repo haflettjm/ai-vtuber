@@ -66,6 +66,7 @@ export const zhCN = {
       dark: '极夜线稿',
       transparent: '透明背景',
       beach3d: '阳光海滩',
+      bowroom: '蝴蝶结房间',
       void: '纯粹虚空',
     },
     switchOutfit: {

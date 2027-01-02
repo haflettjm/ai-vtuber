@@ -34,6 +34,10 @@ pub enum StreamEvent {
         #[serde(default = "default_platform")]
         platform: String,
         text: String,
+        #[serde(default)]
+        emotes: Vec<crate::memory::VisualMediaTag>,
+        #[serde(default)]
+        gif: Option<crate::memory::VisualMediaTag>,
     },
     Gift {
         author: String,
@@ -326,24 +330,49 @@ impl BattleTracker {
     /// Apply a normalized stream event, publishing bus notifications and returning an optional
     /// prioritized stimulus for `Brain`'s `StimulusQueue`.
     pub fn apply_event(&self, ev: StreamEvent, bus: &Bus) -> Option<Stimulus> {
+        self.apply_event_with_rag(ev, bus).0
+    }
+
+    /// Apply a stream event and also emit progressive RAG documents (PK battle recaps,
+    /// stream highlights, and per-viewer chat profiles).
+    pub fn apply_event_with_rag(&self, ev: StreamEvent, bus: &Bus) -> (Option<Stimulus>, Vec<crate::memory::RagDocInput>) {
         let now = Instant::now();
+        let unix_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let mut s = self.inner.lock().unwrap();
         s.prune_powerups(now);
+        let mut rag_docs: Vec<crate::memory::RagDocInput> = Vec::new();
 
         let (bus_kind, bus_data, stim) = match ev {
-            StreamEvent::Chat { author, platform, text } => {
+            StreamEvent::Chat { author, platform, text, .. } => {
                 telemetry::inc("stream.chat_event", 1);
                 let safe_author = sanitize(&author, 40, "viewer");
                 let safe_plat = sanitize(&platform, 20, "tiktok");
+                if text.split_whitespace().count() >= 4 && !text.trim_start().starts_with('!') {
+                    let preview: String = text.trim().chars().take(240).collect();
+                    rag_docs.push(crate::memory::RagDocInput {
+                        doc_key: format!("viewer:{}:{}", safe_plat.to_ascii_lowercase(), safe_author.to_ascii_lowercase()),
+                        source: "viewer_profile".into(),
+                        title: format!("Viewer {safe_author} ({safe_plat})"),
+                        text: format!("Said in chat: {preview}"),
+                        keywords: format!("{safe_author} {safe_plat}"),
+                        importance: 5,
+                        append: true,
+                        ..Default::default()
+                    });
+                }
                 bus.publish(Event::new(
                     crate::events::CHAT_MESSAGE,
                     json!({ "author": safe_author, "platform": safe_plat, "text": text }),
                 ));
-                return None;
+                return (None, rag_docs);
             }
             StreamEvent::Gift { author, platform, gift_name, diamonds, repeat_count, combo_done } => {
                 telemetry::inc("stream.gifts", 1);
                 let safe_author = sanitize(&author, 40, "viewer");
+                let safe_plat = sanitize(&platform, 20, "tiktok");
                 let safe_gift = sanitize(&gift_name, 40, "gift");
                 let raw_points = diamonds.saturating_mul(repeat_count.max(1) as u64);
                 let mult = if matches!(s.phase, BattlePhase::Active | BattlePhase::FinalSnipe) {
@@ -356,6 +385,27 @@ impl BattleTracker {
                     s.our_score = s.our_score.saturating_add(credited);
                 }
                 *s.gifters.entry(safe_author.clone()).or_insert(0) += credited;
+                if raw_points >= WHALE_GIFT_DIAMONDS {
+                    rag_docs.push(crate::memory::RagDocInput {
+                        doc_key: format!("highlight:gift:{unix_ts}:{}", safe_author.to_ascii_lowercase()),
+                        source: "stream_highlight".into(),
+                        title: format!("Whale gift from {safe_author} ({safe_plat})"),
+                        text: format!("{safe_author} dropped {repeat_count}x {safe_gift} worth {credited} pts on {safe_plat}."),
+                        keywords: format!("{safe_author} {safe_gift} {safe_plat} whale gift"),
+                        importance: 8,
+                        ..Default::default()
+                    });
+                    rag_docs.push(crate::memory::RagDocInput {
+                        doc_key: format!("viewer:{}:{}", safe_plat.to_ascii_lowercase(), safe_author.to_ascii_lowercase()),
+                        source: "viewer_profile".into(),
+                        title: format!("Viewer {safe_author} ({safe_plat})"),
+                        text: format!("Sent whale gift: {repeat_count}x {safe_gift} ({credited} pts)."),
+                        keywords: format!("{safe_author} {safe_plat} gifter"),
+                        importance: 7,
+                        append: true,
+                        ..Default::default()
+                    });
+                }
                 let stim = if raw_points >= WHALE_GIFT_DIAMONDS {
                     Some(s.make_stim(
                         Priority::Critical,
@@ -389,6 +439,28 @@ impl BattleTracker {
             StreamEvent::Raid { author, platform, viewers } => {
                 telemetry::inc("stream.raids", 1);
                 let safe_author = sanitize(&author, 40, "creator");
+                let safe_plat = sanitize(&platform, 20, "twitch");
+                if viewers >= 5 {
+                    rag_docs.push(crate::memory::RagDocInput {
+                        doc_key: format!("highlight:raid:{unix_ts}:{}", safe_author.to_ascii_lowercase()),
+                        source: "stream_highlight".into(),
+                        title: format!("Raid from {safe_author} ({viewers} viewers)"),
+                        text: format!("{safe_author} raided the stream on {safe_plat} with {viewers} viewers."),
+                        keywords: format!("{safe_author} raid {safe_plat}"),
+                        importance: 8,
+                        ..Default::default()
+                    });
+                    rag_docs.push(crate::memory::RagDocInput {
+                        doc_key: format!("viewer:{}:{}", safe_plat.to_ascii_lowercase(), safe_author.to_ascii_lowercase()),
+                        source: "viewer_profile".into(),
+                        title: format!("Viewer {safe_author} ({safe_plat})"),
+                        text: format!("Raided in with {viewers} viewers."),
+                        keywords: format!("{safe_author} {safe_plat} raider"),
+                        importance: 7,
+                        append: true,
+                        ..Default::default()
+                    });
+                }
                 let prio = if viewers >= 10 { Priority::Critical } else { Priority::External };
                 let stim = Some(s.make_stim(
                     prio,
@@ -403,6 +475,36 @@ impl BattleTracker {
             StreamEvent::Sub { author, platform, tier, months, gifted } => {
                 telemetry::inc("stream.subs", 1);
                 let safe_author = sanitize(&author, 40, "viewer");
+                let safe_plat = sanitize(&platform, 20, "twitch");
+                if gifted >= 5 || months >= 3 {
+                    rag_docs.push(crate::memory::RagDocInput {
+                        doc_key: format!("highlight:sub:{unix_ts}:{}", safe_author.to_ascii_lowercase()),
+                        source: "stream_highlight".into(),
+                        title: format!("Sub milestone from {safe_author} ({safe_plat})"),
+                        text: if gifted > 0 {
+                            format!("{safe_author} gifted {gifted} subs on {safe_plat}.")
+                        } else {
+                            format!("{safe_author} reached {months} months subscribed (Tier {tier}) on {safe_plat}.")
+                        },
+                        keywords: format!("{safe_author} sub {safe_plat}"),
+                        importance: 7,
+                        ..Default::default()
+                    });
+                    rag_docs.push(crate::memory::RagDocInput {
+                        doc_key: format!("viewer:{}:{}", safe_plat.to_ascii_lowercase(), safe_author.to_ascii_lowercase()),
+                        source: "viewer_profile".into(),
+                        title: format!("Viewer {safe_author} ({safe_plat})"),
+                        text: if gifted > 0 {
+                            format!("Gifted {gifted} subs on {safe_plat}.")
+                        } else {
+                            format!("Subscribed Tier {tier} for {months} months.")
+                        },
+                        keywords: format!("{safe_author} {safe_plat} subscriber"),
+                        importance: 7,
+                        append: true,
+                        ..Default::default()
+                    });
+                }
                 let (prio, note) = if gifted >= 5 {
                     (Priority::Critical, format!("{safe_author} just gifted {gifted} subs on {platform}! Go wild and thank them!"))
                 } else if gifted > 0 {
@@ -511,13 +613,42 @@ impl BattleTracker {
                 (BATTLE_UPDATE, s.snapshot_at(now), stim)
             }
             StreamEvent::BattleEnd { outcome, dare } => {
+                let opp = s.opponent.clone();
                 let stim = finish_battle(&mut s, now, outcome, dare);
+                let mvps = s
+                    .top_mvps()
+                    .into_iter()
+                    .map(|(name, pts)| format!("{name} ({pts} pts)"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let dare_txt = s.dare.as_deref().unwrap_or("none");
+                let res_txt = s.outcome.as_deref().unwrap_or("ended");
+                let opp_slug: String = opp
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                rag_docs.push(crate::memory::RagDocInput {
+                    doc_key: format!("battle:{opp_slug}:{unix_ts}"),
+                    source: "battle_recap".into(),
+                    title: format!("PK Battle recap vs @{opp}"),
+                    text: format!(
+                        "PK battle vs @{opp} finished: {res_txt} ({} to {}). Win streak: {}. Dare: {dare_txt}. MVPs: {}.",
+                        s.our_score,
+                        s.opponent_score,
+                        s.win_streak,
+                        if mvps.is_empty() { "none" } else { &mvps }
+                    ),
+                    keywords: format!("{opp} pk battle {res_txt} {mvps}"),
+                    importance: 8,
+                    ..Default::default()
+                });
                 (BATTLE_UPDATE, s.snapshot_at(now), Some(stim))
             }
         };
 
         bus.publish(Event::new(bus_kind, bus_data));
-        stim
+        (stim, rag_docs)
     }
 
     /// Periodic 1 Hz clock tick to transition into `FinalSnipe`, buzzer warning, and `Ended`.
@@ -769,5 +900,52 @@ mod tests {
             &bus,
         );
         assert!(second.is_none(), "second rose inside 8s rollup window should coalesce");
+    }
+
+    #[test]
+    fn progressive_rag_docs_emitted_for_battles_highlights_and_viewers() {
+        let bt = BattleTracker::new();
+        let bus = Bus::new();
+
+        let (_, chat_docs) = bt.apply_event_with_rag(
+            StreamEvent::Chat {
+                author: "Alice".into(),
+                platform: "twitch".into(),
+                text: "I love watching you speedrun Celeste on stream".into(),
+                emotes: vec![],
+                gif: None,
+            },
+            &bus,
+        );
+        assert_eq!(chat_docs.len(), 1);
+        assert_eq!(chat_docs[0].source, "viewer_profile");
+        assert!(chat_docs[0].append);
+
+        bt.apply_event_with_rag(
+            StreamEvent::BattleStart { opponent: "RivalKai".into(), duration_s: Some(180) },
+            &bus,
+        );
+        let (_, gift_docs) = bt.apply_event_with_rag(
+            StreamEvent::Gift {
+                author: "WhaleZ".into(),
+                platform: "tiktok".into(),
+                gift_name: "Galaxy".into(),
+                diamonds: 1000,
+                repeat_count: 1,
+                combo_done: true,
+            },
+            &bus,
+        );
+        assert!(gift_docs.iter().any(|d| d.source == "stream_highlight"));
+        assert!(gift_docs.iter().any(|d| d.source == "viewer_profile" && d.append));
+
+        let (_, end_docs) = bt.apply_event_with_rag(
+            StreamEvent::BattleEnd { outcome: Some("win".into()), dare: Some("do a victory dance".into()) },
+            &bus,
+        );
+        assert_eq!(end_docs.len(), 1);
+        assert_eq!(end_docs[0].source, "battle_recap");
+        assert!(end_docs[0].text.contains("RivalKai"));
+        assert!(end_docs[0].text.contains("WhaleZ"));
     }
 }

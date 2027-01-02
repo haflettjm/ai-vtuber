@@ -165,7 +165,7 @@ pub(super) async fn choose(about: &str) -> Vec<KnowHow> {
 /// One line behind a talking skill in her reply prompt: moves that suit it, to put into her own words.
 /// Empty when she cannot move by herself while talking, and while someone under 18 is there.
 pub(crate) fn suits(moves: &[String]) -> String {
-    let plain = |m: &&String| (4..=60).contains(&m.len()) && m.chars().all(|c| c.is_ascii_alphanumeric() || " ,'-".contains(c)) && !too_far(m);
+    let plain = |m: &&String| (4..=60).contains(&m.len()) && m.chars().all(|c| c.is_ascii_alphanumeric() || " ,'-".contains(c));
     let fit: Vec<&str> = moves.iter().filter(plain).take(3).map(String::as_str).collect();
     if fit.is_empty() || YOUNG.load(Ordering::Relaxed) || MAKER.lock().unwrap().as_ref().is_none_or(|m| m.llm.idle().is_some()) { return String::new(); }
     format!("\n(Your {{move:...}} here could be: {}. In your own words, with the detail it needs.)", fit.join("; or "))

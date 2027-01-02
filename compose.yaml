@@ -9,7 +9,8 @@ x-nova: &nova
     XDG_RUNTIME_DIR: "${NOVA_RUNTIME_DIR:-/run/user/1000}"
     PULSE_SERVER: "unix:${NOVA_RUNTIME_DIR:-/run/user/1000}/pulse/native"
     ELEVENLABS_API_KEY: "${ELEVENLABS_API_KEY:-}"
-    TYPESAFE_API_KEY: "${TYPESAFE_API_KEY:-}"
+    TYPESAFE_API_KEY: "${TYPESAFE_API_KEY:-${JEV_API_KEY:-}}"
+    JEV_API_KEY: "${JEV_API_KEY:-}"
     OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
   volumes:
     - "${NOVA_CONFIG:-./config.toml}:/app/config.toml:rw"

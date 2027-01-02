@@ -385,6 +385,45 @@ impl Transcriber {
         }));
     }
 
+        /// Lightweight acoustic prosody cue from raw 16 kHz utterance PCM. Returns `Some` only for clearly non-neutral delivery.
+    pub fn vocal_delivery_hint(audio: &[f32], _text: &str) -> Option<String> {
+        if audio.len() < 4800 {
+            return None;
+        }
+        let mut sum_sq = 0.0f64;
+        let mut peak = 0.0f32;
+        for &s in audio {
+            let a = s.abs();
+            if a > peak { peak = a; }
+            sum_sq += (s as f64) * (s as f64);
+        }
+        let rms = (sum_sq / audio.len() as f64).sqrt();
+        let dbfs = if rms > 1e-6 { 20.0 * rms.log10() } else { -120.0 };
+        if peak >= 0.42 || dbfs >= -15.0 {
+            return Some("loud, energized".into());
+        }
+        if dbfs <= -37.0 {
+            return Some("quiet, low-energy".into());
+        }
+        None
+    }
+
+    /// Speaking-rate cue derived from finalized word count and utterance duration.
+    pub fn vocal_rate_hint(text: &str, audio_s: f64) -> Option<String> {
+        if audio_s < 0.8 {
+            return None;
+        }
+        let words = text.split_whitespace().count();
+        let wps = words as f64 / audio_s;
+        if words >= 6 && wps >= 4.0 {
+            return Some("fast, animated".into());
+        }
+        if words >= 3 && wps <= 1.35 {
+            return Some("slow, drawn-out".into());
+        }
+        None
+    }
+
     /// Stops partials and transcribes the full utterance. Returns when FINAL_TEXT is published.
     /// A clip without words gives VOICE_DISCARD instead, and a failure gives ERROR.
     pub fn voice_end(&mut self, uid: u64, audio: Vec<f32>) -> JoinHandle<()> {
@@ -439,11 +478,13 @@ impl Transcriber {
                     None
                 }
             };
+            let vocal_tone = Self::vocal_delivery_hint(&audio, "");
             let (asr_res, spk_res) = tokio::join!(Self::submit(&jobs, audio, beam), id_fut);
             if !gate_permits(gate.as_ref(), generation) { return; }
             let Ok((result, t)) = asr_res else { return };
             match result {
                 Ok(tr) if !tr.text.is_empty() => {
+                    let vocal_tone = vocal_tone.as_deref();
                     let mut payload = json!({
                         "utterance_id": uid, "text": tr.text,
                         "no_speech_prob": round3(tr.no_speech_prob as f64),
@@ -454,6 +495,9 @@ impl Transcriber {
                         "rtf": round3(t.asr_s / audio_s),
                         "beam": beam,
                     });
+                    if let Some(tone) = vocal_tone.map(str::to_string).or_else(|| Self::vocal_rate_hint(&tr.text, audio_s)) {
+                        payload["vocal_tone"] = json!(tone);
+                    }
                     if let Some((tag, heard)) = spk_res {
                         payload["speaker"] = json!(tag);
                         let learned = heard.zip(learner).and_then(|(h, r)| r.learn(h, tr.avg_token_prob >= CLEAR_WORDS));

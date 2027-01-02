@@ -68,6 +68,7 @@ export const ja: Trans = {
       dark: '深夜暗黒線画',
       transparent: '透明背景',
       beach3d: '日差しビーチ',
+      bowroom: 'リボンルーム',
       void: '無の虚空',
     },
     switchOutfit: {

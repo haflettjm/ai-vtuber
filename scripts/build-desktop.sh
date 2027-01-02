@@ -12,6 +12,7 @@ $run cargo build --release --locked
 rm -rf desktop-app
 mkdir desktop-app
 cp theater/src-tauri/target/release/project-nova-desktop desktop-app/project-nova
+cp theater/src-tauri/target/release/nova-studio-desktop desktop-app/nova-studio
 cp theater/src-tauri/icons/icon.png theater/LICENSE desktop-app/
 cat > desktop-app/project-nova.desktop <<ENTRY
 [Desktop Entry]
@@ -23,4 +24,14 @@ Icon=$PWD/desktop-app/icon.png
 Categories=AudioVideo;
 Terminal=false
 ENTRY
-echo "Built: $PWD/desktop-app/project-nova"
+cat > desktop-app/nova-studio.desktop <<ENTRY
+[Desktop Entry]
+Type=Application
+Name=Nova Studio
+Comment=Nova Studio desktop app
+Exec="$PWD/desktop-app/nova-studio"
+Icon=$PWD/desktop-app/icon.png
+Categories=AudioVideo;
+Terminal=false
+ENTRY
+echo "Built: $PWD/desktop-app/project-nova and $PWD/desktop-app/nova-studio"

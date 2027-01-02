@@ -246,7 +246,9 @@ impl Awareness {
                 s.note(key, state(a), state(b), if b { on } else { off }, now);
             };
             flip("deafened", old.deafened, new.deafened, "You were deafened", "You can hear again");
-            flip("ears", old.ears_muted, new.ears_muted, "Your hearing was muted", "Your hearing was switched back on");
+            if new.place.call() {
+                flip("ears", old.ears_muted, new.ears_muted, "Your hearing was muted", "Your hearing was switched back on");
+            }
             flip("mouth", old.voice_muted, new.voice_muted, "Your voice was muted", "Your voice was switched back on");
             if let (Some(a), Some(b)) = (&old.people, &new.people) { s.people(a, b, now); }
         }
@@ -428,8 +430,8 @@ fn describe(s: &Inner, picture: bool, now: Instant) -> String {
     let others = if f.sharing.is_empty() { None } else { Some(format!("{} shared video, but it does not reach you", some(&f.sharing))) };
     out.push(match (picture, others) {
         (true, _) => "All you can see is the picture you were sent.".into(),
-        (_, Some(o)) => format!("{o}: you only hear."),
-        _ => "You see nobody and no screen: you only hear.".into(),
+        (_, Some(o)) => format!("{o}: you only hear them right now."),
+        _ => "You see nobody and no screen in this turn unless a snapshot or image is attached.".into(),
     });
     if f.deafened == Some(true) { out.push("You are deafened: you hear nobody, only typed text reaches you.".into()); }
     else if f.ears_muted == Some(true) { out.push("Your hearing is muted here: only typed text reaches you.".into()); }

@@ -360,19 +360,46 @@ pub fn observe(e: &Event) {
                 }
             }
             events::OPERATOR_DECISION => {
-                if let Some(v) = d.get("latency_ms").and_then(Value::as_f64) {
+                let lat = d.get("latency_ms").and_then(Value::as_f64);
+                if let Some(v) = lat {
                     s.histograms.entry("operator_ms".into()).or_default().record(v, t);
                 }
                 let src = d.get("source").and_then(Value::as_str).unwrap_or("local");
                 let fb = d.get("fallback_reason").and_then(Value::as_str).unwrap_or("");
                 let key = if src == "jev" {
+                    if let Some(v) = lat {
+                        s.histograms.entry("jev_ms".into()).or_default().record(v, t);
+                    }
+                    if let Some(u) = d.get("usage") {
+                        let input_toks = u.get("input_tokens")
+                            .or_else(|| u.get("prompt_tokens"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let cost = u.get("cost")
+                            .or_else(|| u.get("cost_usd"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or_else(|| input_toks as f64 * (crate::usage::JEV_USD_PER_1M_INPUT / 1_000_000.0));
+                        *s.counters.entry("jev.input_tokens_total".into()).or_insert(0) += input_toks;
+                        let prev = s.gauges.get("jev.session_cost_usd").copied().unwrap_or(0.0);
+                        s.gauges.insert("jev.session_cost_usd".into(), ((prev + cost) * 1_000_000.0).round() / 1_000_000.0);
+                    }
+                    *s.counters.entry("jev.calls_total".into()).or_insert(0) += 1;
                     "operator.jev_ok"
                 } else if !fb.is_empty() && fb.contains("timeout") {
                     "operator.jev_timeout"
+                } else if !fb.is_empty() {
+                    "operator.jev_error"
                 } else {
                     "operator.local_only"
                 };
                 *s.counters.entry(key.into()).or_insert(0) += 1;
+                let ok = s.counters.get("operator.jev_ok").copied().unwrap_or(0);
+                let to = s.counters.get("operator.jev_timeout").copied().unwrap_or(0);
+                let er = s.counters.get("operator.jev_error").copied().unwrap_or(0);
+                let attempted = ok + to + er;
+                if attempted > 0 {
+                    s.gauges.insert("jev.hit_rate_pct".into(), round2(100.0 * ok as f64 / attempted as f64));
+                }
             }
             events::USER_TURN => {
                 s.next_trace += 1;
@@ -525,6 +552,7 @@ fn compact_summary() -> Value {
         "speaker_total_ms": pick("speaker_total_ms"),
         "tts_ttfa_ms": pick("tts_ttfa_ms"),
         "operator_ms": pick("operator_ms"),
+        "jev_ms": pick("jev_ms"),
         "memory_retrieve_ms": pick("memory_retrieve_ms"),
         "pi_run_ms": pick("pi_run_ms"),
     })

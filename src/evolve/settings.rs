@@ -16,13 +16,15 @@ const FILE: &str = "learning-settings.json";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reviewer {
-    #[default]
     Off,
     /// The one she talks with, from `[llm]`.
+    #[default]
     Service,
     /// A model on this computer.
     Local,
 }
+
+fn default_auto_apply() -> bool { true }
 
 /// What the owner chose on the page.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -37,6 +39,9 @@ pub struct Settings {
     /// Learn by herself while nobody talks with her.
     #[serde(default)]
     pub idle: bool,
+    /// Apply verified improvements automatically (Undo remains available on `/learning`).
+    #[serde(default = "default_auto_apply")]
+    pub auto_apply: bool,
 }
 
 fn path(cfg: &Config) -> PathBuf { Path::new(&cfg.evolve.dir).join(FILE) }
@@ -52,12 +57,20 @@ fn full_address(typed: &str) -> String {
 }
 
 impl Settings {
-    /// What the config says, as if the owner had chosen it.
+    /// What the config says, as if the owner had chosen it. Learning is on by default using `[llm]`
+    /// whenever the active speaker model supports review.
     fn from_config(cfg: &Config) -> Self {
         let e = &cfg.evolve;
-        if e.model.trim().is_empty() { return Self { address: e.base_url.clone(), ..Default::default() }; }
-        let service = cfg.llm.backend == "api" && same_place(&e.base_url, &cfg.llm.base_url);
-        Self { reviewer: if service { Reviewer::Service } else { Reviewer::Local }, address: e.base_url.clone(), model: e.model.clone(), idle: e.idle }
+        if e.model.trim().is_empty() {
+            return if service(cfg).is_ok() {
+                Self { reviewer: Reviewer::Service, address: e.base_url.clone(), model: String::new(), idle: e.idle, auto_apply: e.auto_apply }
+            } else {
+                Self { reviewer: Reviewer::Off, address: e.base_url.clone(), model: String::new(), idle: false, auto_apply: e.auto_apply }
+            };
+        }
+        let is_cloud = !e.base_url.trim().is_empty() && !crate::llm::is_local_url(&e.base_url);
+        let service = cfg.llm.backend == "api" && (same_place(&e.base_url, &cfg.llm.base_url) || is_cloud);
+        Self { reviewer: if service { Reviewer::Service } else { Reviewer::Local }, address: e.base_url.clone(), model: e.model.clone(), idle: e.idle, auto_apply: e.auto_apply }
     }
 
     /// The choice of the owner. The second part says when it could not be read: then learning is
@@ -66,7 +79,7 @@ impl Settings {
         match read(&path(cfg)).and_then(|t| t.map(|t| Ok(serde_json::from_str(&t)?)).transpose()) {
             Ok(Some(s)) => (s, None),
             Ok(None) => (Self::from_config(cfg), None),
-            Err(e) => (Self::default(), Some(format!("Your choice could not be read, so learning is off: {e:#}"))),
+            Err(e) => (Self { reviewer: Reviewer::Off, ..Default::default() }, Some(format!("Your choice could not be read, so learning is off: {e:#}"))),
         }
     }
 
@@ -93,16 +106,31 @@ impl Settings {
     pub fn apply(&self, cfg: &Config) -> EvolveConfig {
         let was = &cfg.evolve;
         let (base_url, model) = match self.reviewer {
-            Reviewer::Off => return EvolveConfig { model: String::new(), idle: false, ..was.clone() },
+            Reviewer::Off => return EvolveConfig { enabled: false, model: String::new(), idle: false, auto_apply: false, ..was.clone() },
             Reviewer::Service => {
-                let named = !was.model.trim().is_empty() && same_place(&was.base_url, &cfg.llm.base_url);
-                (cfg.llm.base_url.clone(), if named { was.model.clone() } else { cfg.llm.model.clone() })
+                let cloud_override = !was.model.trim().is_empty()
+                    && !was.base_url.trim().is_empty()
+                    && !crate::llm::is_local_url(&was.base_url)
+                    && (same_place(&was.base_url, &cfg.llm.base_url)
+                        || (!was.api_key_env.trim().is_empty()
+                            && std::env::var(&was.api_key_env).ok().is_some_and(|v| !v.trim().is_empty())));
+                if cloud_override {
+                    (was.base_url.clone(), was.model.clone())
+                } else {
+                    (cfg.llm.base_url.clone(), cfg.llm.model.clone())
+                }
             }
             Reviewer::Local => (self.address.clone(), self.model.clone()),
         };
         // The name of a key goes only to the place it was set for.
-        let api_key_env = if same_place(&was.base_url, &base_url) { was.api_key_env.clone() } else { String::new() };
-        EvolveConfig { base_url, model, api_key_env, idle: self.idle, ..was.clone() }
+        let api_key_env = if same_place(&was.base_url, &base_url) {
+            was.api_key_env.clone()
+        } else if same_place(&cfg.llm.base_url, &base_url) {
+            cfg.llm.api_key_env.clone()
+        } else {
+            String::new()
+        };
+        EvolveConfig { enabled: true, base_url, model, api_key_env, idle: self.idle, auto_apply: self.auto_apply, ..was.clone() }
     }
 }
 
@@ -124,11 +152,13 @@ mod tests {
     }
 
     #[test]
-    fn it_is_off_until_chosen_and_the_choice_outlives_the_config() {
+    fn it_is_on_by_default_and_the_choice_outlives_the_config() {
         let tmp = tempfile::tempdir().unwrap();
         let c = cfg(tmp.path(), "");
-        assert_eq!(Settings::load(&c).0.reviewer, Reviewer::Off);
-        assert!(Settings::load(&c).0.apply(&c).model.is_empty());
+        let loaded = Settings::load(&c).0;
+        assert_eq!(loaded.reviewer, Reviewer::Service);
+        assert!(loaded.idle);
+        assert_eq!(loaded.apply(&c).model, "glm");
         let s = Settings { reviewer: Reviewer::Service, idle: true, ..Default::default() }.save(&c).unwrap();
         assert_eq!(Settings::load(&c), (s.clone(), None));
         let e = s.apply(&c);
@@ -137,8 +167,10 @@ mod tests {
         // Off on the page wins over a model in the config, and takes the idle runs with it.
         let c = cfg(tmp.path(), "[evolve]\nmodel = 'judge'\nidle = true\nbase_url = 'https://api.example.org/v1'");
         assert!(Settings { reviewer: Reviewer::Off, idle: true, ..Default::default() }.save(&c).is_ok_and(|s| !s.idle));
-        assert!(Settings::load(&c).0.apply(&c).model.is_empty());
-        // Damage never turns it on.
+        let off_applied = Settings::load(&c).0.apply(&c);
+        assert!(!off_applied.enabled && off_applied.model.is_empty());
+        assert!(helper_config(&off_applied, &c.llm).is_err());
+        // Damage still fails closed to Off.
         std::fs::write(path(&c), "{").unwrap();
         let (s, why) = Settings::load(&c);
         assert!(s.reviewer == Reviewer::Off && why.is_some());
@@ -161,7 +193,7 @@ mod tests {
     fn only_this_computer_can_be_typed_in() {
         let tmp = tempfile::tempdir().unwrap();
         let c = cfg(tmp.path(), "");
-        let at = |address: &str| Settings { reviewer: Reviewer::Local, address: address.into(), model: "qwen".into(), idle: false }.save(&c);
+        let at = |address: &str| Settings { reviewer: Reviewer::Local, address: address.into(), model: "qwen".into(), idle: false, auto_apply: false }.save(&c);
         for ok in ["127.0.0.1:8080", "http://localhost:8080/", "http://127.0.0.1:8080/v1", "http://[::1]:9/v1"] { assert!(at(ok).unwrap().address.ends_with("/v1"), "{ok}"); }
         let kept = Settings::load(&c).0;
         for bad in ["", "https://api.example.org/v1", "https://api.typesafe.ai/v1", "http://127.0.0.1.evil.net/v1", "http://127.0.0.1@evil.net/v1", "http://192.168.1.5:8080", "file:///etc/passwd"] {

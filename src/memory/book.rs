@@ -45,6 +45,8 @@ pub struct FactRow {
     pub past: Vec<super::facts::Past>,
     /// How fresh it is now, 1 (new or just used) down to 0.
     pub freshness: f64,
+    /// Visibility tier: `"sensitive"`, `"neutral"`, or `"public"`.
+    pub visibility: String,
 }
 
 /// The parts of memory the owner can look through and empty.
@@ -146,7 +148,7 @@ impl Memory {
         let index = super::facts::Index::new(&super::who::everyone(&conn).await?);
         let mut rows = conn.query(
             "SELECT id, text, wall, updated, COALESCE(importance, 5), COALESCE(pinned, 0), COALESCE(recalls, 0),
-               COALESCE(last_recall, 0), COALESCE(heard_from, ''), COALESCE(kind, ''), about, COALESCE(first_hand, 0), COALESCE(strength, 1) FROM facts ORDER BY updated DESC, id DESC", (),
+               COALESCE(last_recall, 0), COALESCE(heard_from, ''), COALESCE(kind, ''), about, COALESCE(first_hand, 0), COALESCE(strength, 1), COALESCE(visibility, 'neutral') FROM facts ORDER BY updated DESC, id DESC", (),
         ).await.map_err(e)?;
         let mut out = vec![];
         while let Some(r) = rows.next().await.map_err(e)? {
@@ -154,6 +156,7 @@ impl Memory {
             let text = as_text(&v(1)?);
             let (updated, last_recall, pinned) = (as_f64(&v(3)?), as_f64(&v(7)?), as_i64(&v(5)?) != 0);
             let (id, heard_from, kind, about) = (as_i64(&v(0)?), as_text(&v(8)?), as_text(&v(9)?), v(10)?);
+            let visibility = as_text(&v(13)?);
             out.push(FactRow {
                 id, kind: if kind.is_empty() { kind_of(&text).into() } else { kind },
                 about: if matches!(about, turso::Value::Null) { index.about(&text, &heard_from) } else { Some(as_i64(&about)) },
@@ -162,6 +165,7 @@ impl Memory {
                 importance: as_i64(&v(4)?), pinned, recalls: as_i64(&v(6)?), last_recall,
                 heard_from,
                 freshness: if pinned { 1.0 } else { freshness(updated.max(last_recall), now, half_life_days) },
+                visibility: if visibility.is_empty() { "neutral".into() } else { visibility },
             });
         }
         Ok(out)
@@ -196,10 +200,15 @@ impl Memory {
 
     /// Diary entries that fit the topic, best first, fading like facts.
     pub async fn recall_episodes(&self, emb: &[f32], k: usize, max_distance: f64, half_life_days: f64) -> Result<Vec<EpisodeRow>> {
+        self.recall_episodes_vis(emb, k, max_distance, half_life_days, &[]).await
+    }
+
+    /// Diary entries filtered by allowed visibility tiers.
+    pub async fn recall_episodes_vis(&self, emb: &[f32], k: usize, max_distance: f64, half_life_days: f64, allowed: &[&str]) -> Result<Vec<EpisodeRow>> {
         let now = now_wall();
         let conn = self.conn.lock().await;
         let mut rows = conn.query(
-            "SELECT id, session, wall, start_turn, end_turn, summary, open_threads, vector_distance_cos(emb, vector32(?1)) AS d
+            "SELECT id, session, wall, start_turn, end_turn, summary, open_threads, vector_distance_cos(emb, vector32(?1)) AS d, COALESCE(visibility, 'neutral')
              FROM episodes ORDER BY d LIMIT ?2", (vec_lit(emb), (k as i64 * 4).max(8)),
         ).await.map_err(e)?;
         let mut found = vec![];
@@ -207,10 +216,14 @@ impl Memory {
             let v = |i| r.get_value(i).map_err(e);
             let distance = as_f64(&v(7)?);
             if distance > max_distance { continue; }
+            let visibility = as_text(&v(8)?);
+            let vis = if visibility.is_empty() { "neutral".into() } else { visibility };
+            if !allowed.is_empty() && !allowed.contains(&vis.as_str()) { continue; }
             let wall = as_f64(&v(2)?);
             found.push((score(distance, max_distance, 5, freshness(wall, now, half_life_days)), EpisodeRow {
                 id: as_i64(&v(0)?), session: as_text(&v(1)?), wall, start_turn: as_i64(&v(3)?), end_turn: as_i64(&v(4)?),
                 summary: as_text(&v(5)?), open_threads: serde_json::from_str(&as_text(&v(6)?)).unwrap_or_default(),
+                visibility: vis,
             }));
         }
         found.sort_by(|a, b| b.0.total_cmp(&a.0));

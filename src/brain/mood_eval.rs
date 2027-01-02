@@ -104,7 +104,7 @@ async fn talk(llm: &OpenAiCompat, persona: &str, cfg: &MoodConfig, (name, lines)
         history.push((false, line.to_string()));
         history.push((true, with_mood_line(&reply, Some(&script))));
         for (speaker, text) in [("user", line.to_string()), ("ai", reply)] {
-            said.push(TurnRow { id: 0, session: String::new(), wall: now, speaker: speaker.into(), text, interrupted: false, speaker_name: String::new(), channel: String::new() });
+            said.push(TurnRow { id: 0, session: String::new(), wall: now, speaker: speaker.into(), text, interrupted: false, speaker_name: String::new(), channel: String::new(), visibility: "neutral".into() });
         }
     }
     out.push_str("  then quiet:");
