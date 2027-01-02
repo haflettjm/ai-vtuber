@@ -34,11 +34,11 @@ impl Reason {
     }
 }
 
-/// Where a reaction came from: the thumb on the page, a remark, a wish to see it again, a new name,
-/// or the owner deleting the move.
+/// Where a reaction came from: the thumb on the page, a remark, a wish to see it again, vision QA,
+/// a new name, or the owner deleting the move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum From { Page, Talk, Again, Renamed, Deleted }
+pub(crate) enum From { Page, Talk, Again, Vision, Renamed, Deleted }
 
 /// One sign of what the owner thinks of a move.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,7 +57,7 @@ impl Reaction {
 
     /// From -1 to 1, below 0 is dislike. A click is sure. The rest may be about something else.
     fn weight(&self) -> f64 {
-        let w = match self.from { From::Page => 1.0, From::Talk => 0.8, From::Again => 0.7, From::Renamed | From::Deleted => 0.5 };
+        let w = match self.from { From::Page => 1.0, From::Talk => 0.8, From::Again => 0.7, From::Vision => 0.55, From::Renamed | From::Deleted => 0.5 };
         if self.good { w } else { -w }
     }
 }
@@ -84,8 +84,17 @@ impl Judged {
         for r in self.reactions.iter().filter_map(|r| r.reason) { if !out.contains(&r) { out.push(r); } }
         out
     }
-    /// Only moves made from poses can be tried again, and nothing from a talk with someone under 18.
-    fn usable(&self) -> bool { self.record.poses.is_some() && !self.record.declined && !self.record.private && !too_far(&self.about) && self.liking().abs() >= 0.3 - 1e-6 }
+    /// Only text-to-pose moves can be tried again, never raw video captures or talks with someone under 18.
+    fn usable(&self) -> bool {
+        self.record.poses.is_some()
+            && self.record.prompt != "rtmw3d_imitate"
+            && !self.about.starts_with("Imitated from screen")
+            && !self.about.starts_with("Copied from screen:")
+            && !self.record.declined
+            && !self.record.private
+            && !too_far(&self.about)
+            && self.liking().abs() >= 0.3 - 1e-6
+    }
 }
 
 /// One time that a move was on stage.
@@ -149,11 +158,17 @@ impl Library {
         let mut made = self.moves[at].clone();
         // The newest click on a thumb takes the place of the one before.
         if r.from == From::Page { made.reactions.retain(|o| o.from != From::Page); }
+        if r.from == From::Vision { made.reactions.retain(|o| o.from != From::Vision); }
         made.reactions.push(r);
         if made.reactions.len() > MAX_REACTIONS { made.reactions.remove(0); }
         self.write(&made, None)?;
         self.moves[at] = made;
         Ok(())
+    }
+
+    /// Records the latest automated Vision QA verdict on a custom move.
+    pub(super) fn vision_grade(&mut self, name: &str, good: bool, reason: Option<Reason>) -> Result<(), String> {
+        self.react(name, Reaction::new(good, From::Vision, reason.filter(|_| !good)))
     }
 
     /// The thumb on the page. None takes it away.

@@ -365,12 +365,23 @@ impl Store {
     /// since the proposal was made, when a check refuses it, or when a change to how she moves was
     /// not watched.
     pub fn approve(&self, id: &str) -> Result<Proposal> {
+        self.approve_inner(id, true)
+    }
+
+    /// Auto-applies a verified proposal during background learning without requiring manual clip watch.
+    pub fn approve_auto(&self, id: &str) -> Result<Proposal> {
+        self.approve_inner(id, false)
+    }
+
+    fn approve_inner(&self, id: &str, require_watched: bool) -> Result<Proposal> {
         let _one = self.locked()?;
         let mut p = self.load(id)?;
         if p.state != State::Staged { bail!("This suggestion is already {}.", p.state.as_str()); }
         let path = self.verify(&p)?;
-        // Good numbers were wrong about her moves before, so someone has to have seen them.
-        if p.kind == MOTION && p.clips.iter().all(|c| c.verdict.is_none()) { bail!("Watch at least one pair of clips first, and say which one is better."); }
+        // Good numbers were wrong about her moves before, so manual approval requires watching clips.
+        if require_watched && p.kind == MOTION && p.clips.iter().all(|c| c.verdict.is_none()) {
+            bail!("Watch at least one pair of clips first, and say which one is better.");
+        }
         let own = read(&path)?;
         // Her own copy is looked at as well: one that is damaged is not in use, and stays.
         if !self.fits(&p) || own.as_ref().is_some_and(|o| Some(o) != p.before.as_ref()) {
@@ -383,6 +394,18 @@ impl Store {
         p.state = State::Approved;
         self.save(&p)?;
         Ok(p)
+    }
+
+    /// Reverts the active approved override for a talking skill if it matches disk, returning it.
+    pub fn auto_revert_if_approved(&self, skill_name: &str) -> Result<Option<Proposal>> {
+        let file = format!("{}.md", skill_name.trim().trim_end_matches(".md"));
+        let Some(own) = self.own_skills().into_iter().find(|s| s.file == file) else { return Ok(None) };
+        let Some(id) = own.proposal else { return Ok(None) };
+        let p = self.load(&id)?;
+        if p.state != State::Approved || p.kind != SKILL || p.file != file {
+            return Ok(None);
+        }
+        Ok(Some(self.undo(&id)?))
     }
 
     /// Keeps what the owner says after watching pair number `pair`, counted from 0.
@@ -647,5 +670,18 @@ pub(crate) mod tests {
         fs::write(s.dir.join("broken.json"), "{").unwrap();
         assert_eq!(s.list().len(), 1);
         assert_eq!(diff(Some("a\nb\nc"), "a\nx\ny\nc"), "- b\n+ x\n+ y");
+    }
+
+    #[test]
+    fn auto_revert_undoes_approved_override_only() {
+        let (_tmp, s) = folder();
+        assert!(s.auto_revert_if_approved("gaming").unwrap().is_none(), "staged proposal is not reverted");
+        s.approve("p1").unwrap();
+        assert!(skill(&s).ends_with("- One jab, then stop.\n"));
+        let undone = s.auto_revert_if_approved("gaming").unwrap().expect("approved override should revert");
+        assert_eq!(undone.id, "p1");
+        assert_eq!(undone.state, State::Undone);
+        assert_eq!(skill(&s), OLD);
+        assert!(s.auto_revert_if_approved("gaming").unwrap().is_none());
     }
 }

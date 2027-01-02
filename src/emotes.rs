@@ -501,17 +501,27 @@ impl Emotes {
     /// What the owner said plainly and more than twice, the newest first. No laughter, nothing from
     /// anyone else, and nothing about comforting: this may lead to a change of her files.
     pub fn findings(&self) -> Vec<Finding> {
-        let mut by: BTreeMap<(Moment, String), (usize, usize, f64)> = BTreeMap::new();
+        let mut by: BTreeMap<(Moment, String), (usize, usize, f64, f64, f64)> = BTreeMap::new();
         if !self.watching() { return vec![]; }
-        for r in self.rows.lock().unwrap().iter().filter(|r| r.who == Who::Owner && r.about == About::Emote && r.moment != Moment::Comforting && r.n > 0.99) {
+        for r in self.rows.lock().unwrap().iter().filter(|r| r.who == Who::Owner && r.about == About::Emote && r.moment != Moment::Comforting && r.n > 0.0) {
             let good = match r.what { What::Liked | What::Again => true, What::Disliked | What::Stop => false, _ => continue };
             let x = by.entry((r.moment, r.emote.clone())).or_default();
-            if good { x.0 += 1 } else { x.1 += 1 }
-            x.2 = x.2.max(r.wall);
+            if good {
+                x.0 += 1;
+                x.2 += r.n;
+            } else {
+                x.1 += 1;
+                x.3 += r.n;
+            }
+            x.4 = x.4.max(r.wall);
         }
-        let mut out: Vec<Finding> = by.into_iter().filter_map(|((moment, emote), (good, bad, newest))| {
-            let (most, all) = (good.max(bad), good + bad);
-            (most >= 3 && most * 4 >= all * 3).then_some(Finding { emote, moment, likes: good > bad, times: (most, all), newest })
+        let mut out: Vec<Finding> = by.into_iter().filter_map(|((moment, emote), (good_c, bad_c, good_w, bad_w, newest))| {
+            let likes = good_w >= bad_w;
+            let (most_c, most_w) = if likes { (good_c, good_w) } else { (bad_c, bad_w) };
+            let total_w = good_w + bad_w;
+            let total_c = good_c + bad_c;
+            (most_c >= 3 && most_w >= 1.5 - 1e-6 && most_w * 4.0 >= total_w * 3.0 - 1e-6)
+                .then_some(Finding { emote, moment, likes, times: (most_c, total_c), newest })
         }).collect();
         out.sort_by(|a, b| b.newest.total_cmp(&a.newest));
         out

@@ -309,12 +309,21 @@ impl Trial<'_> {
 
         // Up to two rounds of edits. The second one knows why the first ones were refused.
         let cue = self.me.embedder.embed(&case.cue())?;
-        let lessons = match self.me.lessons.open().await { Some(m) => m.similar_lessons(&cue, 4, LESSON_DISTANCE).await?, None => vec![] };
+        let (lessons, patterns) = match self.me.lessons.open().await {
+            Some(m) => {
+                let l = m.similar_lessons(&cue, 4, LESSON_DISTANCE).await?;
+                let p = m.get_state("response_lessons").await.ok().flatten()
+                    .map(|raw| propose::reception_patterns_from_json(&raw, &self.me.owner))
+                    .unwrap_or_default();
+                (l, p)
+            }
+            None => (vec![], vec![]),
+        };
         let line = |(edits, why): &(Vec<Edit>, String)| format!("{}: {why}", label(edits));
         let (mut dropped, mut best) = (vec![], None);
         for _ in 0..ROUNDS {
             let refused: Vec<String> = dropped.iter().map(line).collect();
-            let edits = propose::propose(self.helper.as_ref(), case, &self.now, &prompt.skills, &lessons, &refused).await?;
+            let edits = propose::propose_with_patterns(self.helper.as_ref(), case, &self.now, &prompt.skills, &lessons, &refused, &patterns).await?;
             let (candidates, bad) = self.candidates(case, edits);
             dropped.extend(bad);
             let mut tried = vec![];

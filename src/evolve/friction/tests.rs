@@ -419,3 +419,38 @@ fn being_wrong_about_her_own_state_counts_with_what_it_really_was() {
         assert!(e.signals[0].evidence.contains("her camera was live"), "{:?}", e.signals);
     }
 }
+
+#[test]
+fn operator_decision_tuned_out_becomes_owner_correction() {
+    let mut l = Log::new();
+    l.ask(&owner_typed(), "tell me about ranked")
+        .say(8, "Long rambling reply with way too many words here.")
+        .push("operator_decision", json!({
+            "action": "ReplyNow",
+            "last_turn_outcome": "tuned_out_too_long",
+            "last_turn_confidence": 0.84,
+            "scores": { "addressed_to_nova": 0.92, "user_wants_shorter": 0.72 }
+        }))
+        .ask(&owner_typed(), "yeah cool whatever");
+    let m = l.mined();
+    assert_eq!(m.entries.len(), 1);
+    let e = &m.entries[0];
+    assert_eq!((e.kind, e.who, e.may_steer()), (Kind::Correction, Who::Owner, true));
+    assert!(e.signals[0].evidence.contains("tuned_out_too_long"), "{:?}", e.signals);
+}
+
+#[test]
+fn operator_decision_wait_more_or_unaddressed_is_ignored() {
+    let mut l = Log::new();
+    l.ask(&owner_typed(), "tell me about ranked")
+        .say(9, "Short reply.")
+        .push("operator_decision", json!({
+            "action": { "WaitMore": 650 },
+            "last_turn_outcome": "tuned_out_too_long",
+            "last_turn_confidence": 0.91,
+            "scores": { "addressed_to_nova": 0.92, "user_wants_shorter": 0.80 }
+        }))
+        .ask(&owner_typed(), "whatever");
+    let m = l.mined();
+    assert!(m.entries.is_empty(), "{:?}", m.entries);
+}

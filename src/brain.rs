@@ -192,6 +192,8 @@ struct WorkingMind {
     mood: Option<Mood>,
     committed_move: String,
     needs_visual_look: f64,
+    wants_video_imitation: f64,
+    last_imitation_at: Option<Instant>,
     drip_still_fits: f64,
     physical_moment: f64,
     sets_boundary: f64,
@@ -203,9 +205,11 @@ struct WorkingMind {
     last_bg_error: Option<(String, String, Instant)>,
     live_visual_digest: Option<(String, f64)>,
     last_ai_turn_id: i64,
+    last_judged_ai_turn_id: i64,
     last_ai_text: String,
     last_ai_words: usize,
     last_ai_actions: Vec<String>,
+    last_ai_skills: Vec<String>,
 }
 
 /// Working memory shared by both agents.
@@ -912,7 +916,8 @@ impl Brain {
             "\n## Your live capabilities right now\n\
              - Vision: live 10 FPS multi-frame stage vision stream (you can see your own movement, facial expressions, outfit, and room; caller video and desktop screen when shared).\n\
              - Face rig: built-in artist morphs plus composable `{face: part+part}` recipes you can invent anytime, e.g. `{face: smirk+bedroom_eyes+blush}`, `{face: lipbite+wink}`, `{face: blep+happy_eyes}`, `{face: eyeroll}`, `{face: disgust+arch_brow}`, `{face: pout+worry_brow+tears}`.\n\
-             - Body: 45 mocap `{emote:...}` clips (chain with `+`), fresh 24s `{move:...}` choreography, `{turn:...}` facing, and `{camera:...}` framing.\n\
+             - Body: 45 mocap `{emote:...}` clips (chain with `+`), fresh 24s `{move:...}` choreography, instant zero-wait `{mannequin: lh=waist rh=cheek rf=point lel=-15 rel=22 to=6,-8,10 wave=10,0.8 hp=8,-6,3 effort=glide}` live puppetry, `{turn:...}` facing, and `{camera:...}` framing.\n\
+             - Video imitation: local multi-threaded RTMW3D 133-joint 3D pose tracker watches the rolling screen ring buffer and compiles copied moves into `.vrma` clips automatically when asked to copy or mirror a dance or tutorial.\n\
              - Tools: `{search: query}` runs live Pi web search and harness skills in the background.\n",
         );
         let vr = self.avatar.vrchat_prompt_summary();
@@ -948,6 +953,28 @@ impl Brain {
         dec: &crate::operator::OperatorDecision,
         cur_now: f64,
     ) {
+        if matches!(dec.turn_action, TurnAction::WaitMore(_) | TurnAction::Ignore(_)) {
+            return;
+        }
+        if self.operator.as_ref().is_some_and(|op| dec.scores.addressed_to_nova < op.config().addressed_no) {
+            return;
+        }
+        let is_clear_outcome = matches!(
+            dec.last_turn_outcome.as_str(),
+            "landed_warm" | "rant_hooked" | "fell_flat" | "tuned_out_too_long" | "pushback_friction"
+        );
+        let (source_turn, ai_skills, already_judged) = {
+            let mut w = self.working.lock().unwrap();
+            let tid = w.last_ai_turn_id;
+            let seen = tid > 0 && w.last_judged_ai_turn_id == tid;
+            if is_clear_outcome && tid > 0 && !seen {
+                w.last_judged_ai_turn_id = tid;
+            }
+            (tid, w.last_ai_skills.clone(), seen)
+        };
+        if is_clear_outcome && (source_turn <= 0 || already_judged) {
+            return;
+        }
         self.social.apply_social_outcome(&dec.last_turn_outcome, dec.last_turn_confidence, cur_now);
         let actions = if !st.nova_last_actions.is_empty() {
             st.nova_last_actions.clone()
@@ -965,7 +992,6 @@ impl Brain {
         } else {
             "take"
         };
-        let source_turn = self.working.lock().unwrap().last_ai_turn_id;
         let is_sens = crate::callers::sensitive(sp_line) || crate::callers::sensitive(&st.nova_last_line);
         let is_young = self.young.here(cur_now);
         let topic_hint = if dec.scores.curiosity_worthy >= 0.62 && !is_sens {
@@ -998,12 +1024,36 @@ impl Brain {
         self.social.set_turn_signals(&dec.speaker_subtext, dec.subtext_confidence, rel_tone);
         self.social.enqueue_curiosity(sp_line, dec.scores.curiosity_worthy, is_sens, is_young);
 
-        let is_clear_outcome = matches!(
-            dec.last_turn_outcome.as_str(),
-            "landed_warm" | "rant_hooked" | "fell_flat" | "tuned_out_too_long" | "pushback_friction"
-        );
         if !st.nova_last_line.trim().is_empty() && is_clear_outcome && !is_young {
             let worked = matches!(dec.last_turn_outcome.as_str(), "landed_warm" | "rant_hooked");
+            if sp_tag.trusted && sp_tag.role == "owner" && !ai_skills.is_empty() {
+                let updated = self.social.record_skill_reception(&ai_skills, worked, &dec.last_turn_outcome, cur_now);
+                let evolve_dir = std::path::Path::new(&self.cfg.own_skills_dir).with_file_name("evolve");
+                let store = crate::evolve::store::Store::at(&evolve_dir, &self.cfg.skills_dir, &self.cfg.persona_path);
+                for (sk, w_cnt, m_cnt) in updated {
+                    let _ = self.mem.note_live_skill_outcome(&sk, worked).await;
+                    if w_cnt + m_cnt >= 4 && m_cnt >= 3 && m_cnt >= w_cnt.saturating_mul(3) {
+                        if let Ok(Some(undone)) = store.auto_revert_if_approved(&sk) {
+                            self.social.reset_skill_reception(&sk);
+                            let note = format!("undone: regressed in live talk ({w_cnt} worked, {m_cnt} missed)");
+                            for lid in &undone.lesson_ids {
+                                let _ = self.mem.set_lesson_outcome(*lid, &note).await;
+                            }
+                            self.bus.publish(Event::new(
+                                THOUGHT,
+                                json!({
+                                    "trigger": "skill_auto_revert",
+                                    "skill": sk,
+                                    "proposal": undone.id,
+                                    "worked": w_cnt,
+                                    "missed": m_cnt,
+                                    "reason": note,
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
             let vis = if is_sens { "sensitive" } else { self.turn_visibility() };
             let nova_excerpt: String = st.nova_last_line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
             let user_excerpt: String = sp_line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
@@ -2244,6 +2294,7 @@ impl Brain {
                                 let mut w = brain.working.lock().unwrap();
                                 w.committed_move = dec.committed_move.clone();
                                 w.needs_visual_look = dec.scores.needs_visual_look;
+                                w.wants_video_imitation = dec.scores.wants_video_imitation;
                                 w.needs_pi_task = dec.scores.needs_pi_task;
                                 w.drip_still_fits = dec.scores.drip_still_fits;
                                 w.physical_moment = dec.scores.physical_moment;
@@ -2316,6 +2367,7 @@ impl Brain {
                                 let mut w = brain.working.lock().unwrap();
                                 w.committed_move = dec.committed_move.clone();
                                 w.needs_visual_look = dec.scores.needs_visual_look;
+                                w.wants_video_imitation = dec.scores.wants_video_imitation;
                                 w.needs_pi_task = dec.scores.needs_pi_task;
                                 w.drip_still_fits = dec.scores.drip_still_fits;
                                 w.physical_moment = dec.scores.physical_moment;
@@ -2510,6 +2562,12 @@ impl Brain {
                         let turn_id = e.data["turn_id"].as_i64().unwrap_or(0);
                         let words = e.text().split_whitespace().count();
                         let actions = self.social.recent_shown_actions(e.wall);
+                        let skills: Vec<String> = e.data["skills"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect();
                         let mut w = self.working.lock().unwrap();
                         if turn_id > 0 {
                             w.last_ai_turn_id = turn_id;
@@ -2517,6 +2575,7 @@ impl Brain {
                         w.last_ai_text = e.text().to_string();
                         w.last_ai_words = words;
                         w.last_ai_actions = actions;
+                        w.last_ai_skills = skills;
                     }
                     call.nova_said(e.text(), e.data["proactive"] == true, Instant::now());
                 }
@@ -2707,6 +2766,98 @@ impl Brain {
                 && self.people().is_empty())
     }
 
+    /// Launches a background multi-threaded RTMW3D 133-joint pose imitation job from the
+    /// rolling screen ring buffer and plays the learned `.vrma` on stage.
+    fn spawn_screen_pose_imitation(self: &Arc<Self>, query_hint: String) -> bool {
+        {
+            let mut w = self.working.lock().unwrap();
+            if w.last_imitation_at.is_some_and(|at| at.elapsed() < Duration::from_secs(12)) {
+                return false;
+            }
+            w.last_imitation_at = Some(Instant::now());
+        }
+        let short_q = crate::memory::one_line(&query_hint, 80);
+        let brain = self.clone();
+        tokio::spawn(async move {
+            let stream = crate::computer::screen_stream::global_screen_stream();
+            let mut frames = stream.burst(40, 5000);
+            if frames.len() < 6 {
+                let _ = crate::computer::capture_screen_burst(12, 3200).await;
+                frames = stream.burst(40, 6000);
+            }
+            if frames.len() < 2 {
+                brain.working.lock().unwrap().last_pi_note = Some((
+                    "Screen pose imitation skipped: fewer than 2 screen frames captured.".into(),
+                    Instant::now(),
+                ));
+                return;
+            }
+            let input_frames: Vec<(f64, Arc<[u8]>)> = frames.into_iter().map(|f| (f.wall, f.jpeg.clone())).collect();
+            let hint_slug: String = short_q
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let slug = format!(
+                "imitated_{}",
+                hint_slug.trim_matches('_').chars().take(24).collect::<String>()
+            );
+            let slug = if slug == "imitated_" { "imitated_dance".to_string() } else { slug };
+            let retarget_res = tokio::task::spawn_blocking(move || {
+                let pool = crate::motion_engine::pose_tracker::Rtmw3dPool::global()
+                    .ok_or_else(|| "RTMW3D tracker model is not available".to_string())?;
+                let tracked = pool.extract_3d_sequence(&input_frames).map_err(|e| e.to_string())?;
+                let (compiled, report) =
+                    crate::motion_engine::retarget::retarget_sequence_to_vrma(&slug, &tracked)?;
+                Ok::<_, String>((slug, compiled, report))
+            })
+            .await;
+            match retarget_res {
+                Ok(Ok((name_hint, compiled, report))) => {
+                    let summary = format!(
+                        "BPM {:.1}, {:.1}s, {} frames, mean conf {:.2}",
+                        report.detected_bpm, report.duration_s, report.frames_tracked, report.confidence_mean
+                    );
+                    match crate::moves::save_imitated_move(
+                        &name_hint,
+                        &format!("Copied from screen: {short_q}"),
+                        compiled,
+                        &summary,
+                    )
+                    .await
+                    {
+                        Ok(made) => {
+                            crate::telemetry::inc("imitation.auto_success", 1);
+                            let note = format!("Copied move '{}' from screen ({summary}).", made.name);
+                            brain.working.lock().unwrap().last_pi_note = Some((note.clone(), Instant::now()));
+                            let _ = brain
+                                .ingest_rag(crate::memory::RagDocInput {
+                                    doc_key: format!("imitation:{}:{}", brain.session, made.name),
+                                    source: "visual_memory".into(),
+                                    title: format!("Copied move: {}", made.name),
+                                    text: note,
+                                    keywords: format!("imitate dance move {} {short_q}", made.name),
+                                    importance: 6,
+                                    ..Default::default()
+                                })
+                                .await;
+                        }
+                        Err(e) => {
+                            brain.error("imitation_save", &anyhow::anyhow!("{e}"));
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    brain.error("imitation_track", &anyhow::anyhow!("{e}"));
+                }
+                Err(e) => {
+                    brain.error("imitation_join", &anyhow::anyhow!("{e}"));
+                }
+            }
+        });
+        true
+    }
+
     /// Launches a background Pi harness task and tracks its live status in `WorkingMind`.
     fn spawn_pi_task(self: &Arc<Self>, prompt_text: String, label: &'static str) -> bool {
         let Some(pi) = self.pi.clone() else { return false };
@@ -2796,7 +2947,8 @@ impl Brain {
             "- Vision eyes: offline on the current model config.\n"
         });
         out.push_str("- Memory & RAG: ONLINE (facts, preferences, and research are saved automatically in the background).\n");
-        out.push_str("- 3D VRM body & stage controls: ONLINE.\n");
+        out.push_str("- 3D VRM body & stage controls: ONLINE (live `{mannequin:...}` puppetry + multi-threaded Rust motion compiler).\n");
+        out.push_str("- 3D video pose imitation: ONLINE (RTMW3D 133-joint tracker over rolling screen ring buffer).\n");
         if let Some(n) = pi_note {
             out.push_str(&format!("- Recent Pi status: {n}\n"));
         }
@@ -3046,13 +3198,17 @@ impl Brain {
                     has_gesture = true;
                     continue;
                 }
-                script::Cue::Expression(..) | script::Cue::Face(..) | script::Cue::Turn(..) | script::Cue::Camera(..) if self.voice.is_some() => continue,
+                script::Cue::Expression(..) | script::Cue::Face(..) | script::Cue::Turn(..) | script::Cue::Camera(..) | script::Cue::Mannequin(..) if self.voice.is_some() => continue,
                 script::Cue::Turn(deg, _) => {
                     self.apply_stage_turn(deg);
                     continue;
                 }
                 script::Cue::Camera(shot, movement, _) => {
                     self.apply_stage_camera(shot, movement);
+                    continue;
+                }
+                script::Cue::Mannequin(goal, _) => {
+                    crate::stage::mannequin_cue(goal);
                     continue;
                 }
                 script::Cue::Face(recipe, _) => {
@@ -3194,6 +3350,10 @@ impl Brain {
                                 self.apply_stage_camera(shot, movement);
                                 continue;
                             }
+                            crate::voice::TimedCue::Mannequin(goal) => {
+                                crate::stage::mannequin_cue(goal);
+                                continue;
+                            }
                         };
                         let _ = self.avatar.apply(&cmd, false).await;
                     }
@@ -3322,15 +3482,30 @@ impl Brain {
         let persona = self.persona_for(&meta.speaker.id);
         let mut mood = self.mood().await?;
         let mut board = self.board().await;
-        let (committed_move, needs_visual_look, needs_pi_task, drip_fit, physical_moment, sets_boundary, flirt_banter) = {
+        let (committed_move, needs_visual_look, wants_video_imitation, needs_pi_task, drip_fit, physical_moment, sets_boundary, flirt_banter) = {
             let w = self.working.lock().unwrap();
             let fresh = w.last_commit_at.is_some_and(|at| at.elapsed() < Duration::from_secs(20));
             if fresh {
-                (w.committed_move.clone(), w.needs_visual_look, w.needs_pi_task, w.drip_still_fits, w.physical_moment, w.sets_boundary, w.flirt_banter)
+                (w.committed_move.clone(), w.needs_visual_look, w.wants_video_imitation, w.needs_pi_task, w.drip_still_fits, w.physical_moment, w.sets_boundary, w.flirt_banter)
             } else {
-                (String::new(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                (String::new(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             }
         };
+        let low_imitate = query.to_ascii_lowercase();
+        let explicit_imitate = ["copy", "imitate", "learn", "mirror", "follow"]
+            .iter()
+            .any(|v| low_imitate.contains(v))
+            && ["dance", "move", "tutorial", "video", "screen", "steps"]
+                .iter()
+                .any(|n| low_imitate.contains(n));
+        if !proactive && is_addressed_user && !young_turn && (wants_video_imitation >= 0.58 || explicit_imitate) {
+            if self.spawn_screen_pose_imitation(query.clone()) {
+                self.working.lock().unwrap().last_pi_note = Some((
+                    "Tracking and retargeting the reference move from the screen in the background right now (RTMW3D 133-joint 3D pose imitation).".into(),
+                    Instant::now(),
+                ));
+            }
+        }
         if !proactive && is_addressed_user && !young_turn {
             if crate::social::SharedContext::wants_work_loop_stop(&query)
                 || crate::talk::wants_quiet(&query) == Some(true)
@@ -3607,7 +3782,7 @@ impl Brain {
                 }
             } else {
                 let mut labels = Vec::new();
-                if let Some((sender, frame_url)) = Self::read_mumble_incoming_frame(30.0) {
+                if let Some((sender, frame_url)) = Self::read_mumble_incoming_frame(30.0).await {
                     pictures.push(frame_url);
                     labels.push(format!("live Mumble call video from {sender}"));
                 }
@@ -3620,15 +3795,9 @@ impl Brain {
                     .any(|p| low_q.contains(p));
                 let mut desktop_frames = 0usize;
                 if wants_motion_burst {
-                    for i in 0..3 {
-                        if i > 0 {
-                            tokio::time::sleep(Duration::from_millis(320)).await;
-                        }
-                        if let Ok(Some(frame_url)) = crate::computer::capture_window_frame(None).await {
-                            pictures.push(Arc::from(frame_url));
-                            desktop_frames += 1;
-                        }
-                    }
+                    let burst = crate::computer::capture_screen_burst(6, 2400).await;
+                    desktop_frames = burst.len();
+                    pictures.extend(burst);
                 } else if let Ok(Some(frame_url)) = crate::computer::capture_window_frame(None).await {
                     pictures.push(Arc::from(frame_url));
                     desktop_frames = 1;

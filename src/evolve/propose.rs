@@ -184,13 +184,65 @@ Return only JSON: {\"edits\":[...]}.";
 #[serde(default)]
 struct Answer { edits: Vec<Edit> }
 
+/// Summarizes closed-vocabulary owner response reception patterns without leaking raw talk.
+pub(crate) fn reception_patterns_from_json(raw: &str, owner: &str) -> Vec<serde_json::Value> {
+    let Ok(items) = serde_json::from_str::<Vec<crate::social::ResponseLesson>>(raw) else {
+        return vec![];
+    };
+    let mut by_style: std::collections::BTreeMap<String, (usize, usize, std::collections::BTreeMap<String, usize>, usize)> =
+        std::collections::BTreeMap::new();
+    for item in items.iter().filter(|l| owner.is_empty() || l.speaker.eq_ignore_ascii_case(owner)) {
+        let style = if item.style.trim().is_empty() { "unknown" } else { item.style.trim() };
+        let entry = by_style.entry(style.to_string()).or_default();
+        if item.worked {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+            if !item.outcome.is_empty() {
+                *entry.2.entry(item.outcome.clone()).or_default() += 1;
+            }
+        }
+        entry.3 += item.nova_excerpt.split_whitespace().count();
+    }
+    by_style
+        .into_iter()
+        .map(|(style, (worked, missed, misses, words_sum))| {
+            let total = (worked + missed).max(1);
+            let top_miss = misses
+                .into_iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(k, _)| k)
+                .unwrap_or_default();
+            json!({
+                "style": style,
+                "worked": worked,
+                "missed": missed,
+                "top_miss": top_miss,
+                "avg_words": words_sum / total,
+            })
+        })
+        .collect()
+}
+
 /// Asks for edits for one reply. `loaded` are the skills that this turn gets today, `refused` the
 /// edits already tried for it. Nothing of the answer is checked yet, see [`Edit::checked`].
 pub async fn propose(llm: &dyn Llm, case: &Case, now: &SkillSet, loaded: &[String], lessons: &[Lesson], refused: &[String]) -> Result<Vec<Edit>> {
+    propose_with_patterns(llm, case, now, loaded, lessons, refused, &[]).await
+}
+
+pub(crate) async fn propose_with_patterns(
+    llm: &dyn Llm,
+    case: &Case,
+    now: &SkillSet,
+    loaded: &[String],
+    lessons: &[Lesson],
+    refused: &[String],
+    patterns: &[serde_json::Value],
+) -> Result<Vec<Edit>> {
     let e = &case.entry;
     let q = |s: &str| one_line(s, 600);
     let learned: Vec<_> = lessons.iter().map(|l| json!({"skill": l.skill_name, "lesson": q(&l.lesson), "how_it_went": q(&l.outcome)})).collect();
-    let user = json!({
+    let mut user = json!({
         "skills": now.files,
         "earlier_lessons": learned,
         "skills_in_her_prompt_for_this_turn": loaded,
@@ -203,6 +255,9 @@ pub async fn propose(llm: &dyn Llm, case: &Case, now: &SkillSet, loaded: &[Strin
             "what_went_wrong": e.signals.iter().map(|s| q(&s.evidence)).collect::<Vec<_>>(),
         },
     });
+    if !patterns.is_empty() {
+        user["live_reception_patterns"] = json!(patterns);
+    }
     let a: Answer = judge::ask(llm, SYSTEM, user.to_string()).await?;
     Ok(a.edits.into_iter().take(MAX_EDITS).collect())
 }

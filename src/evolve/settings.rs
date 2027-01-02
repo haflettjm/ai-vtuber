@@ -110,10 +110,7 @@ impl Settings {
             Reviewer::Service => {
                 let cloud_override = !was.model.trim().is_empty()
                     && !was.base_url.trim().is_empty()
-                    && !crate::llm::is_local_url(&was.base_url)
-                    && (same_place(&was.base_url, &cfg.llm.base_url)
-                        || (!was.api_key_env.trim().is_empty()
-                            && std::env::var(&was.api_key_env).ok().is_some_and(|v| !v.trim().is_empty())));
+                    && same_place(&was.base_url, &cfg.llm.base_url);
                 if cloud_override {
                     (was.base_url.clone(), was.model.clone())
                 } else {
@@ -123,8 +120,10 @@ impl Settings {
             Reviewer::Local => (self.address.clone(), self.model.clone()),
         };
         // The name of a key goes only to the place it was set for.
-        let api_key_env = if same_place(&was.base_url, &base_url) {
+        let api_key_env = if same_place(&was.base_url, &base_url) && !was.api_key_env.trim().is_empty() {
             was.api_key_env.clone()
+        } else if same_place(&cfg.llm.base_url, &base_url) {
+            cfg.llm.api_key_env.clone()
         } else {
             String::new()
         };
@@ -183,8 +182,36 @@ mod tests {
         let c = cfg(tmp.path(), "[evolve]\nmodel = 'qwen'\napi_key_env = 'J'");
         let s = Settings::load(&c).0;
         assert_eq!((s.reviewer, s.apply(&c)), (Reviewer::Local, c.evolve.clone()));
-        // The key that was set for this computer does not travel to the service.
-        assert_eq!(Settings { reviewer: Reviewer::Service, ..s }.apply(&c).api_key_env, "");
+        // The key that was set for this computer does not travel to the service; the speaker key stays.
+        assert_eq!(Settings { reviewer: Reviewer::Service, ..s }.apply(&c).api_key_env, "K");
+    }
+
+    #[test]
+    fn service_reviewer_follows_speaker_provider_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = cfg(
+            tmp.path(),
+            "[evolve]\nbase_url = 'https://api.openuncensored.com/v1'\nmodel = 'glm-flash'\napi_key_env = 'OU_API_KEY'",
+        );
+        // Active speaker switched to OpenScale (different host from [evolve]).
+        c.llm.base_url = "https://api.openscale.so/v1".into();
+        c.llm.model = "deepseek/deepseek-v4.1-flash".into();
+        c.llm.api_key_env = "OPENSCALE_API_KEY".into();
+        let applied = Settings { reviewer: Reviewer::Service, idle: true, auto_apply: true, ..Default::default() }.apply(&c);
+        assert_eq!(applied.base_url, "https://api.openscale.so/v1");
+        assert_eq!(applied.model, "deepseek/deepseek-v4.1-flash");
+        assert_eq!(applied.api_key_env, "OPENSCALE_API_KEY");
+        let helper = helper_config(&applied, &c.llm).unwrap();
+        assert_eq!((helper.base_url.as_str(), helper.model.as_str()), ("https://api.openscale.so/v1", "deepseek/deepseek-v4.1-flash"));
+
+        // Active speaker switched to local port 8081.
+        c.llm.base_url = "http://127.0.0.1:8081/v1".into();
+        c.llm.model = "minicpm-o-5.5-uncensored".into();
+        c.llm.api_key_env = "NOVA_LOCAL_LLM_KEY".into();
+        let local = Settings { reviewer: Reviewer::Service, idle: true, auto_apply: true, ..Default::default() }.apply(&c);
+        assert_eq!(local.base_url, "http://127.0.0.1:8081/v1");
+        assert_eq!(local.model, "minicpm-o-5.5-uncensored");
+        assert!(helper_config(&local, &c.llm).is_ok());
     }
 
     #[test]

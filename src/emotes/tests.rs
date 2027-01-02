@@ -270,3 +270,26 @@ async fn switched_off_it_does_nothing() {
     assert!(scene(&e, 0.0, Moment::Joke, &["gesture:dance"], LONG, say("nice dance", owner())).is_empty());
     assert!(e.prompt(Moment::Joke, NOW).is_empty() && e.findings().is_empty());
 }
+
+#[test]
+fn multi_cue_owner_remarks_accumulate_into_findings() {
+    let e = emotes();
+    let row = |w: f64, n: f64, what: What| Row {
+        wall: w,
+        emote: "gesture:wave".into(),
+        moment: Moment::Greeting,
+        who: Who::Owner,
+        what,
+        about: About::Emote,
+        n,
+    };
+    *e.rows.lock().unwrap() = vec![
+        row(NOW, 0.5, What::Liked),
+        row(NOW + 1.0, 0.5, What::Liked),
+    ];
+    assert!(e.findings().is_empty(), "two remarks (weight 1.0) should wait for more evidence");
+    e.rows.lock().unwrap().push(row(NOW + 2.0, 0.5, What::Liked));
+    let f = e.findings();
+    assert_eq!(f.len(), 1);
+    assert_eq!((f[0].emote.as_str(), f[0].likes, f[0].times), ("gesture:wave", true, (3, 3)));
+}

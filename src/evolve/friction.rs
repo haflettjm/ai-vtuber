@@ -7,7 +7,7 @@
 
 use crate::audit::{AuditStore, TurnRecord};
 use crate::events::{
-    Event, CHAT_MESSAGE, FINAL_TEXT, LLM_ERROR, PARTIAL_TEXT, REPLY, SELF_WRONG, SPEECH_END, SPEECH_FILLER, SPEECH_START, THOUGHT, TURN_CANCEL, TYPED_TEXT, USER_TURN,
+    Event, CHAT_MESSAGE, FINAL_TEXT, LLM_ERROR, OPERATOR_DECISION, PARTIAL_TEXT, REPLY, SELF_WRONG, SPEECH_END, SPEECH_FILLER, SPEECH_START, THOUGHT, TURN_CANCEL, TYPED_TEXT, USER_TURN,
 };
 use crate::operator::{is_backchannel, is_explicit_stop};
 use crate::persona::{Mood, MoodConfig};
@@ -285,6 +285,7 @@ fn mine_session(session: &str, events: &[Event], audited: &[TurnRecord], opts: &
     let mut open: Option<usize> = None; // what she is saying now
     let mut mood: Option<Mood> = None;
     let mut last_voice: Option<(f64, Cutter)> = None;
+    let mut pending_op: Option<(f64, String, f64, f64)> = None;
     // They may still be here after a restart, which begins a new log.
     let mut with_minor = young.is_some_and(|at| start - at < crate::age::LASTS);
 
@@ -328,6 +329,7 @@ fn mine_session(session: &str, events: &[Event], audited: &[TurnRecord], opts: &
                     if d["parts"].as_u64() == Some(1) { by = who(&d["speaker"], opts.voice_match); }
                     heard.push(Heard { uid: None, text: e.text().to_string(), who: by, wall: e.wall, to_her: true });
                 }
+                let mut added_correction = false;
                 for h in &heard[fresh..] {
                     if !h.to_her { continue; }
                     let Some(strength) = correction(&h.text) else { continue };
@@ -338,6 +340,33 @@ fn mine_session(session: &str, events: &[Event], audited: &[TurnRecord], opts: &
                         kind: Kind::Correction, strength, who: Who::Owner, wall: h.wall, said: h.text.clone(),
                         evidence: "the owner told her to talk differently, right after this reply".into(),
                     });
+                    added_correction = true;
+                }
+                if !added_correction && by == Who::Owner {
+                    if let Some((op_wall, outcome, conf, wants_shorter)) = pending_op.take() {
+                        if e.wall - op_wall < 8.0 {
+                            let about = said.iter_mut().rev().find(|s| s.started.is_some() || s.replied);
+                            if let Some(s) = about.filter(|s| !s.text.is_empty() && e.wall - s.ended.unwrap_or(s.wall) < CORRECTION_WINDOW_S) {
+                                let nova_words = s.text.split_whitespace().count();
+                                let signal = if outcome == "tuned_out_too_long" && (conf >= 0.68 || wants_shorter >= 0.65) {
+                                    Some((
+                                        "keep it shorter and get to the point".to_string(),
+                                        format!("Jev judged owner tuned_out_too_long ({conf:.2}) right after this reply"),
+                                    ))
+                                } else if outcome == "pushback_friction" && conf >= 0.78 && (wants_shorter >= 0.55 || nova_words >= 28 || crate::evolve::golden::talks_about_herself(&s.text)) {
+                                    Some((
+                                        "drop the excuse or lecture and answer straight in fewer words".to_string(),
+                                        format!("Jev judged owner pushback_friction ({conf:.2}) right after this reply"),
+                                    ))
+                                } else {
+                                    None
+                                };
+                                if let Some((said_note, evidence)) = signal {
+                                    s.signals.push(Signal { kind: Kind::Correction, strength: 0.65, who: Who::Owner, wall: e.wall, said: said_note, evidence });
+                                }
+                            }
+                        }
+                    }
                 }
                 fresh = heard.len();
                 if open.is_some_and(|i| said[i].started.is_none()) { open = None; }
@@ -419,6 +448,18 @@ fn mine_session(session: &str, events: &[Event], audited: &[TurnRecord], opts: &
                         kind: Kind::WrongState, strength: 0.6, who: by, wall: e.wall, said: String::new(),
                         evidence: format!("she was wrong about her own state: she thought {}, but {}", d["thought"].as_str().unwrap_or("?"), d["was"].as_str().unwrap_or("?")),
                     });
+                }
+            }
+            OPERATOR_DECISION => {
+                let addressed = d["scores"]["addressed_to_nova"].as_f64().unwrap_or(0.0);
+                let act = d["action"].as_str().unwrap_or("");
+                if addressed >= 0.65 && matches!(act, "ReplyNow" | "DefaultGap") {
+                    let outcome = d["last_turn_outcome"].as_str().unwrap_or("").to_string();
+                    let conf = d["last_turn_confidence"].as_f64().unwrap_or(0.0);
+                    let wants_shorter = d["scores"]["user_wants_shorter"].as_f64().unwrap_or(0.0);
+                    if matches!(outcome.as_str(), "tuned_out_too_long" | "pushback_friction") {
+                        pending_op = Some((e.wall, outcome, conf, wants_shorter));
+                    }
                 }
             }
             THOUGHT => if let Some(i) = said.iter().rposition(|s| s.ended.is_some()) {
@@ -641,18 +682,20 @@ const WHOLE: [&str; 33] = [
     "be more natural", "talk less", "get to the point",
 ];
 // The sentence begins with this, once the words around it are gone.
-const STARTS: [&str; 25] = [
+const STARTS: [&str; 27] = [
     "stop talking like", "dont talk like", "stop sounding like", "dont sound like", "stop acting like", "dont act like", "stop saying",
     "dont say", "quit saying", "never say", "stop repeating", "dont repeat", "quit repeating", "stop calling me", "dont call me",
     "stop being so", "dont be so", "stop apologizing", "dont apologize", "stop asking", "stop narrating",
     "dont have to call me", "have a real conversation", "have a normal conversation", "be more",
+    "stop doing", "stop moving",
 ];
 // Enough anywhere in the sentence.
-const ANYWHERE: [&str; 20] = [
+const ANYWHERE: [&str; 23] = [
     "you talk too much", "youre talking too much", "you keep saying", "you keep repeating", "you keep asking", "you already said",
     "you said that already", "you didnt answer", "youre not listening", "you arent listening", "not what i asked", "not what i meant",
     "not what i said", "youre repeating yourself", "you repeated yourself", "your answers are too long", "your replies are too long",
     "you didnt do it right", "youre not doing it right", "youre doing it wrong",
+    "wasnt what i asked", "thats not what i asked", "saying it out loud",
 ];
 // Said after "you sound" and the like.
 const MACHINE: [&str; 9] = ["assistant", "robot", "bot", "ai", "chatbot", "chatgpt", "machine", "robotic", "support"];

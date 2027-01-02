@@ -108,6 +108,40 @@ impl Memory {
         self.conn.lock().await.execute("UPDATE skill_lessons SET outcome = ?1 WHERE id = ?2", (outcome, id)).await.map_err(e)?;
         Ok(())
     }
+
+    /// Updates live owner reception counters on the newest approved lesson for `skill_name`.
+    pub async fn note_live_skill_outcome(&self, skill_name: &str, worked: bool) -> Result<Option<(i64, u32, u32)>> {
+        let name = skill_name.trim().trim_end_matches(".md");
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query(
+            "SELECT id, outcome FROM skill_lessons WHERE skill_name = ?1 AND outcome LIKE 'approved%' ORDER BY id DESC LIMIT 1",
+            (name,),
+        ).await.map_err(e)?;
+        let Some(r) = rows.next().await.map_err(e)? else { return Ok(None) };
+        let id = as_i64(&r.get_value(0).map_err(e)?);
+        let cur = as_text(&r.get_value(1).map_err(e)?);
+        let (mut w, mut m) = parse_live_counts(&cur);
+        if worked { w = w.saturating_add(1); } else { m = m.saturating_add(1); }
+        let base = cur.split(" (live:").next().unwrap_or("approved").trim();
+        let next = format!("{base} (live: {w} worked, {m} missed)");
+        conn.execute("UPDATE skill_lessons SET outcome = ?1 WHERE id = ?2", (next.as_str(), id)).await.map_err(e)?;
+        Ok(Some((id, w, m)))
+    }
+}
+
+fn parse_live_counts(outcome: &str) -> (u32, u32) {
+    let Some((_, tail)) = outcome.split_once("(live:") else { return (0, 0) };
+    let body = tail.split(')').next().unwrap_or("");
+    let mut worked = 0u32;
+    let mut missed = 0u32;
+    let parts: Vec<&str> = body.split(',').collect();
+    for p in parts {
+        let mut toks = p.split_whitespace();
+        if let (Some(n), Some(lbl)) = (toks.next().and_then(|s| s.parse::<u32>().ok()), toks.next()) {
+            if lbl.starts_with("worked") { worked = n; } else if lbl.starts_with("missed") { missed = n; }
+        }
+    }
+    (worked, missed)
 }
 
 #[cfg(test)]
@@ -138,6 +172,19 @@ mod tests {
         assert_eq!(all.iter().map(|l| (l.outcome.as_str(), l.evidence_turn_id)).collect::<Vec<_>>(), [("failed: bland", None), ("approved", Some(7))]);
         assert!(mem.forget_lesson(id).await.unwrap() && !mem.forget_lesson(id).await.unwrap());
         assert_eq!(mem.lessons().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_skill_outcome_increments_approved_lesson_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Memory::open(dir.path().join("m.db").to_str().unwrap()).await.unwrap();
+        let l = Lesson { skill_name: "gaming".into(), cue: "boss fight".into(), lesson: "When stuck, pick one tip.".into(), outcome: "approved".into(), ..Default::default() };
+        let id = mem.add_lesson(&l, &emb("boss fight")).await.unwrap();
+        assert_eq!(mem.note_live_skill_outcome("gaming", true).await.unwrap(), Some((id, 1, 0)));
+        assert_eq!(mem.note_live_skill_outcome("gaming", false).await.unwrap(), Some((id, 1, 1)));
+        assert_eq!(mem.note_live_skill_outcome("gaming", false).await.unwrap(), Some((id, 1, 2)));
+        assert_eq!(mem.lessons().await.unwrap()[0].outcome, "approved (live: 1 worked, 2 missed)");
+        assert_eq!(mem.note_live_skill_outcome("missing", false).await.unwrap(), None);
     }
 
     #[tokio::test]

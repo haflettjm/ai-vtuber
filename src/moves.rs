@@ -471,6 +471,11 @@ pub(crate) fn began(name: &str) {
 /// Her owner's thumb for a move: up, down with a reason, or taken away.
 pub(crate) fn thumb(name: &str, good: Option<bool>, reason: Option<Reason>) -> Result<(), String> { library().thumb(name, good, reason) }
 
+/// Records an automated Vision QA verdict on a move so evicted failures still feed `judged-moves.json`.
+pub(crate) fn note_vision_grade(name: &str, good: bool, reason: Option<Reason>) {
+    let _ = library().vision_grade(name, good, reason);
+}
+
 /// Whether a sentence is a remark on a move that was just shown, and if it is praise.
 pub(crate) fn remark(text: &str) -> Option<bool> { reactions::judge(text, false).map(|(good, _)| good) }
 
@@ -778,6 +783,75 @@ pub(crate) fn improvise_background(about: &str) -> bool {
     make(about, None, false, true).is_ok()
 }
 
+/// Saves a multi-threaded RTMW3D video-imitated `.vrma` directly into her library and plays it.
+pub(crate) async fn save_imitated_move(
+    name_hint: &str,
+    about: &str,
+    compiled: crate::motion_engine::CompiledVrma,
+    _report_summary: &str,
+) -> Result<Move, String> {
+    let dir = {
+        let lib = library();
+        lib.dir.clone()
+    };
+    let stem = {
+        let base = slug(name_hint);
+        if base.is_empty() { "watched_dance".to_string() } else { base }
+    };
+    let made_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let unique = {
+        let lib = library();
+        if !lib.has(&stem) && !reserved(&stem) {
+            stem
+        } else {
+            let mut n = 2usize;
+            loop {
+                let cand = format!("{stem}_{n}");
+                if !lib.has(&cand) && !reserved(&cand) {
+                    break cand;
+                }
+                n += 1;
+            }
+        }
+    };
+    let vrma_path = dir.join(format!("{unique}.vrma"));
+    let json_path = dir.join(format!("{unique}.json"));
+    let made = Move {
+        name: unique.clone(),
+        about: about.chars().take(MAX_ABOUT).collect(),
+        seconds: compiled.seconds,
+        looped: false,
+        face: String::new(),
+        auto: false,
+        made: made_ms,
+        looks: compiled.looks.clone(),
+        record: Some(Record {
+            asked_by: AskedBy::Talk,
+            declined: false,
+            prompt: "rtmw3d_imitate".into(),
+            skills: vec![],
+            poses: None,
+            tempo: "rtmw3d".into(),
+            score: compiled.score.clone(),
+            played: 0,
+            finished: 0,
+            private: YOUNG.load(Ordering::Relaxed),
+        }),
+        reactions: vec![],
+    };
+    let meta_bytes = serde_json::to_vec_pretty(&made).map_err(|e| format!("serialize move: {e}"))?;
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    tokio::fs::write(&vrma_path, &compiled.bytes).await.map_err(|e| format!("save .vrma: {e}"))?;
+    tokio::fs::write(&json_path, &meta_bytes).await.map_err(|e| format!("save move json: {e}"))?;
+    {
+        let mut lib = library();
+        lib.moves.push(made.clone());
+    }
+    tell_stages();
+    play(&made.name);
+    Ok(made.listed())
+}
+
 /// The speaker's model tuned for fast plain-line key poses (no runaway reasoning latency).
 pub fn llm_config(speaker: &LlmConfig) -> LlmConfig {
     let local = crate::llm::is_local_url(&speaker.base_url);
@@ -853,13 +927,29 @@ pub(crate) fn cancel() {
     if let Some(task) = library().job.take().and_then(|j| j.task) { task.abort(); }
 }
 
-/// Hands the keyframes to the open stages. Without one it waits for the next stage that opens.
+/// Compiles the checked move spec directly on the multi-threaded Rust Rayon motion engine
+/// (falling back to stage SSE build only if native compilation returns an error).
 async fn build(id: u64, spec: Value) {
     {
         let mut lib = library();
         lib.set(id, Step::Building, "");
         let Some(job) = lib.job.as_mut().filter(|j| j.id == id) else { return };
         job.spec = spec.clone();
+    }
+    if !cfg!(test) {
+        let compile_t0 = Instant::now();
+        match crate::motion_engine::compile_spec_async(spec.clone()).await {
+            Ok(compiled) => {
+                crate::telemetry::record("move_rust_compile_ms", compile_t0.elapsed().as_secs_f64() * 1000.0);
+                if let Ok(made) = keep(id, &compiled.bytes) {
+                    let _ = made;
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("Rust motion compile fallback for job {id}: {e}");
+            }
+        }
     }
     crate::stage::send(json!({ "t": "build", "id": id, "spec": spec }));
     tokio::time::sleep(BUILD_TIME).await;
@@ -968,7 +1058,11 @@ async fn think(llm: &dyn Llm, mut talk: Talk, id: u64, about: &str, seconds: Opt
         ask.push_str("It goes with a line she is saying now: 4 to 10 seconds, unhurried, with clear holds.\n");
     }
     if let Some(s) = seconds { ask.push_str(&format!("It takes {s} seconds.\n")); }
-    if looped { ask.push_str("It repeats seamlessly, so the last pose must match the first pose smoothly.\n"); }
+    if looped {
+        ask.push_str("It repeats seamlessly, so the last pose must match the first pose smoothly.\n");
+    } else {
+        ask.push_str("Optional fine-grained tokens per pose: lel/rel <deg> (elbow swivel), lwr/rwr <p> <y> <r> (wrist), lsh/rsh <elev> <protract> (clavicle), wave <amp> <freq>, hip_circle <r> <freq>, effort <glide|float|dab|flick|slash|press|wring|punch>.\n");
+    }
     let system = if looped { system_prompt() } else { motion::now().prompt_with(know) };
     if let Some(job) = library().job.as_mut().filter(|j| j.id == id) { job.made_with = (version(&system), know.iter().map(know::KnowHow::tag).collect()); }
     let mut messages = vec![Msg::system(system), Msg::user(ask)];
@@ -1142,10 +1236,33 @@ fn read_poses(text: &str, seconds: Option<f64>) -> Result<Value, String> {
                 }
             }
             if part == "hd" && next == "back" { pose.insert("hd".into(), "back".into()); words.next(); continue; }
-            let Some((_, limits)) = POSE_PARTS.iter().find(|p| p.0 == part) else { continue };
+            if part == "effort" {
+                let low = next.to_ascii_lowercase();
+                if ["glide", "float", "dab", "flick", "slash", "press", "wring", "punch"].contains(&low.as_str()) {
+                    pose.insert("effort".into(), low.into());
+                    words.next();
+                }
+                continue;
+            }
+            let extra_limits: Option<&[(f64, f64)]> = match part {
+                "lel" | "rel" => Some(&[(-95.0, 95.0)]),
+                "lwr" | "rwr" => Some(&[(-75.0, 75.0), (-75.0, 75.0), (-75.0, 75.0)]),
+                "lsh" | "rsh" => Some(&[(-35.0, 35.0), (-35.0, 35.0)]),
+                "wave" => Some(&[(0.0, 28.0), (0.2, 3.0)]),
+                "hip_circle" => Some(&[(0.0, 28.0), (0.2, 3.0)]),
+                _ => None,
+            };
+            let Some(limits) = POSE_PARTS.iter().find(|p| p.0 == part).map(|p| p.1).or(extra_limits) else { continue };
             let mut n = vec![];
             while let Some(v) = words.peek().and_then(|w| w.parse::<f64>().ok()).filter(|v| v.is_finite()) { n.push(v); words.next(); }
-            if n.len() == limits.len() { pose.insert(part.into(), n.iter().zip(*limits).map(|(v, (low, high))| v.clamp(*low, *high)).collect::<Vec<_>>().into()); }
+            if n.len() == limits.len() {
+                if matches!(part, "lel" | "rel") {
+                    let (low, high) = limits[0];
+                    pose.insert(part.into(), n[0].clamp(low, high).into());
+                } else {
+                    pose.insert(part.into(), n.iter().zip(limits).map(|(v, (low, high))| v.clamp(*low, *high)).collect::<Vec<_>>().into());
+                }
+            }
         }
         if pose.is_empty() { continue; }
         // After a full spin, 0 means facing the front, not spinning back.
@@ -1174,7 +1291,19 @@ fn mirror(mut spec: Value) -> Value {
             // Which of the numbers point to a side.
             let sides: &[usize] = match part.as_str() { "hp" | "tn" | "go" => &[0], "to" | "hd" => &[1, 2], _ => &[] };
             for &i in sides { if let Some(n) = v.get(i).and_then(Value::as_f64) { v[i] = (0.0 - n).into(); } }
-            let part = match part.as_bytes() { [b'l', x] => format!("r{}", *x as char), [b'r', x] => format!("l{}", *x as char), _ => part };
+            let part = match part.as_bytes() {
+                [b'l', x] => format!("r{}", *x as char),
+                [b'r', x] => format!("l{}", *x as char),
+                _ => match part.as_str() {
+                    "lel" => "rel".into(),
+                    "rel" => "lel".into(),
+                    "lwr" => "rwr".into(),
+                    "rwr" => "lwr".into(),
+                    "lsh" => "rsh".into(),
+                    "rsh" => "lsh".into(),
+                    _ => part,
+                },
+            };
             (part, v)
         }).collect();
     }
@@ -1714,5 +1843,19 @@ pub(crate) mod tests {
         reset_for_test();
         assert!(!can_improvise_now(Duration::from_secs(35)));
         assert!(!improvise_background("playful slow hip sway into confident hair flip"));
+    }
+
+    #[test]
+    fn native_rust_compiler_builds_valid_vrma_from_poses() {
+        let spec = read_poses(
+            "4 happy easy\n0.6 hp 8 -6 2 to 4 -6 8 lh waist rh wave rel 20 wave 8 0.9 effort glide\n1.5 hp -8 -8 2 to 4 6 -8 lh head rh chest lel -18\n2.8 hp 0 0 0 lh rest rh cheek rf peace",
+            Some(4.0),
+        )
+        .unwrap();
+        let compiled = crate::motion_engine::compile_spec_blocking(&spec).unwrap();
+        let extras = check_file(&compiled.bytes).unwrap();
+        assert!(extras.is_object() || extras.is_null());
+        assert!(compiled.seconds > 1.5, "expected compiled VRMA seconds > 1.5s, got {}", compiled.seconds);
+        assert!(compiled.bytes.len() > 256, "expected non-trivial VRMA bytes");
     }
 }

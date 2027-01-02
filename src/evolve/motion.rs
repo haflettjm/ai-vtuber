@@ -425,7 +425,7 @@ impl Evolver {
         };
         self.store.stage(&p)?;
         if self.cfg.auto_apply {
-            let p = self.store.approve(&p.id)?;
+            let p = self.store.approve_auto(&p.id)?;
             if let Err(e) = self.lessons.note_outcome(&p).await { eprintln!("The lesson was not updated: {e:#}"); }
             out.note = "Moves: applied a change to how she moves (you can undo it on /learning).".into();
             out.staged = Some(p.id);

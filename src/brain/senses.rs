@@ -159,8 +159,8 @@ impl Brain {
     }
 
     /// Reads the latest decoded incoming Mumble call video frame if fresh within `max_age_s`.
-    pub(super) fn read_mumble_incoming_frame(max_age_s: f64) -> Option<(String, Arc<str>)> {
-        let meta_raw = std::fs::read_to_string("data/mumble/incoming.json").ok()?;
+    pub(super) async fn read_mumble_incoming_frame(max_age_s: f64) -> Option<(String, Arc<str>)> {
+        let meta_raw = tokio::fs::read_to_string("data/mumble/incoming.json").await.ok()?;
         let meta: serde_json::Value = serde_json::from_str(&meta_raw).ok()?;
         let frame_wall = meta["wall"].as_f64()?;
         if (wall() - frame_wall) > max_age_s {
@@ -172,7 +172,7 @@ impl Brain {
             .filter(|s| !s.is_empty())
             .unwrap_or("caller")
             .to_string();
-        let bytes = std::fs::read("data/mumble/incoming-latest.jpg").ok()?;
+        let bytes = tokio::fs::read("data/mumble/incoming-latest.jpg").await.ok()?;
         if bytes.is_empty() {
             return None;
         }
@@ -312,12 +312,30 @@ impl Brain {
                         append: false,
                     }).await;
                 }
+                if g.score == 5 && !g.clipping && slide <= 4.0 && !brain.young.here(wall()) {
+                    crate::moves::note_vision_grade(&move_name, true, None);
+                }
                 if is_auto && (g.score <= 2 || g.clipping || slide > 6.0) {
+                    if !brain.young.here(wall()) {
+                        let reason = if slide > 6.0 {
+                            Some(crate::moves::Reason::OffBalance)
+                        } else if jolt > 16.0 {
+                            Some(crate::moves::Reason::Jerky)
+                        } else if g.note.to_ascii_lowercase().contains("stiff") {
+                            Some(crate::moves::Reason::Stiff)
+                        } else {
+                            Some(crate::moves::Reason::WrongMove)
+                        };
+                        crate::moves::note_vision_grade(&move_name, false, reason);
+                    }
                     crate::moves::evict_auto_move(&move_name);
                     brain.social.remove_move_grades(std::slice::from_ref(&move_name));
                     return;
                 }
             } else if is_auto && slide > 6.0 {
+                if !brain.young.here(wall()) {
+                    crate::moves::note_vision_grade(&move_name, false, Some(crate::moves::Reason::OffBalance));
+                }
                 crate::moves::evict_auto_move(&move_name);
                 return;
             }

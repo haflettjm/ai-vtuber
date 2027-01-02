@@ -367,3 +367,19 @@ fn the_examples_in_the_motion_skills_are_good_moves() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+#[tokio::test]
+async fn motion_auto_apply_writes_and_remains_undoable() {
+    let mut r = room(vec![edit(RULE)], NEW_TWIRL, numbers(0.4, 0.25), "new").await;
+    r.me.cfg.auto_apply = true;
+    let out = r.run().await;
+    let id = out.staged.clone().unwrap_or_else(|| panic!("{out:?}"));
+    let p = r.me.store.load(&id).unwrap();
+    assert_eq!(p.state, State::Approved);
+    assert!(r.me.store.motion_text().contains(RULE));
+    assert_eq!(fs::read_to_string(&r.own).unwrap(), p.after);
+    assert_eq!(r.lessons().await, [(LESSONS.to_string(), "approved".to_string())]);
+    r.me.store.undo(&id).unwrap();
+    assert_eq!(r.me.store.motion_text(), BUILT_IN);
+    assert!(!r.own.exists());
+}
+

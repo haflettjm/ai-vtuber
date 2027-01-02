@@ -471,7 +471,7 @@ impl Learner {
     fn save(&self, last: &LastRun) {
         let mut b = self.book.lock().unwrap();
         if last.idle {
-            if last.ended > 0.0 && matches!(last.how, End::Talk | End::CutOff) && last.spent.tokens() == 0 {
+            if last.ended > 0.0 && matches!(last.how, End::Talk | End::CutOff | End::Failed) && last.spent.tokens() == 0 {
                 if let Some(pos) = b.idle_runs.iter().rposition(|r| r.0 == last.started) {
                     b.idle_runs.remove(pos);
                 }

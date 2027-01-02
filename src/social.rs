@@ -415,6 +415,15 @@ pub struct ActiveWorkLoop {
     pub awaiting_review: bool,
 }
 
+/// Live reception tally for one skill based on addressed owner turns.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SkillReception {
+    pub worked: u32,
+    pub missed: u32,
+    pub last_outcome: String,
+    pub updated_wall: f64,
+}
+
 #[derive(Debug, Default)]
 struct SocialState {
     temperament: SessionTemperament,
@@ -427,6 +436,7 @@ struct SocialState {
     last_relative_tone: Option<String>,
     last_shown_actions: Vec<(String, f64)>,
     lessons: VecDeque<ResponseLesson>,
+    skill_reception: BTreeMap<String, SkillReception>,
 }
 
 fn lesson_visible(vis: &str, allow_sensitive: bool, allow_neutral: bool) -> bool {
@@ -457,20 +467,46 @@ impl SharedContext {
         }
     }
 
-    /// Appends a judged response lesson if not a duplicate of the latest entry.
+    /// Appends a judged response lesson if this `turn_id` has not already been recorded.
     /// Returns the bounded list when updated so the caller can persist it to SQLite.
     pub fn record_lesson(&self, lesson: ResponseLesson) -> Option<Vec<ResponseLesson>> {
         let mut s = self.inner.lock().unwrap();
-        if let Some(last) = s.lessons.back() {
-            if lesson.turn_id > 0 && last.turn_id == lesson.turn_id && last.outcome == lesson.outcome {
-                return None;
-            }
+        if lesson.turn_id > 0 && s.lessons.iter().any(|l| l.turn_id == lesson.turn_id) {
+            return None;
         }
         if s.lessons.len() >= RESPONSE_LESSONS_MAX {
             s.lessons.pop_front();
         }
         s.lessons.push_back(lesson);
         Some(s.lessons.iter().cloned().collect())
+    }
+
+    /// Updates per-skill live owner reception counts and returns `(skill, worked, missed)`.
+    pub fn record_skill_reception(&self, skills: &[String], worked: bool, outcome: &str, now: f64) -> Vec<(String, u32, u32)> {
+        let mut s = self.inner.lock().unwrap();
+        let mut out = Vec::with_capacity(skills.len());
+        for raw in skills {
+            let name = raw.trim().trim_end_matches(".md");
+            if name.is_empty() {
+                continue;
+            }
+            let entry = s.skill_reception.entry(name.to_string()).or_default();
+            if worked {
+                entry.worked = entry.worked.saturating_add(1);
+            } else {
+                entry.missed = entry.missed.saturating_add(1);
+            }
+            entry.last_outcome = outcome.to_string();
+            entry.updated_wall = now;
+            out.push((name.to_string(), entry.worked, entry.missed));
+        }
+        out
+    }
+
+    /// Clears a skill's live reception counters after an automatic rollback.
+    pub fn reset_skill_reception(&self, skill_name: &str) {
+        let key = skill_name.trim().trim_end_matches(".md");
+        self.inner.lock().unwrap().skill_reception.remove(key);
     }
 
     pub fn note_room_turn(&self, name: &str, channel: &str, now: f64) {
@@ -936,6 +972,7 @@ impl SharedContext {
                 "rant_momentum": (rant_momentum * 100.0).round() / 100.0,
                 "recent": recent_lessons,
             },
+            "skill_reception": s.skill_reception,
             "work_loop": s.work_loop,
         })
     }

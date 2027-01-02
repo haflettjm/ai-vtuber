@@ -250,6 +250,62 @@ pub(crate) enum Cue {
     Turn(i16, usize),
     /// Streamer-mode camera shot and optional movement.
     Camera(&'static str, &'static str, usize),
+    /// Fine-grained live 60 Hz canonical mannequin target.
+    Mannequin(serde_json::Value, usize),
+}
+
+/// Parses `{mannequin: ...}` or `{pose: ...}` into a structured JSON target for the 60 Hz mannequin.
+pub(crate) fn parse_mannequin_cue(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "clear" || trimmed == "rest" {
+        return Some(serde_json::json!("clear"));
+    }
+    if !trimmed.contains('=') {
+        let preset = match trimmed.replace(['-', ' '], "_").as_str() {
+            "sassy_hip" | "hips" | "hands_on_hips" => serde_json::json!({"lh":"waist","rh":"waist","lf":"soft","rf":"soft","hp":[7,0,2],"to":[3,0,-4],"effort":"glide"}),
+            "body_wave" | "wave_body" => serde_json::json!({"wave":[12,0.85],"hp":[6,-4,3],"lh":"waist","rh":"out","effort":"float"}),
+            "shy_chin" | "shy" => serde_json::json!({"lh":"chin","lf":"soft","hd":[6,10,-8],"to":[4,-6,0],"effort":"float"}),
+            "cheek_pose" | "cheek" => serde_json::json!({"rh":"cheek","rf":"soft","hd":[4,-10,6],"effort":"glide"}),
+            "cat_paws" | "paws" => serde_json::json!({"lh":"paws","rh":"paws","lf":"fist","rf":"fist","to":[6,0,0],"effort":"dab"}),
+            _ => serde_json::json!({"rh": trimmed, "rf": "soft"}),
+        };
+        return Some(preset);
+    }
+    let mut map = serde_json::Map::new();
+    for tok in trimmed.split_whitespace() {
+        let Some((k, v)) = tok.split_once('=') else { continue };
+        match k {
+            "lh" | "rh" | "lf" | "rf" | "ll" | "rl" | "effort" => {
+                if v.contains(',') {
+                    let nums: Vec<f64> = v.split(',').filter_map(|p| p.parse::<f64>().ok()).collect();
+                    if nums.len() == 3 {
+                        map.insert(k.into(), serde_json::json!(nums));
+                    }
+                } else {
+                    map.insert(k.into(), serde_json::json!(v));
+                }
+            }
+            "hd" if v == "back" => {
+                map.insert(k.into(), serde_json::json!("back"));
+            }
+            "lel" | "rel" | "lk" | "rk" | "weight" | "turn_deg" | "crouch" | "sway" | "hold" => {
+                if let Ok(n) = v.parse::<f64>() {
+                    map.insert(k.into(), serde_json::json!(n));
+                }
+            }
+            "to" | "hd" | "hp" | "pelvis" | "lwr" | "rwr" | "lsh" | "rsh" | "wave" | "hip_circle" => {
+                let nums: Vec<f64> = v.split(',').filter_map(|p| p.parse::<f64>().ok()).collect();
+                if !nums.is_empty() && nums.len() <= 3 {
+                    map.insert(k.into(), serde_json::json!(nums));
+                }
+            }
+            _ => {}
+        }
+    }
+    (!map.is_empty()).then_some(serde_json::Value::Object(map))
 }
 
 /// Canonicalizes a single composable facial-rig token (artist morphs + ARKit equivalents).
@@ -561,6 +617,11 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
                         cues.push(Cue::Camera(shot, movement, spoken_chars));
                     }
                 }
+                Some(("mannequin" | "pose", spec)) => {
+                    if let Some(goal) = parse_mannequin_cue(spec) {
+                        cues.push(Cue::Mannequin(goal, spoken_chars));
+                    }
+                }
                 None => {
                     if tag == "pause" || tag == "beat" {
                         out.push_str("[pause]");
@@ -842,9 +903,52 @@ pub fn parse(raw: &str) -> Option<(Script, Validation)> {
     parse_compact(cleaned)
 }
 
+/// Strips malformed pipe-less uppercase `MOOD:` prefixes (e.g. `MOOD:flirty_tease Twerk?`)
+/// while leaving normal prose like `Mood: ruined.` intact.
+fn strip_bare_uppercase_mood(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    let Some(rest) = trimmed.strip_prefix("MOOD:") else { return raw };
+    if let Some((first_line, tail)) = rest.split_once('\n') {
+        let header_words: Vec<&str> = first_line.split_whitespace().collect();
+        if !header_words.is_empty()
+            && header_words.len() <= 3
+            && header_words
+                .iter()
+                .all(|w| w.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+            && !tail.trim().is_empty()
+        {
+            return tail.trim_start();
+        }
+    }
+    let mut after = rest.trim_start();
+    for i in 0..3 {
+        let end = after.find(char::is_whitespace).unwrap_or(after.len());
+        let tok = &after[..end];
+        let is_mood_tok = !tok.is_empty()
+            && tok.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+        if !is_mood_tok {
+            break;
+        }
+        let next = after[end..].trim_start();
+        if next.is_empty() {
+            return "";
+        }
+        if i == 0 || next.starts_with(|c: char| c.is_ascii_uppercase() || matches!(c, '{' | '[' | '"' | '\'')) {
+            after = next;
+            if next.starts_with(|c: char| c.is_ascii_uppercase() || matches!(c, '{' | '[' | '"' | '\'')) {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    after
+}
+
 /// Plain reply spoken as-is when the actor pass fails twice.
 pub fn fallback(reply: &str) -> (Script, Validation) {
-    let (text, removed) = clean_tags(split_mood_note(reply).map_or(reply, |(_, words)| words));
+    let words = split_mood_note(reply).map_or_else(|| strip_bare_uppercase_mood(reply), |(_, words)| words);
+    let (text, removed) = clean_tags(words);
     (
         Script { lines: vec![Line { emotion: "neutral".into(), text }], mood: None },
         Validation { removed_tags: removed, fixed_emotions: 0, fallback: true },
@@ -1085,5 +1189,13 @@ mod tests {
         assert!(!cleaned[cleaned.find('}').unwrap()..].contains('\u{2014}'), "{cleaned}");
         assert!(!cleaned[cleaned.find('}').unwrap()..].contains('\u{2013}'), "{cleaned}");
         assert!(cleaned.contains("Hold on, watch this, cleaner footwork!"), "{cleaned}");
+    }
+
+    #[test]
+    fn strip_bare_uppercase_mood_keeps_normal_prose() {
+        assert_eq!(fallback("MOOD:flirty_tease Twerk?").0.lines[0].text, "Twerk?");
+        assert_eq!(fallback("MOOD: rumba Another go?").0.lines[0].text, "Another go?");
+        assert_eq!(fallback("MOOD: lazy tease So you were just gonna stand there, huh?").0.lines[0].text, "So you were just gonna stand there, huh?");
+        assert_eq!(fallback("Mood: ruined.").0.lines[0].text, "Mood: ruined.");
     }
 }
