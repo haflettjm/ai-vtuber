@@ -267,7 +267,7 @@ pub(crate) fn move_key(name: &str, about: &str, made_up: bool) -> Option<String>
 }
 
 /// The key of a cue that the avatar acted out.
-fn cue_key(cmd: &Value) -> Option<String> {
+pub(crate) fn cue_key(cmd: &Value) -> Option<String> {
     let (kind, name) = match cmd["op"].as_str()? { "gesture" => ("gesture", cmd["name"].as_str()?), "expression" => ("face", cmd["emotion"].as_str()?), _ => return None };
     let key = format!("{kind}:{name}");
     if words::known(&key) { return Some(key); }
@@ -397,6 +397,51 @@ impl Emotes {
             if let Some(at) = PAGE.lock().unwrap().filter(|at| t - at < 30.0) { w.disturb(at); }
             w.settle(t, wall, listening, hears)
         };
+        self.keep(mem, rows).await
+    }
+
+    /// Records high-confidence Jev response outcomes for recently shown emotes and moves.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_jev_outcome(
+        &self,
+        mem: &Memory,
+        is_owner: bool,
+        moment: Moment,
+        shown: &[String],
+        outcome: &str,
+        conf: f64,
+        wall: f64,
+    ) -> Result<()> {
+        if !self.watching() || conf < 0.56 || shown.is_empty() {
+            return Ok(());
+        }
+        let what = match outcome {
+            "landed_warm" | "rant_hooked" => What::Liked,
+            "fell_flat" | "pushback_friction" | "tuned_out_too_long" => What::Disliked,
+            _ => return Ok(()),
+        };
+        let valid: Vec<&String> = shown.iter().filter(|k| words::known(k)).collect();
+        if valid.is_empty() {
+            return Ok(());
+        }
+        let n = (1.0 / valid.len() as f64).clamp(0.2, 1.0);
+        let who = if is_owner { Who::Owner } else { Who::Others };
+        let rows: Vec<Row> = valid
+            .into_iter()
+            .map(|emote| Row {
+                wall,
+                emote: emote.clone(),
+                moment,
+                who,
+                what,
+                about: if (emote.starts_with("move:") || emote.starts_with("kind:")) && conf >= 0.68 {
+                    About::Emote
+                } else {
+                    About::Words
+                },
+                n,
+            })
+            .collect();
         self.keep(mem, rows).await
     }
 

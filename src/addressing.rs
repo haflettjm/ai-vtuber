@@ -64,6 +64,19 @@ impl Exchange {
         self.answering.clear();
     }
 
+    /// Populates Nova's previous utterance metadata without mutating call turn-continuation state.
+    pub fn fill_last_nova(&self, st: &mut OperatorState, now: Instant) {
+        st.nova_spoke_to = self.spoke_to.clone();
+        st.nova_last_line = self.said.clone();
+        st.nova_last_words = st.nova_last_line.split_whitespace().count();
+        st.nova_was_ranting = st.nova_last_words >= 32;
+        st.nova_asked_question = st.nova_last_line.trim_end().ends_with('?');
+        if let Some(at) = self.spoke_at {
+            let s = if st.nova_currently_speaking { 0.0 } else { now.duration_since(at).as_secs_f64() };
+            st.seconds_since_nova_spoke = Some(st.seconds_since_nova_spoke.map_or(s, |old| old.min(s)));
+        }
+    }
+
     /// Fills in what is known around the newest line, then remembers it. `people` are the others
     /// in the call; `pending` says earlier lines still wait to be answered together with this one.
     pub fn judge(&mut self, st: &mut OperatorState, line: &str, mut people: Vec<String>, pending: bool, threshold: f64, now: Instant) {
@@ -75,12 +88,7 @@ impl Exchange {
         }
         st.newest_line = line.to_string();
         st.people = people;
-        st.nova_spoke_to = self.spoke_to.clone();
-        st.nova_last_line = self.said.clone();
-        if let Some(at) = self.spoke_at {
-            let s = if st.nova_currently_speaking { 0.0 } else { now.duration_since(at).as_secs_f64() };
-            st.seconds_since_nova_spoke = Some(st.seconds_since_nova_spoke.map_or(s, |old| old.min(s)));
-        }
+        self.fill_last_nova(st, now);
         st.others_since = self.since.iter().any(|(who, _)| !shares_name(who, &me));
         st.speaking_to_nova = self.for_her.as_ref().is_some_and(|(who, at)| {
             let wait = if unnamed(who) { ANSWER_WAIT / 3 } else { ANSWER_WAIT };

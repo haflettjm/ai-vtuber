@@ -129,6 +129,8 @@ impl Brain {
                 "stream_highlight".into(),
                 "viewer_profile".into(),
                 "visual_media".into(),
+                "visual_memory".into(),
+                "response_lesson".into(),
                 "thinker".into(),
             ]),
             exclude_titles: exclude_lore_titles.to_vec(),
@@ -179,7 +181,7 @@ impl Brain {
     }
 
     /// Asks the dedicated vision model for a short factual description of attached pictures.
-    pub(super) async fn describe_pictures(&self, query: &str, pictures: &[Arc<str>], source_label: &str) -> Option<String> {
+    pub(super) async fn describe_pictures(&self, query: &str, pictures: &[Arc<str>], source_label: &str, persist_rag: bool) -> Option<String> {
         let vision = self.vision.as_ref()?;
         let temporal = if pictures.len() > 1 {
             format!(
@@ -221,7 +223,7 @@ impl Brain {
                         let now = wall();
                         self.social.record_capability("vision_eyes", true, "", now);
                         let should_rag = self.social.note_visual_observation(source_label, text, now);
-                        if should_rag && !self.young.here(now) {
+                        if persist_rag && should_rag && !self.young.here(now) {
                             let vis = self.turn_visibility();
                             let _ = self.ingest_rag(crate::memory::RagDocInput {
                                 doc_key: format!("visual:{}:{}", self.session, (now as u64) / 45),

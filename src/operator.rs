@@ -84,6 +84,14 @@ pub struct CandidateOption {
     pub meaning: String,
 }
 
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// What the operator knows about the moment. It is sent to Jev as JSON, so the field names are part
 /// of the questions in [`Operator::build_request_body`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -123,6 +131,18 @@ pub struct OperatorState {
     /// What she last said, whoever it was for.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nova_last_line: String,
+    /// Word count of Nova's previous line.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub nova_last_words: usize,
+    /// True when Nova's previous line ran long (32+ words).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nova_was_ranting: bool,
+    /// True when Nova's previous line ended with a question.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nova_asked_question: bool,
+    /// Recent body actions, gestures, or custom moves Nova showed just before this turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nova_last_actions: Vec<String>,
     /// Someone other than this speaker has talked since she last spoke.
     #[serde(default)]
     pub others_since: bool,
@@ -180,6 +200,30 @@ pub struct OperatorScores {
     /// The utterance mentions a concrete non-sensitive external topic worth reading up on later.
     #[serde(default)]
     pub curiosity_worthy: f64,
+    /// Nova's previous reply or action landed well with the speaker.
+    #[serde(default)]
+    pub reply_landed_well: f64,
+    /// Nova's previous reply or action fell flat, confused, or bothered the speaker.
+    #[serde(default)]
+    pub reply_fell_flat: f64,
+    /// The speaker leaned into a longer take or rant and wants Nova to keep cooking.
+    #[serde(default)]
+    pub user_engaged_with_rant: f64,
+    /// The speaker tuned out, brushed off a wordy reply, or wants shorter answers.
+    #[serde(default)]
+    pub user_wants_shorter: f64,
+    /// The speaker is using dry irony or sarcasm.
+    #[serde(default)]
+    pub subtext_sarcastic: f64,
+    /// The speaker is playfully teasing or roasting Nova.
+    #[serde(default)]
+    pub subtext_roasting: f64,
+    /// The speaker is testing, grading, or coaching Nova on memory, moves, voice, or tools.
+    #[serde(default)]
+    pub subtext_testing: f64,
+    /// The speaker is tired, stressed, hurting, or venting about a real problem.
+    #[serde(default)]
+    pub subtext_venting: f64,
 }
 
 /// What to do with a line that came while she was silent.
@@ -483,6 +527,93 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         0.15
     };
 
+    let has_prev = !state.nova_last_line.trim().is_empty();
+    let prev_rant = state.nova_was_ranting || state.nova_last_words >= 32;
+    let reply_landed_well = if has_prev
+        && [
+            "haha", "lmao", "lol", "good one", "funny", "love that", "nice", "real", "true",
+            "fair", "better", "like that one", "lot better", "great", "keep going", "cook",
+        ]
+        .iter()
+        .any(|p| low_utter.contains(p))
+    {
+        0.78
+    } else {
+        0.15
+    };
+    let reply_fell_flat = if has_prev
+        && [
+            "shut up", "annoying", "not funny", "dumb", "weird", "cringe", "what was that",
+            "what are you talking about", "no idea what", "makes no sense", "moving on",
+        ]
+        .iter()
+        .any(|p| low_utter.contains(p))
+    {
+        0.76
+    } else {
+        0.12
+    };
+    let user_engaged_with_rant = if has_prev
+        && prev_rant
+        && reply_fell_flat < 0.5
+        && (words.len() >= 8
+            || ["keep going", "tell me more", "so true", "facts", "literally", "nah because", "wait why"]
+                .iter()
+                .any(|p| low_utter.contains(p)))
+    {
+        0.74
+    } else {
+        0.12
+    };
+    let short_brushoff = prev_rant
+        && words.len() <= 2
+        && ["k", "ok", "okay", "whatever", "sure", "cool", "bro", "nah"].contains(&joined.as_str());
+    let user_wants_shorter = if has_prev
+        && (short_brushoff
+            || ["tl;dr", "tldr", "too long", "wrap it up", "stop yapping", "shorter", "keep it short", "get to the point"]
+                .iter()
+                .any(|p| low_utter.contains(p)))
+    {
+        0.82
+    } else {
+        0.08
+    };
+    let subtext_venting = if ["rough day", "stressed", "tired", "sad", "depressed", "overwhelmed", "burned out"]
+        .iter()
+        .any(|p| low_utter.contains(p))
+    {
+        0.80
+    } else {
+        0.08
+    };
+    let subtext_testing = if [
+        "can you remember", "do you even", "test ", "prove it", "what did i say", "try again",
+        "/10", "better", "rate that", "your mood", "remembering stuff",
+    ]
+    .iter()
+    .any(|p| low_utter.contains(p))
+    {
+        0.76
+    } else {
+        0.10
+    };
+    let subtext_roasting = if ["skill issue", "ratio", "bozo", "clown", "washed", "roasted", "bro really", "yapping"]
+        .iter()
+        .any(|p| low_utter.contains(p))
+    {
+        0.74
+    } else {
+        0.12
+    };
+    let subtext_sarcastic = if ["yeah right", "sure buddy", "totally", "obviously", "love how"]
+        .iter()
+        .any(|p| low_utter.contains(p))
+    {
+        0.68
+    } else {
+        0.10
+    };
+
     OperatorScores {
         turn_complete,
         addressed_to_nova,
@@ -497,59 +628,69 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         sets_boundary,
         flirt_banter,
         curiosity_worthy,
+        reply_landed_well,
+        reply_fell_flat,
+        user_engaged_with_rant,
+        user_wants_shorter,
+        subtext_sarcastic,
+        subtext_roasting,
+        subtext_testing,
+        subtext_venting,
+    }
+}
+
+/// Maps atomic prior-turn reception `Noul` scores into one deterministic outcome label and strength.
+pub fn derive_outcome(has_prev: bool, scores: &OperatorScores) -> (String, f64) {
+    if !has_prev {
+        return (String::new(), 0.0);
+    }
+    if scores.user_wants_shorter >= 0.60 && scores.user_wants_shorter >= scores.reply_landed_well {
+        return ("tuned_out_too_long".into(), scores.user_wants_shorter);
+    }
+    if scores.reply_fell_flat >= 0.66 && (scores.user_wants_floor >= 0.65 || scores.sets_boundary >= 0.60) {
+        return ("pushback_friction".into(), scores.reply_fell_flat);
+    }
+    if scores.reply_fell_flat >= 0.55 && scores.reply_fell_flat > scores.reply_landed_well {
+        return ("fell_flat".into(), scores.reply_fell_flat);
+    }
+    if scores.user_engaged_with_rant >= 0.60 && scores.reply_landed_well >= 0.50 {
+        return ("rant_hooked".into(), scores.user_engaged_with_rant.max(scores.reply_landed_well));
+    }
+    if scores.reply_landed_well >= 0.56 {
+        return ("landed_warm".into(), scores.reply_landed_well);
+    }
+    let calm = (1.0 - scores.reply_landed_well.max(scores.reply_fell_flat)).clamp(0.35, 0.85);
+    ("neutral_continue".into(), calm)
+}
+
+/// Maps atomic subtext `Noul` scores into one primary pragmatic label and strength.
+pub fn derive_subtext(scores: &OperatorScores) -> (String, f64) {
+    if scores.subtext_venting >= 0.60 {
+        return ("venting_care".into(), scores.subtext_venting);
+    }
+    let mut best = ("", 0.0_f64);
+    for (label, score) in [
+        ("testing_nova", scores.subtext_testing),
+        ("sarcastic_dry", scores.subtext_sarcastic),
+        ("playful_roast", scores.subtext_roasting),
+    ] {
+        if score > best.1 {
+            best = (label, score);
+        }
+    }
+    if best.1 >= 0.55 {
+        (best.0.into(), best.1)
+    } else {
+        ("sincere".into(), (1.0 - best.1).clamp(0.50, 0.90))
     }
 }
 
 fn local_social_outcome(state: &OperatorState) -> (String, f64) {
-    if state.nova_last_line.trim().is_empty() {
-        return (String::new(), 0.0);
-    }
-    let low = state.user_utterance.to_ascii_lowercase();
-    if ["haha", "lmao", "lol", "good one", "funny", "love that", "nice", "real", "true", "fair"]
-        .iter()
-        .any(|p| low.contains(p))
-    {
-        ("landed_warm".into(), 0.72)
-    } else if ["shut up", "annoying", "not funny", "stop", "dumb", "weird", "cringe", "whatever"]
-        .iter()
-        .any(|p| low.contains(p))
-    {
-        ("pushback_friction".into(), 0.70)
-    } else if ["huh", "what was that", "makes no sense", "moving on", "anyway"]
-        .iter()
-        .any(|p| low.contains(p))
-    {
-        ("fell_flat".into(), 0.62)
-    } else {
-        ("neutral_continue".into(), 0.55)
-    }
+    derive_outcome(!state.nova_last_line.trim().is_empty(), &local_evaluate(state))
 }
 
 fn local_subtext(state: &OperatorState) -> (String, f64) {
-    let low = state.user_utterance.to_ascii_lowercase();
-    if ["rough day", "stressed", "tired", "sad", "depressed", "overwhelmed", "burned out"]
-        .iter()
-        .any(|p| low.contains(p))
-    {
-        ("venting_care".into(), 0.78)
-    } else if ["can you remember", "do you even", "test ", "prove it", "what did i say"]
-        .iter()
-        .any(|p| low.contains(p))
-    {
-        ("testing_nova".into(), 0.72)
-    } else if ["skill issue", "ratio", "bozo", "clown", "washed", "roasted", "bro really"]
-        .iter()
-        .any(|p| low.contains(p))
-    {
-        ("playful_roast".into(), 0.70)
-    } else if ["yeah right", "sure buddy", "totally", "obviously", "love how"]
-        .iter()
-        .any(|p| low.contains(p))
-    {
-        ("sarcastic_dry".into(), 0.64)
-    } else {
-        ("sincere".into(), 0.58)
-    }
+    derive_subtext(&local_evaluate(state))
 }
 
 fn local_commit(state: &OperatorState) -> String {
@@ -598,11 +739,10 @@ struct SystemOneResp {
 }
 
 #[derive(Debug, Deserialize)]
-// Supports both Noul (probability 0..1) and Choice (selected option + confidence).
+// Supports both Noul (probability 0..1) and Choice (selected option).
 struct SystemOneAnswer {
     noul: Option<f64>,
     choice: Option<String>,
-    confidence: Option<f64>,
 }
 
 impl Operator {
@@ -761,15 +901,36 @@ impl Operator {
             "instructions": "Which single posture or move should Nova commit both her voice and her actions to for `user_utterance`, given `nova_stance` and `recent_exchange`?",
             "criteria": choice_criteria
         }));
-        questions.insert("speaker_subtext".into(), json!({
-            "type": "choice",
-            "instructions": "What is the primary pragmatic subtext behind `user_utterance`?",
+        questions.insert("subtext_sarcastic".into(), json!({
+            "type": "noul",
+            "instructions": "Is the speaker in `user_utterance` using dry irony or sarcasm, saying the opposite of what they literally mean?",
             "criteria": {
-                "sincere": "Straightforward question, statement, or genuine conversation.",
-                "sarcastic_dry": "Dry irony, deadpan sarcasm, or saying the opposite of what they mean.",
-                "playful_roast": "Teasing, friendly banter, or lighthearted roasting.",
-                "testing_nova": "Checking whether Nova remembers, pays attention, or actually has a capability.",
-                "venting_care": "Tired, frustrated, stressed, or sharing something personal wanting empathy."
+                "true": "Dry irony, deadpan sarcasm, or mock praise.",
+                "false": "Literal speech, direct feedback, playful trash-talk that means what it says, or sincere talk."
+            }
+        }));
+        questions.insert("subtext_roasting".into(), json!({
+            "type": "noul",
+            "instructions": "Is the speaker in `user_utterance` playfully teasing, bantering with, or roasting Nova?",
+            "criteria": {
+                "true": "Friendly trash-talk, cheeky teasing, or playful roasting meant as banter.",
+                "false": "Sincere conversation, technical testing, real frustration, or neutral talk."
+            }
+        }));
+        questions.insert("subtext_testing".into(), json!({
+            "type": "noul",
+            "instructions": "Is the speaker in `user_utterance` testing, grading, or coaching Nova on her memory, body movement, voice, or capabilities?",
+            "criteria": {
+                "true": "Evaluating how a move or reply looked, scoring it, asking her to try again, or checking what she remembers or can see.",
+                "false": "Ordinary hangout banter, gaming, or casual conversation without evaluating Nova."
+            }
+        }));
+        questions.insert("subtext_venting".into(), json!({
+            "type": "noul",
+            "instructions": "Is the speaker in `user_utterance` tired, stressed, hurting, or venting about a real problem where they need warmth?",
+            "criteria": {
+                "true": "Sharing real stress, exhaustion, sadness, or personal trouble.",
+                "false": "Normal conversation, jokes, gaming tilt, or testing Nova."
             }
         }));
         questions.insert("curiosity_worthy".into(), json!({
@@ -781,14 +942,36 @@ impl Operator {
             }
         }));
         if !state.nova_last_line.trim().is_empty() {
-            questions.insert("last_turn_outcome".into(), json!({
-                "type": "choice",
-                "instructions": "Based on `user_utterance`, how did the speaker react to Nova's previous line `nova_last_line`?",
+            questions.insert("reply_landed_well".into(), json!({
+                "type": "noul",
+                "instructions": "Based on `user_utterance`, did Nova's previous reply in `nova_last_line` (and any `nova_last_actions`) land well with the speaker?",
                 "criteria": {
-                    "landed_warm": "Amused, engaged, laughing, pleased, or happily riffing off it.",
-                    "neutral_continue": "Normal topic continuation with no strong positive or negative reaction.",
-                    "fell_flat": "Confused, ignored Nova's line, or moved on awkwardly.",
-                    "pushback_friction": "Annoyed, pushing back sharply, correcting her tone, or shutting down a bit."
+                    "true": "The speaker laughed, praised it, said it was better, agreed warmly, played along with the bit, or answered her thread with clear interest.",
+                    "false": "The speaker was confused, unimpressed, critical, annoyed, brushed it off dryly, or changed the subject because it missed."
+                }
+            }));
+            questions.insert("reply_fell_flat".into(), json!({
+                "type": "noul",
+                "instructions": "Based on `user_utterance`, did Nova's previous reply in `nova_last_line` (and any `nova_last_actions`) fall flat, miss the mark, confuse, or bother the speaker?",
+                "criteria": {
+                    "true": "The speaker asked what she was talking about, scored or critiqued it poorly, called out an error, sounded annoyed, or rejected the bit.",
+                    "false": "The speaker enjoyed it, riffed along, or continued the conversation normally without friction."
+                }
+            }));
+            questions.insert("user_engaged_with_rant".into(), json!({
+                "type": "noul",
+                "instructions": "Based on `user_utterance` and `nova_last_words`, is the speaker enjoying Nova talking at length, sharing hot takes, or ranting, inviting her to keep cooking?",
+                "criteria": {
+                    "true": "The speaker debates her take with energy, asks her to elaborate, laughs at her rant, or matches her multi-sentence energy.",
+                    "false": "Nova's last line was short, or the speaker gave a brief neutral or dry reply without leaning into a rant."
+                }
+            }));
+            questions.insert("user_wants_shorter".into(), json!({
+                "type": "noul",
+                "instructions": "Based on `user_utterance` and `nova_was_ranting`, is the speaker tuning out, brushing off a wordy reply, or signaling Nova talked too long and should keep it shorter?",
+                "criteria": {
+                    "true": "The speaker tells her to wrap up, gives a flat one-word brush-off like 'k' or 'whatever' to a long rant, or sounds impatient with length.",
+                    "false": "The speaker is engaged, asking questions, replying substantively, or Nova did not talk too long."
                 }
             }));
         }
@@ -835,6 +1018,14 @@ impl Operator {
             sets_boundary: parsed.answers.get("sets_boundary").and_then(|a| a.noul).unwrap_or(0.0),
             flirt_banter: parsed.answers.get("flirt_banter").and_then(|a| a.noul).unwrap_or(0.0),
             curiosity_worthy: parsed.answers.get("curiosity_worthy").and_then(|a| a.noul).unwrap_or(0.0),
+            reply_landed_well: parsed.answers.get("reply_landed_well").and_then(|a| a.noul).unwrap_or(0.0),
+            reply_fell_flat: parsed.answers.get("reply_fell_flat").and_then(|a| a.noul).unwrap_or(0.0),
+            user_engaged_with_rant: parsed.answers.get("user_engaged_with_rant").and_then(|a| a.noul).unwrap_or(0.0),
+            user_wants_shorter: parsed.answers.get("user_wants_shorter").and_then(|a| a.noul).unwrap_or(0.0),
+            subtext_sarcastic: parsed.answers.get("subtext_sarcastic").and_then(|a| a.noul).unwrap_or(0.0),
+            subtext_roasting: parsed.answers.get("subtext_roasting").and_then(|a| a.noul).unwrap_or(0.0),
+            subtext_testing: parsed.answers.get("subtext_testing").and_then(|a| a.noul).unwrap_or(0.0),
+            subtext_venting: parsed.answers.get("subtext_venting").and_then(|a| a.noul).unwrap_or(0.0),
         };
         let committed_move = parsed
             .answers
@@ -842,8 +1033,8 @@ impl Operator {
             .and_then(|a| a.choice.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| local_commit(state));
-        let (last_turn_outcome, last_turn_confidence) = gate_choice(&parsed.answers, "last_turn_outcome", "neutral_continue");
-        let (speaker_subtext, subtext_confidence) = gate_choice(&parsed.answers, "speaker_subtext", "sincere");
+        let (last_turn_outcome, last_turn_confidence) = derive_outcome(!state.nova_last_line.trim().is_empty(), &scores);
+        let (speaker_subtext, subtext_confidence) = derive_subtext(&scores);
         let model = parsed.model.unwrap_or_else(|| self.cfg.model.clone());
         Ok((scores, committed_move, (last_turn_outcome, last_turn_confidence), (speaker_subtext, subtext_confidence), model, parsed.usage))
     }
@@ -918,23 +1109,6 @@ impl Operator {
             subtext_confidence,
         }
     }
-}
-
-fn gate_choice(answers: &HashMap<String, SystemOneAnswer>, key: &str, fallback: &str) -> (String, f64) {
-    let Some(ans) = answers.get(key) else {
-        return (String::new(), 0.0);
-    };
-    let conf = ans.confidence.unwrap_or(0.0);
-    if conf < 0.50 {
-        return (fallback.to_string(), conf);
-    }
-    let choice = ans
-        .choice
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback);
-    (choice.to_string(), conf)
 }
 
 #[cfg(test)]
@@ -1086,7 +1260,7 @@ mod tests {
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
-        let mut buf = vec![0u8; 8192];
+        let mut buf = vec![0u8; 32768];
         let mut total = 0usize;
         loop {
             let n = stream.read(&mut buf[total..]).await.unwrap();
@@ -1362,20 +1536,42 @@ mod tests {
     }
 
     #[test]
-    fn request_body_batches_social_questions_and_gates_low_confidence() {
+    fn request_body_batches_atomic_nouls_and_derives_outcomes() {
         let op = Operator::from_config(OperatorConfig { backend: "local".into(), ..Default::default() });
-        let mut s = st("haha good one, check the new elden ring patch notes", false);
+        let mut s = st("That was better, 4.5/10, try again, I like that one a lot better", false);
+        let body_no_prev = op.build_request_body(&s);
+        let qs_no_prev = body_no_prev["questions"].as_object().unwrap();
+        assert!(qs_no_prev.contains_key("subtext_testing"));
+        assert!(qs_no_prev.contains_key("curiosity_worthy"));
+        assert!(!qs_no_prev.contains_key("reply_landed_well"));
+        assert!(!qs_no_prev.contains_key("last_turn_outcome"));
+        assert!(!qs_no_prev.contains_key("speaker_subtext"));
+
         s.nova_last_line = "Cold pizza wins every time.".into();
+        s.nova_last_words = 5;
         let body = op.build_request_body(&s);
         let qs = body["questions"].as_object().unwrap();
-        assert!(qs.contains_key("speaker_subtext"));
-        assert!(qs.contains_key("curiosity_worthy"));
-        assert!(qs.contains_key("last_turn_outcome"));
-        let mut ans = HashMap::new();
-        ans.insert("last_turn_outcome".into(), SystemOneAnswer { noul: None, choice: Some("pushback_friction".into()), confidence: Some(0.32) });
-        assert_eq!(gate_choice(&ans, "last_turn_outcome", "neutral_continue"), ("neutral_continue".into(), 0.32));
-        ans.insert("last_turn_outcome".into(), SystemOneAnswer { noul: None, choice: Some("landed_warm".into()), confidence: Some(0.84) });
-        assert_eq!(gate_choice(&ans, "last_turn_outcome", "neutral_continue"), ("landed_warm".into(), 0.84));
-        assert!(local_evaluate(&s).curiosity_worthy >= 0.65);
+        assert!(qs.contains_key("reply_landed_well"));
+        assert!(qs.contains_key("reply_fell_flat"));
+        assert!(qs.contains_key("user_engaged_with_rant"));
+        assert!(qs.contains_key("user_wants_shorter"));
+        assert!(qs.contains_key("subtext_sarcastic"));
+        assert!(qs.contains_key("subtext_roasting"));
+        assert!(qs.contains_key("subtext_venting"));
+
+        let sc = local_evaluate(&s);
+        assert!(sc.reply_landed_well >= 0.6, "landed={}", sc.reply_landed_well);
+        assert!(sc.subtext_testing >= 0.6, "testing={}", sc.subtext_testing);
+        assert_eq!(derive_outcome(true, &sc).0, "landed_warm");
+        assert_eq!(derive_subtext(&sc).0, "testing_nova");
+
+        let rant_hook = OperatorScores { reply_landed_well: 0.72, user_engaged_with_rant: 0.81, ..Default::default() };
+        assert_eq!(derive_outcome(true, &rant_hook).0, "rant_hooked");
+        let tuned_out = OperatorScores { user_wants_shorter: 0.79, reply_landed_well: 0.20, ..Default::default() };
+        assert_eq!(derive_outcome(true, &tuned_out).0, "tuned_out_too_long");
+        let fell_flat = OperatorScores { reply_fell_flat: 0.68, reply_landed_well: 0.15, ..Default::default() };
+        assert_eq!(derive_outcome(true, &fell_flat).0, "fell_flat");
+        let pushback = OperatorScores { reply_fell_flat: 0.75, user_wants_floor: 0.80, ..Default::default() };
+        assert_eq!(derive_outcome(true, &pushback).0, "pushback_friction");
     }
 }

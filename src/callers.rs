@@ -212,6 +212,9 @@ impl VocalBaseline {
 pub struct SocialFingerprint {
     pub humor_counts: BTreeMap<String, u32>,
     pub banter_score: f64,
+    pub rant_appetite: f64,
+    pub worked_styles: Vec<String>,
+    pub flat_styles: Vec<String>,
     pub liked_actions: Vec<String>,
     pub flat_actions: Vec<String>,
     pub topics: Vec<String>,
@@ -231,6 +234,17 @@ impl SocialFingerprint {
         if let Some(style) = self.top_style() {
             parts.push(format!("leans {style}"));
         }
+        if self.rant_appetite >= 0.24 {
+            parts.push("enjoys longer rants and hot takes".to_string());
+        } else if self.rant_appetite <= -0.24 {
+            parts.push("prefers punchy shorter replies".to_string());
+        }
+        if !self.worked_styles.is_empty() {
+            parts.push(format!("responds well to {}", self.worked_styles.join(", ")));
+        }
+        if !self.flat_styles.is_empty() {
+            parts.push(format!("dials out on {}", self.flat_styles.join(", ")));
+        }
         if !self.liked_actions.is_empty() {
             parts.push(format!("likes {}", self.liked_actions.join(", ")));
         }
@@ -242,6 +256,22 @@ impl SocialFingerprint {
         }
         (!parts.is_empty()).then(|| format!("Social taste: {}.", parts.join("; ")))
     }
+}
+
+/// Bundled turn judgment metrics recorded onto a caller's social fingerprint.
+pub struct SocialTurnEval<'a> {
+    pub vocal_stats: Option<crate::asr::VocalStats>,
+    pub subtext: &'a str,
+    pub subtext_conf: f64,
+    pub outcome: &'a str,
+    pub outcome_conf: f64,
+    pub rant_engaged: f64,
+    pub wants_shorter: f64,
+    pub nova_style: &'a str,
+    pub shown_actions: &'a [String],
+    pub topic_hint: Option<&'a str>,
+    pub source_turn: i64,
+    pub now: f64,
 }
 
 impl Default for Caller {
@@ -1191,28 +1221,26 @@ Propose only sourced reciprocal events (`shared_activity`, `reciprocal_banter`, 
         self.update_from_thinker(tag, change, 0, "neutral", now).await
     }
 
+    /// True when the saved caller record shows a clear preference for shorter replies.
+    pub async fn caller_prefers_short(&self, tag: &SpeakerTag) -> bool {
+        let Some((k, persistent)) = active_key(tag) else { return false };
+        let c = if persistent {
+            self.load().await.ok().and_then(|mut m| m.remove(&k))
+        } else {
+            self.sessions.lock().unwrap().get(&k).cloned()
+        };
+        c.is_some_and(|caller| caller.social.rant_appetite <= -0.25)
+    }
+
     /// Updates a known caller's adaptive vocal baseline and social taste fingerprint from one
     /// evaluated turn. Returns a relative tone-shift description if the utterance departs from
     /// this caller's established baseline.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn record_social_turn(
-        &self,
-        tag: &SpeakerTag,
-        vocal_stats: Option<crate::asr::VocalStats>,
-        subtext: &str,
-        subtext_conf: f64,
-        outcome: &str,
-        outcome_conf: f64,
-        shown_actions: &[String],
-        topic_hint: Option<&str>,
-        source_turn: i64,
-        now: f64,
-    ) -> Result<Option<String>> {
+    pub async fn record_social_turn(&self, tag: &SpeakerTag, eval: SocialTurnEval<'_>) -> Result<Option<String>> {
         let Some((k, persistent)) = active_key(tag) else { return Ok(None) };
-        let relative = self.mutate_by_key(&k, persistent, now, |c, is_owner| {
-            let rel = vocal_stats.and_then(|vs| c.vocal.update_and_describe(vs));
-            if subtext_conf >= 0.50 && !subtext.trim().is_empty() {
-                let s = subtext.trim().to_string();
+        let relative = self.mutate_by_key(&k, persistent, eval.now, |c, is_owner| {
+            let rel = eval.vocal_stats.and_then(|vs| c.vocal.update_and_describe(vs));
+            if eval.subtext_conf >= 0.50 && !eval.subtext.trim().is_empty() {
+                let s = eval.subtext.trim().to_string();
                 *c.social.humor_counts.entry(s.clone()).or_insert(0) += 1;
                 if matches!(s.as_str(), "playful_roast" | "sarcastic_dry") {
                     c.social.banter_score = (c.social.banter_score + 0.12).clamp(-1.0, 1.0);
@@ -1220,26 +1248,44 @@ Propose only sourced reciprocal events (`shared_activity`, `reciprocal_banter`, 
                     c.social.banter_score = (c.social.banter_score - 0.15).clamp(-1.0, 1.0);
                 }
             }
-            if outcome_conf >= 0.50 && !shown_actions.is_empty() {
-                let push_unique = |list: &mut Vec<String>, item: &str| {
-                    let clean = item.trim();
-                    if clean.is_empty() || list.iter().any(|x| x == clean) {
-                        return;
+            if eval.rant_engaged >= 0.60 {
+                c.social.rant_appetite = (c.social.rant_appetite + 0.18).clamp(-1.0, 1.0);
+            }
+            if eval.wants_shorter >= 0.60 {
+                c.social.rant_appetite = (c.social.rant_appetite - 0.28).clamp(-1.0, 1.0);
+            }
+            let push_unique = |list: &mut Vec<String>, item: &str| {
+                let clean = item.trim();
+                if clean.is_empty() || list.iter().any(|x| x == clean) {
+                    return;
+                }
+                if list.len() >= 6 {
+                    list.remove(0);
+                }
+                list.push(clean.to_string());
+            };
+            if eval.outcome_conf >= 0.50 && !eval.nova_style.trim().is_empty() {
+                match eval.outcome {
+                    "landed_warm" | "rant_hooked" => {
+                        c.social.flat_styles.retain(|x| x != eval.nova_style);
+                        push_unique(&mut c.social.worked_styles, eval.nova_style);
                     }
-                    if list.len() >= 6 {
-                        list.remove(0);
+                    "fell_flat" | "tuned_out_too_long" | "pushback_friction" => {
+                        push_unique(&mut c.social.flat_styles, eval.nova_style);
                     }
-                    list.push(clean.to_string());
-                };
-                match outcome {
-                    "landed_warm" => {
-                        for a in shown_actions {
+                    _ => {}
+                }
+            }
+            if eval.outcome_conf >= 0.50 && !eval.shown_actions.is_empty() {
+                match eval.outcome {
+                    "landed_warm" | "rant_hooked" => {
+                        for a in eval.shown_actions {
                             c.social.flat_actions.retain(|x| x != a);
                             push_unique(&mut c.social.liked_actions, a);
                         }
                     }
-                    "fell_flat" | "pushback_friction" => {
-                        for a in shown_actions {
+                    "fell_flat" | "pushback_friction" | "tuned_out_too_long" => {
+                        for a in eval.shown_actions {
                             if !c.social.liked_actions.iter().any(|x| x == a) {
                                 push_unique(&mut c.social.flat_actions, a);
                             }
@@ -1248,7 +1294,7 @@ Propose only sourced reciprocal events (`shared_activity`, `reciprocal_banter`, 
                     _ => {}
                 }
             }
-            if let Some(topic) = topic_hint.map(str::trim).filter(|t| t.len() >= 4 && !sensitive(t)) {
+            if let Some(topic) = eval.topic_hint.map(str::trim).filter(|t| t.len() >= 4 && !sensitive(t)) {
                 let clean: String = topic.chars().take(48).collect();
                 if !c.social.topics.iter().any(|t| t.eq_ignore_ascii_case(&clean)) {
                     if c.social.topics.len() >= 6 {
@@ -1257,13 +1303,16 @@ Propose only sourced reciprocal events (`shared_activity`, `reciprocal_banter`, 
                     c.social.topics.push(clean);
                 }
             }
-            if outcome_conf >= 0.58 {
-                match outcome {
-                    "landed_warm" => {
-                        c.push_event(is_owner, source_turn, "jev_landed_warm", 1.2, 0.8, "line landed warmly", now);
+            if eval.outcome_conf >= 0.56 {
+                match eval.outcome {
+                    "landed_warm" | "rant_hooked" => {
+                        c.push_event(is_owner, eval.source_turn, "jev_landed_warm", 1.2, 0.8, "line landed warmly", eval.now);
                     }
                     "pushback_friction" => {
-                        c.push_event(is_owner, source_turn, "jev_friction", -1.4, -1.6, "social pushback", now);
+                        c.push_event(is_owner, eval.source_turn, "jev_friction", -1.4, -1.6, "social pushback", eval.now);
+                    }
+                    "tuned_out_too_long" => {
+                        c.push_event(is_owner, eval.source_turn, "jev_too_long", -0.5, -0.4, "wanted shorter replies", eval.now);
                     }
                     _ => {}
                 }
@@ -1596,13 +1645,52 @@ mod tests {
         let dawg = who("dawg");
         let base_loud = crate::asr::VocalStats { active_dbfs: -14.0, mean_pitch_st: Some(6.0), spread_st: 2.0, active_wps: 3.0 };
         for i in 0..3 {
-            callers.record_social_turn(&k5, Some(base_loud), "playful_roast", 0.85, "landed_warm", 0.82, &["gesture:smirk".into()], Some("elden ring"), 10 + i, 100.0 + i as f64).await.unwrap();
+            callers.record_social_turn(&k5, SocialTurnEval {
+                vocal_stats: Some(base_loud),
+                subtext: "playful_roast",
+                subtext_conf: 0.85,
+                outcome: "landed_warm",
+                outcome_conf: 0.82,
+                rant_engaged: 0.0,
+                wants_shorter: 0.0,
+                nova_style: "quip",
+                shown_actions: &["gesture:smirk".into()],
+                topic_hint: Some("elden ring"),
+                source_turn: 10 + i,
+                now: 100.0 + i as f64,
+            }).await.unwrap();
         }
         let quiet = crate::asr::VocalStats { active_dbfs: -24.0, mean_pitch_st: Some(6.0), spread_st: 1.5, active_wps: 1.5 };
-        let rel = callers.record_social_turn(&k5, Some(quiet), "sincere", 0.7, "neutral_continue", 0.6, &[], None, 20, 120.0).await.unwrap();
+        let rel = callers.record_social_turn(&k5, SocialTurnEval {
+            vocal_stats: Some(quiet),
+            subtext: "sincere",
+            subtext_conf: 0.7,
+            outcome: "neutral_continue",
+            outcome_conf: 0.6,
+            rant_engaged: 0.0,
+            wants_shorter: 0.0,
+            nova_style: "take",
+            shown_actions: &[],
+            topic_hint: None,
+            source_turn: 20,
+            now: 120.0,
+        }).await.unwrap();
         assert!(rel.as_deref().is_some_and(|s| s.contains("quieter") && s.contains("slower")), "got {rel:?}");
 
-        callers.record_social_turn(&dawg, Some(quiet), "sarcastic_dry", 0.8, "fell_flat", 0.8, &["gesture:wave".into()], None, 30, 130.0).await.unwrap();
+        callers.record_social_turn(&dawg, SocialTurnEval {
+            vocal_stats: Some(quiet),
+            subtext: "sarcastic_dry",
+            subtext_conf: 0.8,
+            outcome: "fell_flat",
+            outcome_conf: 0.8,
+            rant_engaged: 0.0,
+            wants_shorter: 0.0,
+            nova_style: "rant",
+            shown_actions: &["gesture:wave".into()],
+            topic_hint: None,
+            source_turn: 30,
+            now: 130.0,
+        }).await.unwrap();
         let k5_neutral = callers.heard_with_relationship(&k5, "Sam", 131.0, RelationshipPromptOpts {
             global_flirtiness: 80, young_turn: false, scene: SceneKind::VoiceCall,
             allowed_visibilities: &["neutral", "public"], turn_flirt_spark: false, candidate_topic: None, topic_changed_away: false,

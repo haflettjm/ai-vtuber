@@ -83,8 +83,8 @@ min_skill_similarity = 0.68  # slightly looser so follow-ups and topic skills la
 fact_merge_distance = 0.08 # a new fact this close to an old one replaces it
 thinker_effort = "off"     # disable reasoning on single-GPU local llama-server so Thinker never starves Speaker
 proactive = true           # may bring something up by herself after a silence; how often is in [brain.talk]
-idle_s = 40                # silence before she brings something up, with one person or in a quiet call
-proactive_cooldown_s = 75  # minimum gap between things it says on its own
+idle_s = 22                # silence before she brings something up, with one person or in a quiet call
+proactive_cooldown_s = 45  # minimum gap between things it says on its own
 summarize_every_turns = 16 # turns between automatic episode summaries
 story_max_chars = 3600     # story of earlier talks in every prompt (about 900 tokens at most); older parts are compacted
 memory_half_life_days = 30 # an unused memory counts half as fresh after this long; it is never deleted by itself
@@ -243,7 +243,7 @@ one_system = true          # its chat template refuses instructions later in the
 reasoning_effort = "off"   # her replies come without reasoning, so they stay quick
 reasoning_budget_tokens = 0
 temperature = 0.88
-max_tokens = 220
+max_tokens = 420
 timeout_s = 90
 warm_idle_s = 480
 
@@ -358,7 +358,7 @@ model = "glm-5.3-flash-uncensored"
 api_key_env = "OU_API_KEY"
 reasoning_effort = "off"
 temperature = 0.90
-max_tokens = 500
+max_tokens = 700
 timeout_s = 25
 [brains.llm.extra_body]
 routing = { compliance = ["zdr"] }
@@ -379,3 +379,21 @@ reasoning_effort = "low"
 temperature = 0.88
 max_tokens = 1200
 timeout_s = 35
+
+[[brains]]
+key = "minicpm-o55-uncensored"
+label = "MiniCPM-o 5.5 Uncensored (Fast Speaker + Vision)"
+note = "AtomicChat MiniCPM-o 5.5 35B-A3B Uncensored (local llama-server or Colab tunnel) with vision and zero thinking delay."
+thinks = false
+[brains.llm]
+base_url = "http://127.0.0.1:8080/v1"
+model = "minicpm-o-5.5-uncensored"
+api_key_env = "NOVA_LOCAL_LLM_KEY"
+one_system = true
+vision = "on"
+reasoning_effort = "off"
+temperature = 0.88
+max_tokens = 700
+timeout_s = 35
+[brains.llm.extra_body]
+chat_template_kwargs = { enable_thinking = false }

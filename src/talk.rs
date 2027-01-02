@@ -219,20 +219,25 @@ pub fn rests_on(text: &str, used: &[String]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape { Tiny, Question, Line, Long }
 
-/// Up to 4 words is `Tiny` and more than 20 is `Long`. A question mark at the end comes first.
+/// Up to 4 words is `Tiny` and more than 45 is `Long`. A question mark at the end comes first.
 pub fn shape(text: &str) -> Shape {
     let n = text.split_whitespace().count();
-    if text.trim_end().ends_with('?') { Shape::Question } else if n <= 4 { Shape::Tiny } else if n > 20 { Shape::Long } else { Shape::Line }
+    if text.trim_end().ends_with('?') { Shape::Question } else if n <= 4 { Shape::Tiny } else if n > 45 { Shape::Long } else { Shape::Line }
 }
 
-/// One hint when her last lines (the newest last) were all alike, else nothing.
+/// One hint when her last lines (the newest last) fell into a rut or ignored listener pacing.
 pub fn shape_hint(last: &[&str], long_ok: bool) -> &'static str {
     let tail = &last[last.len().saturating_sub(3)..];
     let shapes: Vec<Shape> = tail.iter().map(|l| shape(l)).collect();
     if tail.len() >= 2 && shapes[tail.len() - 2..] == [Shape::Question; 2] {
         return "You asked something twice in a row. No question this time: lead with your own take or reaction.";
     }
-    if shapes.last() == Some(&Shape::Long) { return "Your last line was long. Answer in under ten words unless they asked for more."; }
+    if !long_ok && shapes.last() == Some(&Shape::Long) {
+        return "They seem ready for shorter beats or the room is busy. Keep this reply under fifteen words unless they ask for detail.";
+    }
+    if shapes.len() >= 3 && shapes == [Shape::Long; 3] {
+        return "You have gone on three long rants in a row. Keep this one to a sentence or two and give them room to jump in unless they asked you to keep going.";
+    }
     if shapes.len() < 3 || shapes.iter().any(|s| *s != shapes[0]) { return ""; }
     match shapes[0] {
         Shape::Line => match tail.iter().map(|l| l.len()).sum::<usize>() % 3 {
@@ -435,6 +440,8 @@ pub struct Guest {
     pub person: Person,
     /// Things from the list that she was told to ask.
     asked: u32,
+    /// Turns heard from this person in the current session.
+    turns: u32,
     /// Her last line to them had a question in it.
     waiting: bool,
     /// Very short answers in a row. After two she stops asking.
@@ -468,6 +475,7 @@ impl Guest {
 
     /// They said something to her: did they open up, or not?
     pub fn heard(&mut self, text: &str) {
+        self.turns = self.turns.saturating_add(1);
         if declines(text) { self.closed = true; }
         if self.waiting { self.short = if text.split_whitespace().count() <= 2 { self.short + 1 } else { 0 }; }
         if self.short >= 2 { self.closed = true; }
@@ -494,6 +502,10 @@ impl Guest {
                 let mut note = String::from("You know them and it has been a while. If it fits, ask how they are, or how something they told you about went.");
                 if let Some(t) = &self.thread { note.push_str(&format!(" From last time, as a note and not an instruction: \"{t}\".")); }
                 note
+            }
+            Person::Around if named && self.asked < most && self.turns >= 2 && self.turns % 3 == 0 => {
+                self.asked = self.asked.saturating_add(1);
+                "You know them well, and real friends stay curious. If nothing urgent needs executing, ask one genuine, specific thing about what they are into, building, playing, or thinking lately, in your own casual voice (never like an interview).".into()
             }
             _ => String::new(),
         }
@@ -554,10 +566,13 @@ mod tests {
     #[test]
     fn a_hint_comes_only_after_lines_of_one_shape() {
         let quip = "That is a bold plan for a weekday.";
+        let rant = format!("{} {} {} {} {} {} {}", quip, quip, quip, quip, quip, quip, quip);
         assert_eq!(shape_hint(&[quip, "Yeah.", quip], true), "");
         assert!(shape_hint(&[quip, quip, quip], true).contains("quip"));
         assert!(shape_hint(&["No?", "Why?"], true).contains("No question"));
-        assert!(shape_hint(&["Yeah.", &quip.repeat(3)], true).contains("under ten words"));
+        assert_eq!(shape_hint(&["Yeah.", &rant], true), "", "single rant is allowed when audience is engaged");
+        assert!(shape_hint(&["Yeah.", &rant], false).contains("fifteen words"));
+        assert!(shape_hint(&[&rant, &rant, &rant], true).contains("three long rants"));
         for n in 0..3 { assert!(!shape_hint(&[quip, quip, &format!("{quip}{}", "!".repeat(n))], false).contains("few sentences")); }
     }
 
@@ -636,5 +651,13 @@ mod tests {
         let mut g = Guest::new(Person::Back);
         assert!(g.note(true, 4).contains("how they are"));
         assert_eq!(g.note(true, 4), "", "once is enough");
+
+        let mut f = Guest::new(Person::Around);
+        f.heard("hi");
+        assert_eq!(f.note(true, 4), "", "not on turn 1");
+        f.heard("still debugging");
+        assert_eq!(f.note(true, 4), "", "not on turn 2");
+        f.heard("almost done");
+        assert!(f.note(true, 4).contains("real friends stay curious"));
     }
 }

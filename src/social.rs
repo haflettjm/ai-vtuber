@@ -20,6 +20,26 @@ const CURIOSITY_MAX_RECENT: usize = 24;
 const CURIOSITY_IDLE_MIN_S: f64 = 90.0;
 const CURIOSITY_COOLDOWN_S: f64 = 600.0;
 const CURIOSITY_DAILY_LIMIT: u32 = 12;
+const RESPONSE_LESSONS_MAX: usize = 80;
+
+/// One persisted judgment of how a previous Nova reply or action landed with a speaker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ResponseLesson {
+    pub turn_id: i64,
+    pub wall: f64,
+    pub speaker: String,
+    pub visibility: String,
+    pub worked: bool,
+    pub outcome: String,
+    /// One of "rant", "question", "move_bit", "quip", or "take".
+    pub style: String,
+    pub nova_excerpt: String,
+    pub actions: Vec<String>,
+    pub user_excerpt: String,
+    pub score: f64,
+    pub takeaway: String,
+}
 
 /// Vision grade recorded after a custom `.vrma` move plays on the 3D stage.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -36,32 +56,53 @@ pub struct MoveGrade {
 struct SessionTemperament {
     social_momentum: f64,
     patience: f64,
+    rant_momentum: f64,
     updated_wall: f64,
 }
 
 impl SessionTemperament {
-    fn decayed(&self, now: f64) -> (f64, f64) {
+    fn decayed_all(&self, now: f64) -> (f64, f64, f64) {
         if self.updated_wall <= 0.0 || now <= self.updated_wall {
-            return (self.social_momentum.clamp(-1.0, 1.0), self.patience.clamp(-1.0, 1.0));
+            return (
+                self.social_momentum.clamp(-1.0, 1.0),
+                self.patience.clamp(-1.0, 1.0),
+                self.rant_momentum.clamp(-1.0, 1.0),
+            );
         }
         let elapsed = (now - self.updated_wall).max(0.0);
         let factor = 0.5_f64.powf(elapsed / TEMPERAMENT_HALF_LIFE_S);
         (
             (self.social_momentum * factor).clamp(-1.0, 1.0),
             (self.patience * factor).clamp(-1.0, 1.0),
+            (self.rant_momentum * factor).clamp(-1.0, 1.0),
         )
+    }
+
+    fn decayed(&self, now: f64) -> (f64, f64) {
+        let (m, p, _) = self.decayed_all(now);
+        (m, p)
     }
 
     fn apply_outcome(&mut self, outcome: &str, conf: f64, now: f64) {
         if conf < 0.50 {
             return;
         }
-        let (mut m, mut p) = self.decayed(now);
+        let (mut m, mut p, mut r) = self.decayed_all(now);
         let w = conf.clamp(0.50, 1.0);
         match outcome {
             "landed_warm" => {
                 m += 0.22 * w;
                 p += 0.10 * w;
+            }
+            "rant_hooked" => {
+                m += 0.24 * w;
+                p += 0.12 * w;
+                r += 0.30 * w;
+            }
+            "tuned_out_too_long" => {
+                m -= 0.10 * w;
+                p -= 0.18 * w;
+                r -= 0.38 * w;
             }
             "fell_flat" => {
                 m -= 0.14 * w;
@@ -74,6 +115,7 @@ impl SessionTemperament {
         }
         self.social_momentum = m.clamp(-1.0, 1.0);
         self.patience = p.clamp(-1.0, 1.0);
+        self.rant_momentum = r.clamp(-1.0, 1.0);
         self.updated_wall = now;
     }
 
@@ -81,16 +123,26 @@ impl SessionTemperament {
         if !matches!(kind, "laugh" | "cheer") {
             return;
         }
-        let (m, p) = self.decayed(now);
+        let (m, p, r) = self.decayed_all(now);
         self.social_momentum = (m + 0.18).clamp(-1.0, 1.0);
         self.patience = (p + 0.08).clamp(-1.0, 1.0);
+        self.rant_momentum = r;
         self.updated_wall = now;
     }
 
     fn note_interrupted(&mut self, now: f64) {
-        let (m, p) = self.decayed(now);
+        let (m, p, r) = self.decayed_all(now);
         self.social_momentum = m;
         self.patience = (p - 0.16).clamp(-1.0, 1.0);
+        self.rant_momentum = r;
+        self.updated_wall = now;
+    }
+
+    fn note_rant_interrupted(&mut self, now: f64) {
+        let (m, p, r) = self.decayed_all(now);
+        self.social_momentum = m;
+        self.patience = (p - 0.16).clamp(-1.0, 1.0);
+        self.rant_momentum = (r - 0.28).clamp(-1.0, 1.0);
         self.updated_wall = now;
     }
 
@@ -105,12 +157,16 @@ impl SessionTemperament {
     }
 
     fn directive(&self, now: f64) -> Option<String> {
-        let (m, p) = self.decayed(now);
-        if m.abs() < 0.25 && p.abs() < 0.25 {
+        let (m, p, r) = self.decayed_all(now);
+        if m.abs() < 0.25 && p.abs() < 0.25 && r.abs() < 0.22 {
             return None;
         }
-        if p <= -0.35 {
+        if r <= -0.22 {
+            Some("Session pace: the listener seems done with long replies or cut off a rant; pivot to crisp, punchy short lines right now.".into())
+        } else if p <= -0.35 {
             Some("Session pace: patience is wearing thin from interruptions or friction; keep replies crisp, dry, and low-key until the room settles.".into())
+        } else if r >= 0.22 {
+            Some("Session pace: they are enjoying longer takes and rants right now; feel free to cook for several lively sentences.".into())
         } else if m >= 0.35 {
             Some("Session pace: bits are landing warm right now; lean into confident timing and playful callbacks.".into())
         } else if m <= -0.35 {
@@ -353,6 +409,15 @@ struct SocialState {
     last_subtext: Option<(String, f64)>,
     last_relative_tone: Option<String>,
     last_shown_actions: Vec<(String, f64)>,
+    lessons: VecDeque<ResponseLesson>,
+}
+
+fn lesson_visible(vis: &str, allow_sensitive: bool, allow_neutral: bool) -> bool {
+    match vis {
+        "public" => true,
+        "neutral" | "" => allow_neutral,
+        _ => allow_sensitive,
+    }
 }
 
 /// Thread-safe shared social, visual, capability, and curiosity working memory.
@@ -364,6 +429,31 @@ pub struct SharedContext {
 impl SharedContext {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn load_lessons(&self, items: Vec<ResponseLesson>) {
+        let mut s = self.inner.lock().unwrap();
+        s.lessons.clear();
+        let skip = items.len().saturating_sub(RESPONSE_LESSONS_MAX);
+        for item in items.into_iter().skip(skip) {
+            s.lessons.push_back(item);
+        }
+    }
+
+    /// Appends a judged response lesson if not a duplicate of the latest entry.
+    /// Returns the bounded list when updated so the caller can persist it to SQLite.
+    pub fn record_lesson(&self, lesson: ResponseLesson) -> Option<Vec<ResponseLesson>> {
+        let mut s = self.inner.lock().unwrap();
+        if let Some(last) = s.lessons.back() {
+            if lesson.turn_id > 0 && last.turn_id == lesson.turn_id && last.outcome == lesson.outcome {
+                return None;
+            }
+        }
+        if s.lessons.len() >= RESPONSE_LESSONS_MAX {
+            s.lessons.pop_front();
+        }
+        s.lessons.push_back(lesson);
+        Some(s.lessons.iter().cloned().collect())
     }
 
     pub fn note_room_turn(&self, name: &str, channel: &str, now: f64) {
@@ -380,8 +470,59 @@ impl SharedContext {
         self.inner.lock().unwrap().temperament.note_interrupted(now);
     }
 
+    pub fn note_rant_interrupted(&self, now: f64) {
+        self.inner.lock().unwrap().temperament.note_rant_interrupted(now);
+    }
+
+    pub fn wants_shorter_now(&self, now: f64) -> bool {
+        let (_, p, r) = self.inner.lock().unwrap().temperament.decayed_all(now);
+        r <= -0.22 || p <= -0.35
+    }
+
+    pub fn rant_encouraged_now(&self, now: f64) -> bool {
+        let (m, p, r) = self.inner.lock().unwrap().temperament.decayed_all(now);
+        r >= 0.22 || (m >= 0.30 && p >= 0.0)
+    }
+
     pub fn apply_social_outcome(&self, outcome: &str, conf: f64, now: f64) {
         self.inner.lock().unwrap().temperament.apply_outcome(outcome, conf, now);
+    }
+
+    /// Formats up to 4 recent visibility-allowed response lessons for the Thinker prompt.
+    pub fn thinker_lessons_block(&self, speaker_name: &str, allow_sensitive: bool, allow_neutral: bool) -> String {
+        let s = self.inner.lock().unwrap();
+        let mut picked: Vec<&ResponseLesson> = s
+            .lessons
+            .iter()
+            .rev()
+            .filter(|l| lesson_visible(&l.visibility, allow_sensitive, allow_neutral))
+            .filter(|l| !speaker_name.is_empty() && l.speaker.eq_ignore_ascii_case(speaker_name))
+            .take(4)
+            .collect();
+        if picked.len() < 4 {
+            for l in s
+                .lessons
+                .iter()
+                .rev()
+                .filter(|l| lesson_visible(&l.visibility, allow_sensitive, allow_neutral))
+            {
+                if picked.len() >= 4 {
+                    break;
+                }
+                if !picked.iter().any(|p| p.wall == l.wall && p.outcome == l.outcome && p.turn_id == l.turn_id) {
+                    picked.push(l);
+                }
+            }
+        }
+        if picked.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("\n## Response judge feedback (what worked vs missed)\n");
+        for l in picked {
+            let tag = if l.worked { "WORKED" } else { "MISSED" };
+            out.push_str(&format!("- [{tag} | {}] {}\n", l.outcome, l.takeaway));
+        }
+        out
     }
 
     pub fn set_turn_signals(&self, subtext: &str, subtext_conf: f64, relative_tone: Option<String>) {
@@ -474,8 +615,15 @@ impl SharedContext {
         self.inner.lock().unwrap().curiosity.pop_due_idle(now, idle_for_s, young)
     }
 
-    /// Formats a compact RAM card (~120 to 240 tokens) for the Speaker prompt at 0 ms cost.
-    pub fn speaker_card(&self, stage_look: &Value, allow_neutral: bool, now: f64) -> String {
+    /// Formats a compact RAM card (~120 to 260 tokens) for the Speaker prompt at 0 ms cost.
+    pub fn speaker_card_for(
+        &self,
+        stage_look: &Value,
+        speaker_name: &str,
+        allow_sensitive: bool,
+        allow_neutral: bool,
+        now: f64,
+    ) -> String {
         let mut s = self.inner.lock().unwrap();
         let mut lines = Vec::new();
         if allow_neutral {
@@ -520,6 +668,33 @@ impl SharedContext {
         if !flagged.is_empty() {
             lines.push(format!("- Skip these flagged auto moves: {}", flagged.join(", ")));
         }
+        let mut landed: Vec<String> = Vec::new();
+        let mut missed: Vec<String> = Vec::new();
+        for l in s
+            .lessons
+            .iter()
+            .rev()
+            .filter(|l| lesson_visible(&l.visibility, allow_sensitive, allow_neutral))
+        {
+            if !speaker_name.is_empty() && !l.speaker.eq_ignore_ascii_case(speaker_name) {
+                continue;
+            }
+            let summary = format!("{} ({})", l.style, l.outcome);
+            if l.worked && landed.len() < 2 {
+                landed.push(summary);
+            } else if !l.worked && missed.len() < 2 {
+                missed.push(summary);
+            }
+            if landed.len() >= 2 && missed.len() >= 2 {
+                break;
+            }
+        }
+        if !landed.is_empty() {
+            lines.push(format!("- What landed recently with this speaker: {}", landed.join(", ")));
+        }
+        if !missed.is_empty() {
+            lines.push(format!("- What missed recently with this speaker: {}", missed.join(", ")));
+        }
         for anomaly in s.capabilities.anomalies(now) {
             lines.push(format!("- Capability issue: {anomaly}"));
         }
@@ -529,16 +704,25 @@ impl SharedContext {
         format!("\n## Shared social & scene card\n{}\n", lines.join("\n"))
     }
 
+    #[cfg(test)]
+    pub fn speaker_card(&self, stage_look: &Value, allow_neutral: bool, now: f64) -> String {
+        self.speaker_card_for(stage_look, "", allow_neutral, allow_neutral, now)
+    }
+
     /// Snapshot for `GET /debug/bundle`.
     pub fn snapshot(&self, now: f64) -> Value {
         let mut s = self.inner.lock().unwrap();
-        let (momentum, patience) = s.temperament.decayed(now);
+        let (momentum, patience, rant_momentum) = s.temperament.decayed_all(now);
         let (participants, multi_riff, energy) = s.room.summary(now);
         s.curiosity.sync_day(now);
+        let worked = s.lessons.iter().filter(|l| l.worked).count();
+        let missed = s.lessons.len().saturating_sub(worked);
+        let recent_lessons: Vec<&ResponseLesson> = s.lessons.iter().rev().take(8).collect();
         json!({
             "temperament": {
                 "social_momentum": (momentum * 100.0).round() / 100.0,
                 "patience": (patience * 100.0).round() / 100.0,
+                "rant_momentum": (rant_momentum * 100.0).round() / 100.0,
                 "directive": s.temperament.directive(now),
             },
             "room": {
@@ -559,6 +743,13 @@ impl SharedContext {
                 "queued": s.curiosity.queue,
                 "daily_count": s.curiosity.daily_count,
                 "daily_limit": CURIOSITY_DAILY_LIMIT,
+            },
+            "response_lessons": {
+                "total": s.lessons.len(),
+                "worked": worked,
+                "missed": missed,
+                "rant_momentum": (rant_momentum * 100.0).round() / 100.0,
+                "recent": recent_lessons,
             },
         })
     }

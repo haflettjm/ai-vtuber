@@ -153,8 +153,14 @@ impl Brain {
             out.push_str(&format!("- Said enough lately, leave it alone: {}.\n", list.join(", ")));
         }
         let mine: Vec<&str> = recent.iter().filter(|r| r.speaker == "ai" && !r.interrupted).map(|r| r.text.as_str()).collect();
-        let hint = if gentle || self.young.here(wall()) { "" } else { talk::shape_hint(&mine, !self.crowded()) };
+        let now = wall();
+        let prefers_short = self.social.wants_shorter_now(now);
+        let long_ok = !self.crowded() && !prefers_short;
+        let hint = if gentle || self.young.here(now) { "" } else { talk::shape_hint(&mine, long_ok) };
         if !hint.is_empty() { out.push_str(&format!("- {hint}\n")); }
+        if !gentle && !self.young.here(now) && !self.crowded() && self.social.rant_encouraged_now(now) {
+            out.push_str("- They are vibing with your longer takes and rants right now: feel free to let a rant, story, or hot take run for several lively sentences.\n");
+        }
         if out.is_empty() { out } else { format!("\n## Your own last lines\n{out}") }
     }
 
@@ -313,6 +319,9 @@ impl Brain {
         if pick.is_none() {
             if !ready("lull") { return None; }
             pick = open("lull");
+        }
+        if pick.is_none() {
+            pick = open("weave");
         }
         if pick.is_none() {
             if !live && idle < wait_s * 1.8 { return None; }

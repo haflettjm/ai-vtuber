@@ -202,6 +202,10 @@ struct WorkingMind {
     last_pi_note: Option<(String, Instant)>,
     last_bg_error: Option<(String, String, Instant)>,
     live_visual_digest: Option<(String, f64)>,
+    last_ai_turn_id: i64,
+    last_ai_text: String,
+    last_ai_words: usize,
+    last_ai_actions: Vec<String>,
 }
 
 /// Working memory shared by both agents.
@@ -919,6 +923,160 @@ impl Brain {
         block
     }
 
+    /// Loads persisted response-judge lessons from `memory.db` into `SharedContext`.
+    async fn load_response_lessons(&self) {
+        if let Ok(Some(raw)) = self.mem.get_state("response_lessons").await {
+            if let Ok(items) = serde_json::from_str::<Vec<crate::social::ResponseLesson>>(&raw) {
+                self.social.load_lessons(items);
+            }
+        }
+    }
+
+    /// Persists Jev's social reception judgment across `SharedContext`, `memory.db`, Turso RAG,
+    /// `Callers`, and `Emotes`.
+    async fn record_response_judgment(
+        &self,
+        sp_tag: &SpeakerTag,
+        sp_line: &str,
+        sp_stats: Option<crate::asr::VocalStats>,
+        st: &OperatorState,
+        dec: &crate::operator::OperatorDecision,
+        cur_now: f64,
+    ) {
+        self.social.apply_social_outcome(&dec.last_turn_outcome, dec.last_turn_confidence, cur_now);
+        let actions = if !st.nova_last_actions.is_empty() {
+            st.nova_last_actions.clone()
+        } else {
+            self.social.recent_shown_actions(cur_now)
+        };
+        let nova_style = if actions.iter().any(|a| a.starts_with("move:") || a.starts_with("kind:")) {
+            "move_bit"
+        } else if st.nova_was_ranting {
+            "rant"
+        } else if st.nova_asked_question {
+            "question"
+        } else if st.nova_last_words <= 10 {
+            "quip"
+        } else {
+            "take"
+        };
+        let source_turn = self.working.lock().unwrap().last_ai_turn_id;
+        let is_sens = crate::callers::sensitive(sp_line) || crate::callers::sensitive(&st.nova_last_line);
+        let is_young = self.young.here(cur_now);
+        let topic_hint = if dec.scores.curiosity_worthy >= 0.62 && !is_sens {
+            Some(sp_line)
+        } else {
+            None
+        };
+        let rel_tone = self
+            .callers
+            .record_social_turn(
+                sp_tag,
+                crate::callers::SocialTurnEval {
+                    vocal_stats: sp_stats,
+                    subtext: &dec.speaker_subtext,
+                    subtext_conf: dec.subtext_confidence,
+                    outcome: &dec.last_turn_outcome,
+                    outcome_conf: dec.last_turn_confidence,
+                    rant_engaged: dec.scores.user_engaged_with_rant,
+                    wants_shorter: dec.scores.user_wants_shorter,
+                    nova_style,
+                    shown_actions: &actions,
+                    topic_hint,
+                    source_turn,
+                    now: cur_now,
+                },
+            )
+            .await
+            .ok()
+            .flatten();
+        self.social.set_turn_signals(&dec.speaker_subtext, dec.subtext_confidence, rel_tone);
+        self.social.enqueue_curiosity(sp_line, dec.scores.curiosity_worthy, is_sens, is_young);
+
+        let is_clear_outcome = matches!(
+            dec.last_turn_outcome.as_str(),
+            "landed_warm" | "rant_hooked" | "fell_flat" | "tuned_out_too_long" | "pushback_friction"
+        );
+        if !st.nova_last_line.trim().is_empty() && is_clear_outcome && !is_young {
+            let worked = matches!(dec.last_turn_outcome.as_str(), "landed_warm" | "rant_hooked");
+            let vis = if is_sens { "sensitive" } else { self.turn_visibility() };
+            let nova_excerpt: String = st.nova_last_line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
+            let user_excerpt: String = sp_line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
+            let actions_note = if actions.is_empty() {
+                String::new()
+            } else {
+                format!(", actions {}", actions.iter().take(3).cloned().collect::<Vec<_>>().join("/"))
+            };
+            let takeaway = if worked {
+                format!(
+                    "{nova_style} ({}w{actions_note}) landed well with {} ({}, {:.2}): Nova said \"{nova_excerpt}\" and they replied \"{user_excerpt}\".",
+                    st.nova_last_words, sp_tag.name, dec.last_turn_outcome, dec.last_turn_confidence
+                )
+            } else {
+                format!(
+                    "{nova_style} ({}w{actions_note}) missed with {} ({}, {:.2}): Nova said \"{nova_excerpt}\" and they reacted \"{user_excerpt}\". Adjust pace or angle.",
+                    st.nova_last_words, sp_tag.name, dec.last_turn_outcome, dec.last_turn_confidence
+                )
+            };
+            let lesson = crate::social::ResponseLesson {
+                turn_id: source_turn,
+                wall: cur_now,
+                speaker: sp_tag.name.clone(),
+                visibility: vis.to_string(),
+                worked,
+                outcome: dec.last_turn_outcome.clone(),
+                style: nova_style.to_string(),
+                nova_excerpt,
+                actions: actions.clone(),
+                user_excerpt,
+                score: dec.last_turn_confidence,
+                takeaway: takeaway.clone(),
+            };
+            if let Some(all) = self.social.record_lesson(lesson) {
+                if let Ok(json_str) = serde_json::to_string(&all) {
+                    if let Err(e) = self.mem.set_state("response_lessons", &json_str).await {
+                        self.error("response_lessons", &e);
+                    }
+                }
+                let lesson_key = if source_turn > 0 {
+                    format!("{source_turn}:{}", dec.last_turn_outcome)
+                } else {
+                    format!("{}", cur_now as u64)
+                };
+                if let Err(e) = self
+                    .ingest_rag(crate::memory::RagDocInput {
+                        doc_key: format!("response_lesson:{}:{lesson_key}", self.session),
+                        source: "response_lesson".into(),
+                        title: format!(
+                            "Response {} ({nova_style}) with {}",
+                            if worked { "worked" } else { "missed" },
+                            sp_tag.name
+                        ),
+                        text: takeaway,
+                        keywords: format!("response lesson {} {nova_style} {}", dec.last_turn_outcome, sp_tag.name),
+                        meta_json: format!(
+                            "{{\"visibility\":\"{vis}\",\"worked\":{worked},\"outcome\":\"{}\",\"style\":\"{nova_style}\"}}",
+                            dec.last_turn_outcome
+                        ),
+                        importance: 7,
+                        append: false,
+                    })
+                    .await
+                {
+                    self.error("response_lesson_rag", &e);
+                }
+            }
+            let moment = crate::emotes::Moment::of(sp_line, &[], &self.mood().await.map(|m| m.label).unwrap_or_default(), 0.5);
+            if let Err(e) = self
+                .emotes
+                .record_jev_outcome(&self.mem, sp_tag.trusted, moment, &actions, &dec.last_turn_outcome, dec.last_turn_confidence, cur_now)
+                .await
+            {
+                self.error("emotes_jev", &e);
+            }
+        }
+    }
+
     /// Loads the saved operating mode from memory.db and syncs the situation if set to streamer.
     pub async fn load_persona_mode(&self) {
         if let Ok(Some(raw)) = self.mem.get_state("persona_mode").await {
@@ -978,6 +1136,7 @@ impl Brain {
             "Summarize your own current pose, facial expression, and movement across these frames.",
             &frames,
             "Nova's own 10 FPS 3D avatar stage stream",
+            false,
         ).await {
             self.working.lock().unwrap().live_visual_digest = Some((desc, wall()));
         }
@@ -1398,6 +1557,7 @@ impl Brain {
             Err(e) => self.error("safe mode", &e),
         }
         if let Err(e) = self.emotes.load(&self.mem, wall()).await { self.error("emotes", &e); }
+        self.load_response_lessons().await;
         self.guard_emotes().await;
         let mut trips = self.kill.trips();
         let gap = Duration::from_millis(self.cfg.turn_gap_ms);
@@ -2052,6 +2212,15 @@ impl Brain {
                             }
                         }
                         call.judge(&mut st, &line, self.people(), pending, op.config().addressed_no, Instant::now());
+                        let last_actions = {
+                            let w = self.working.lock().unwrap();
+                            if !w.last_ai_actions.is_empty() {
+                                w.last_ai_actions.clone()
+                            } else {
+                                self.social.recent_shown_actions(wall())
+                            }
+                        };
+                        st.nova_last_actions = last_actions;
                         let (op, bus, tx) = (op.clone(), self.bus.clone(), op_tx.clone());
                         let brain = self.clone();
                         let (sp_id, sp_ch) = (tag.id.clone(), tag.channel.clone());
@@ -2072,29 +2241,7 @@ impl Brain {
                                 w.flirt_banter = dec.scores.flirt_banter;
                                 w.last_commit_at = Some(Instant::now());
                             }
-                            brain.social.apply_social_outcome(&dec.last_turn_outcome, dec.last_turn_confidence, cur_now);
-                            let shown_actions = brain.social.recent_shown_actions(cur_now);
-                            let is_sens = crate::callers::sensitive(&sp_line);
-                            let is_young = brain.young.here(cur_now);
-                            let topic_hint = if dec.scores.curiosity_worthy >= 0.62 && !is_sens {
-                                Some(sp_line.as_str())
-                            } else {
-                                None
-                            };
-                            let rel_tone = brain.callers.record_social_turn(
-                                &sp_tag,
-                                sp_stats,
-                                &dec.speaker_subtext,
-                                dec.subtext_confidence,
-                                &dec.last_turn_outcome,
-                                dec.last_turn_confidence,
-                                &shown_actions,
-                                topic_hint,
-                                0,
-                                cur_now,
-                            ).await.ok().flatten();
-                            brain.social.set_turn_signals(&dec.speaker_subtext, dec.subtext_confidence, rel_tone);
-                            brain.social.enqueue_curiosity(&sp_line, dec.scores.curiosity_worthy, is_sens, is_young);
+                            brain.record_response_judgment(&sp_tag, &sp_line, sp_stats, &st, &dec, cur_now).await;
                             if dec.scores.claims_minor >= 0.85 {
                                 brain.young.flag_speaker(&sp_id, &sp_ch, brain.is_livestream_context(), wall());
                             }
@@ -2115,6 +2262,60 @@ impl Brain {
                     let text = e.text().to_string();
                     self.notice_words(&text, &turn_speaker, e.t).await;
                     self.talk.heard(&turn_speaker.name, &text, self.hush());
+                    if let Some(op) = &self.operator {
+                        let cur_sit = self.current_situation();
+                        let mut st = OperatorState {
+                            nova_currently_speaking: false,
+                            nova_current_line: String::new(),
+                            recent_exchange: recent_exchange.iter().cloned().collect(),
+                            user_utterance: text.clone(),
+                            seconds_since_nova_spoke: self.seconds_since_nova_spoke(),
+                            situation: cur_sit.kind.as_str().to_string(),
+                            speaker_name: turn_speaker.name.clone(),
+                            speaker_role: turn_speaker.role.clone(),
+                            channel: turn_speaker.channel.clone(),
+                            ..Default::default()
+                        };
+                        call.fill_last_nova(&mut st, Instant::now());
+                        {
+                            let w = self.working.lock().unwrap();
+                            st.nova_last_actions = if !w.last_ai_actions.is_empty() {
+                                w.last_ai_actions.clone()
+                            } else {
+                                self.social.recent_shown_actions(wall())
+                            };
+                            if let Some(b) = &w.board {
+                                st.nova_stance = b.stance.clone();
+                                if let Some(d) = latest_drip(b, wall()) {
+                                    st.pending_drip = format!("{} ({})", d.thought.trim(), d.topic_anchor.trim());
+                                }
+                                st.candidate_moves = b.candidate_moves.iter().take(4).cloned().collect();
+                            }
+                        }
+                        let (op, bus, brain, sp_tag, sp_line, cur_now) = (
+                            op.clone(),
+                            self.bus.clone(),
+                            self.clone(),
+                            turn_speaker.clone(),
+                            text.clone(),
+                            wall(),
+                        );
+                        tokio::spawn(async move {
+                            let dec = op.evaluate(&st, &bus).await;
+                            {
+                                let mut w = brain.working.lock().unwrap();
+                                w.committed_move = dec.committed_move.clone();
+                                w.needs_visual_look = dec.scores.needs_visual_look;
+                                w.needs_pi_task = dec.scores.needs_pi_task;
+                                w.drip_still_fits = dec.scores.drip_still_fits;
+                                w.physical_moment = dec.scores.physical_moment;
+                                w.sets_boundary = dec.scores.sets_boundary;
+                                w.flirt_banter = dec.scores.flirt_banter;
+                                w.last_commit_at = Some(Instant::now());
+                            }
+                            brain.record_response_judgment(&sp_tag, &sp_line, None, &st, &dec, cur_now).await;
+                        });
+                    }
                     call.typed(&turn_speaker.name, Instant::now());
                     typed_parts.push(text.clone());
                     parts.push(text);
@@ -2220,22 +2421,25 @@ impl Brain {
                 }
                 AVATAR_STATE => {
                     self.emotes.avatar(&e.data, e.t);
-                    if let Some(op) = e.data["op"].as_str() {
-                        let name = e.data["name"].as_str().or_else(|| e.data["emotion"].as_str()).unwrap_or("");
-                        if !name.is_empty() && matches!(op, "gesture" | "expression") {
-                            self.social.note_shown_action(&format!("{op}:{name}"), e.wall);
+                    if e.data["allowed"] == true {
+                        if let Some(key) = crate::emotes::cue_key(&e.data["cmd"]) {
+                            self.social.note_shown_action(&key, e.wall);
                         }
                     }
                 }
                 BODY_MOVE => {
                     let emote = e.data["emote"].as_str().unwrap_or("");
+                    let about = e.data["about"].as_str().unwrap_or("").to_string();
+                    let is_auto = e.data["auto"].as_bool().unwrap_or(true);
                     self.emotes.showed(emote, e.t, e.t - e.data["thought_of_s"].as_f64().unwrap_or(0.0));
                     if !emote.is_empty() {
                         self.social.note_shown_action(emote, e.wall);
+                    } else if let Some(mv_name) = e.data["name"].as_str().filter(|s| !s.is_empty()) {
+                        if let Some(key) = crate::emotes::move_key(mv_name, &about, is_auto) {
+                            self.social.note_shown_action(&key, e.wall);
+                        }
                     }
                     if let Some(mv_name) = e.data["name"].as_str().filter(|s| !s.is_empty()) {
-                        let about = e.data["about"].as_str().unwrap_or("").to_string();
-                        let is_auto = e.data["auto"].as_bool().unwrap_or(true);
                         self.spawn_move_vision_critique(mv_name.to_string(), about, is_auto);
                     }
                 }
@@ -2285,11 +2489,28 @@ impl Brain {
                     push_recent(&mut recent_exchange, format!("Nova: {}", e.text()));
                     written = e.data["lines"].as_array().into_iter().flatten().filter_map(|l| l["text"].as_str()).collect::<Vec<_>>().join(" ");
                     if self.voice.is_none() { self.emotes.speech_ended(e.t, e.text(), true, ""); }
+                    {
+                        let turn_id = e.data["turn_id"].as_i64().unwrap_or(0);
+                        let words = e.text().split_whitespace().count();
+                        let actions = self.social.recent_shown_actions(e.wall);
+                        let mut w = self.working.lock().unwrap();
+                        if turn_id > 0 {
+                            w.last_ai_turn_id = turn_id;
+                        }
+                        w.last_ai_text = e.text().to_string();
+                        w.last_ai_words = words;
+                        w.last_ai_actions = actions;
+                    }
                     call.nova_said(e.text(), e.data["proactive"] == true, Instant::now());
                 }
                 TURN_CANCEL => {
                     self.ducked.store(false, Ordering::Relaxed);
-                    self.social.note_interrupted(e.wall);
+                    let was_rant = self.working.lock().unwrap().last_ai_words >= 30;
+                    if e.data["reason"].as_str() == Some("barge_in") && was_rant {
+                        self.social.note_rant_interrupted(e.wall);
+                    } else {
+                        self.social.note_interrupted(e.wall);
+                    }
                     self.emotes.cancelled(&e.data, self.voice_match(), e.t);
                     if e.data.get("from_brain").and_then(|v| v.as_bool()) != Some(true) {
                         self.resume_on_cancel.store(false, Ordering::Relaxed);
@@ -3268,7 +3489,13 @@ impl Brain {
         ctx_block.push_str(&self.emotes.prompt(moment, wall()));
         ctx_block.push_str(&crate::wardrobe::prompt());
         ctx_block.push_str(&self.battle.prompt_block());
-        ctx_block.push_str(&self.social.speaker_card(&crate::stage::look(), allowed_vis.contains(&"neutral"), now_wall));
+        ctx_block.push_str(&self.social.speaker_card_for(
+            &crate::stage::look(),
+            &meta.speaker.name,
+            allowed_vis.contains(&"sensitive"),
+            allowed_vis.contains(&"neutral"),
+            now_wall,
+        ));
         ctx_block.push_str(&self.capabilities_prompt().await);
 
         // Trigger background Pi agent harness when Jev or deterministic check says the user wants
@@ -3365,7 +3592,7 @@ impl Brain {
                 if !visual_source_label.is_empty() {
                     ctx_block.push_str(&format!("\n[Attached image source: {visual_source_label}]\n"));
                 }
-            } else if let Some(desc) = self.describe_pictures(&query, &pictures, &visual_source_label).await {
+            } else if let Some(desc) = self.describe_pictures(&query, &pictures, &visual_source_label, true).await {
                 ctx_block.push_str(&format!("\n[Live visual observation ({visual_source_label}): {desc}]\n"));
                 pictures.clear();
             } else if self.speaker.sees().await.is_err() {
@@ -4335,8 +4562,17 @@ impl Brain {
             None => String::new(),
         };
         let known = self.known_block(&tail_emb, &recent, last_speaker.as_ref()).await?;
+        let allowed_vis = match last_speaker.as_ref() {
+            Some(sp) => self.allowed_visibilities(sp),
+            None => &["public"],
+        };
+        let lessons_block = self.social.thinker_lessons_block(
+            last_speaker.as_ref().map(|t| t.name.as_str()).unwrap_or(""),
+            allowed_vis.contains(&"sensitive"),
+            allowed_vis.contains(&"neutral"),
+        );
         let user = format!(
-            "{situation}\n\n## Your working memory\n{}\n\n## Your mood\n{}\n\n## Things you remember (with their numbers)\n{known}{about}\n## Conversation so far\n{convo}",
+            "{situation}\n\n## Your working memory\n{}\n\n## Your mood\n{}\n\n## Things you remember (with their numbers)\n{known}{about}{lessons_block}\n## Conversation so far\n{convo}",
             serde_json::to_string_pretty(&board)?,
             mood.describe(),
         );
@@ -5123,7 +5359,7 @@ A joke that was made is over: never note it down to use again, and keep no debts
 She has a live 3D body: when asked to emote or move, tell the speaker to do it at once. \
 Let her be flirty and absurd, and let her go soft and devoted when the moment asks for it. Flirting, innuendo and dirty jokes are natural with adults who enjoy them. If someone may be under 18, or does not like it, tell the speaker to stop the flirting and dirty jokes with them. If someone is hurting, say so and tell the speaker to drop the act.\n\
 - queue: up to 3 real things to come back to, or none `[{\"what\":\"...\",\"urgency\":\"soon|lull|weave\"}]`. Something someone told her beats a joke. Drop what is stale (\
-\"soon\" for quick follow-ups, \"lull\" for quiet moments, \"weave\" to work into the next normal reply).\n\
+\"soon\" for quick follow-ups, \"lull\" for quiet moments, \"weave\" to work into the next normal reply). When hanging out 1-on-1 or in a chill call with the owner or a friend and remembered facts about them are thin, queue a genuine personal curiosity hook about their tastes, projects, games, or life.\n\
 - bring_up: up to 2 things she honestly wonders about.\n\
 - opinions: when she took a side, `[{\"topic\":\"\",\"stance\":\"\",\"valence\":0,\"confidence\":0.8,\"reason\":\"\"}]`. She keeps a side until a good argument wins her over; then write the new one and what changed her mind. \
 Never about a private person. Usually [].\n\
