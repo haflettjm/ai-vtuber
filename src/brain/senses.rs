@@ -47,6 +47,10 @@ impl Brain {
     pub fn session_id(&self) -> &str { &self.session }
     /// What she noted about each person.
     pub fn callers(&self) -> &Callers { &self.callers }
+    /// Snapshot of live social, visual, capability, and curiosity working memory for `/debug/bundle`.
+    pub fn social_snapshot(&self) -> serde_json::Value { self.social.snapshot(wall()) }
+    /// Moves flagged by Vision self-critique for low score or clipping.
+    pub fn flagged_vision_moves(&self) -> Vec<(String, crate::social::MoveGrade)> { self.social.flagged_moves() }
     /// After this many days an unused fact counts half.
     pub fn half_life_days(&self) -> f64 { self.cfg.memory_half_life_days }
     /// The vector of a text, as facts and entries are stored with.
@@ -209,17 +213,92 @@ impl Brain {
                 .iter()
                 .any(|p| low.contains(p));
                 if blind_refusal {
+                    self.social.record_capability("vision_eyes", false, "backend could not decode image", wall());
                     self.error("vision", &anyhow::anyhow!("vision backend could not decode image: {text}"));
                     None
                 } else {
+                    if !text.is_empty() {
+                        let now = wall();
+                        self.social.record_capability("vision_eyes", true, "", now);
+                        let should_rag = self.social.note_visual_observation(source_label, text, now);
+                        if should_rag && !self.young.here(now) {
+                            let vis = self.turn_visibility();
+                            let _ = self.ingest_rag(crate::memory::RagDocInput {
+                                doc_key: format!("visual:{}:{}", self.session, (now as u64) / 45),
+                                source: "visual_memory".into(),
+                                title: format!("Scene look ({source_label})"),
+                                text: text.to_string(),
+                                keywords: format!("vision scene {source_label}"),
+                                meta_json: format!("{{\"visibility\":\"{vis}\"}}"),
+                                importance: 5,
+                                append: false,
+                            }).await;
+                        }
+                    }
                     (!text.is_empty()).then(|| text.to_string())
                 }
             }
             Err(e) => {
+                self.social.record_capability("vision_eyes", false, &e.to_string(), wall());
                 self.error("vision", &e);
                 None
             }
         }
+    }
+
+    /// Asynchronously grades a custom `.vrma` move using 4 frames from the 10 FPS stage buffer.
+    pub(super) fn spawn_move_vision_critique(self: &Arc<Self>, move_name: String, about: String, is_auto: bool) {
+        let Some(vision) = self.vision.clone() else { return };
+        if move_name.trim().is_empty() || !crate::stage::watched() || !self.social.try_begin_move_grade(&move_name) {
+            return;
+        }
+        let brain = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1800)).await;
+            let frames = crate::stage::recent_stream_frames(4, 1.6, wall());
+            if frames.len() < 2 {
+                brain.social.finish_move_grade(&move_name, None);
+                return;
+            }
+            let prompt = format!(
+                "Grade this 3D avatar animation named \"{move_name}\" (intent: \"{about}\") across these {} chronological frames. \
+                 Return ONLY JSON: {{\"score\": 1-5, \"readable\": true/false, \"clipping\": true/false, \"note\": \"short phrase\"}}",
+                frames.len()
+            );
+            let msgs = vec![
+                Msg::system("You are a concise 3D animation QA critic. Output valid JSON only."),
+                Msg { role: "user".into(), content: prompt, pictures: frames },
+            ];
+            let parsed = match vision.chat(msgs, true).await {
+                Ok(rep) => {
+                    let raw = extract_json(&rep.text).unwrap_or(rep.text);
+                    serde_json::from_str::<serde_json::Value>(&raw).ok().map(|v| crate::social::MoveGrade {
+                        score: v["score"].as_u64().unwrap_or(3).clamp(1, 5) as u8,
+                        readable: v["readable"].as_bool().unwrap_or(true),
+                        clipping: v["clipping"].as_bool().unwrap_or(false),
+                        is_auto,
+                        note: v["note"].as_str().unwrap_or("").chars().take(120).collect(),
+                        wall: wall(),
+                    })
+                }
+                Err(_) => None,
+            };
+            if let Some(ref g) = parsed {
+                if g.score >= 4 && !g.clipping && !brain.young.here(wall()) {
+                    let _ = brain.ingest_rag(crate::memory::RagDocInput {
+                        doc_key: format!("signature_move:{move_name}"),
+                        source: "visual_memory".into(),
+                        title: format!("Signature move: {move_name}"),
+                        text: format!("Move {move_name} ({about}) graded {}/5 by vision: {}", g.score, g.note),
+                        keywords: format!("move animation signature {move_name} {about}"),
+                        meta_json: "{\"visibility\":\"public\"}".into(),
+                        importance: 7,
+                        append: false,
+                    }).await;
+                }
+            }
+            brain.social.finish_move_grade(&move_name, parsed);
+        });
     }
 
     /// Puts pictures aside for the chat message that follows, and returns their number.

@@ -29,6 +29,15 @@ pub struct Transcript {
     pub avg_token_prob: f32,
 }
 
+/// Acoustic summary for adaptive per-speaker baseline tracking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct VocalStats {
+    pub active_dbfs: f64,
+    pub mean_pitch_st: Option<f64>,
+    pub spread_st: f64,
+    pub active_wps: f64,
+}
+
 impl Transcript {
     /// A transcript that is sure of itself, for tests.
     pub fn text(t: &str) -> Self {
@@ -615,7 +624,7 @@ impl Transcriber {
         self.voice_end_guarded(uid, audio, service, self.generation())
     }
 
-    /// Classifies vocal delivery from active 40 ms speech frames, pitch contour, rate, and vocal tags.
+        /// Classifies vocal delivery from active 40 ms speech frames, pitch contour, rate, and vocal tags.
     /// Calibrates loudness separately for AGC-normalized remote calls versus local microphones.
     pub fn analyze_vocal_tone(audio: &[f32], text: &str, is_remote_call: bool, vocal_kind: Option<&str>) -> String {
         if is_only_vocal_tag(text) {
@@ -739,6 +748,65 @@ impl Transcriber {
             return "calm".into();
         }
         "casual".into()
+    }
+
+    /// Computes numeric vocal metrics for adaptive per-person baselines. Returns `None` on pure
+    /// non-verbal vocal tags or utterances with fewer than 3 active 40 ms speech frames.
+    pub fn measure_vocal_stats(audio: &[f32], text: &str) -> Option<VocalStats> {
+        if is_only_vocal_tag(text) {
+            return None;
+        }
+        let frame_len = 640usize;
+        if audio.len() < frame_len * 3 {
+            return None;
+        }
+        let frame_rms: Vec<f32> = audio
+            .chunks_exact(frame_len)
+            .map(|c| (c.iter().map(|&x| x * x).sum::<f32>() / c.len() as f32).sqrt())
+            .collect();
+        let max_rms = frame_rms.iter().copied().fold(0.0f32, f32::max);
+        if max_rms < 0.003 {
+            return None;
+        }
+        let active_floor = (max_rms * 0.15).max(0.003);
+        let mut active_n = 0usize;
+        let mut active_sq_sum = 0.0f64;
+        let mut pitches_st = Vec::new();
+        for (idx, chunk) in audio.chunks_exact(frame_len).enumerate() {
+            let r = frame_rms[idx];
+            if r < active_floor {
+                continue;
+            }
+            active_n += 1;
+            active_sq_sum += (r as f64) * (r as f64);
+            if let Some(f0) = estimate_pitch_hz(chunk) {
+                pitches_st.push(12.0 * (f0 / 100.0).log2());
+            }
+        }
+        if active_n < 3 {
+            return None;
+        }
+        let active_rms = (active_sq_sum / active_n as f64).sqrt();
+        let active_dbfs = if active_rms > 1e-6 { 20.0 * active_rms.log10() } else { -120.0 };
+        let words = text.split_whitespace().count();
+        let active_dur = (active_n as f64 * 0.04).max(0.25);
+        let active_wps = words as f64 / active_dur;
+        let (mean_pitch_st, spread_st) = if pitches_st.len() >= 2 {
+            let mean = pitches_st.iter().map(|&p| p as f64).sum::<f64>() / pitches_st.len() as f64;
+            let mut sorted_p = pitches_st;
+            sorted_p.sort_by(f32::total_cmp);
+            let low = sorted_p[sorted_p.len() / 6];
+            let high = sorted_p[(sorted_p.len() * 5) / 6];
+            (Some((mean * 100.0).round() / 100.0), ((high - low) as f64 * 100.0).round() / 100.0)
+        } else {
+            (None, 0.0)
+        };
+        Some(VocalStats {
+            active_dbfs: (active_dbfs * 100.0).round() / 100.0,
+            mean_pitch_st,
+            spread_st,
+            active_wps: (active_wps * 100.0).round() / 100.0,
+        })
     }
 
     /// The same with the mute generation of the moment the sound came in. Voices at the microphone
@@ -897,6 +965,7 @@ impl Transcriber {
                         }
                     }
                     let vocal_tone = Self::analyze_vocal_tone(&pcm_for_tone, &tr.text, is_remote, vocal_kind);
+                    let vocal_stats = Self::measure_vocal_stats(&pcm_for_tone, &tr.text);
                     let mut payload = json!({
                         "utterance_id": uid, "text": tr.text,
                         "no_speech_prob": round3(tr.no_speech_prob as f64),
@@ -908,6 +977,9 @@ impl Transcriber {
                         "beam": beam,
                         "vocal_tone": vocal_tone,
                     });
+                    if let Some(vs) = vocal_stats {
+                        payload["vocal_stats"] = json!(vs);
+                    }
                     if let Some((_, heard)) = spk_res {
                         if let Some(tag) = speaker_tag { payload["speaker"] = json!(tag); }
                         let learned = heard.zip(learner).and_then(|(h, r)| r.learn(h, tr.avg_token_prob >= CLEAR_WORDS && !is_only_vocal_tag(&tr.text)));
@@ -1256,5 +1328,16 @@ mod tests {
 
         let loud = vec![0.6f32, -0.4];
         assert_eq!(normalize_speech(&loud), loud);
+    }
+
+    #[test]
+    fn measure_vocal_stats_skips_pure_tags_and_separates_loud_from_quiet() {
+        let loud: Vec<f32> = (0..16000).map(|i| 0.35 * ((i as f32 * 0.08).sin())).collect();
+        let quiet: Vec<f32> = (0..16000).map(|i| 0.03 * ((i as f32 * 0.08).sin())).collect();
+        assert!(Transcriber::measure_vocal_stats(&loud, "(laughs)").is_none());
+        let l = Transcriber::measure_vocal_stats(&loud, "we won that whole fight easy let us go right now").unwrap();
+        let q = Transcriber::measure_vocal_stats(&quiet, "okay fine").unwrap();
+        assert!(l.active_dbfs > q.active_dbfs + 15.0, "l={} q={}", l.active_dbfs, q.active_dbfs);
+        assert!(l.active_wps > q.active_wps, "l={} q={}", l.active_wps, q.active_wps);
     }
 }

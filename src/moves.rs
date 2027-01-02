@@ -458,7 +458,7 @@ pub(crate) fn play(name: &str) {
 fn in_talk(made: &Move, thought_of: Duration) {
     let Some(emote) = crate::emotes::move_key(&made.name, &made.about, made.auto) else { return };
     let bus = MAKER.lock().unwrap().as_ref().map(|m| m.bus.clone());
-    if let Some(bus) = bus { bus.publish(Event::new(events::BODY_MOVE, json!({ "emote": emote, "thought_of_s": thought_of.as_secs_f64() }))); }
+    if let Some(bus) = bus { bus.publish(Event::new(events::BODY_MOVE, json!({ "emote": emote, "name": made.name, "about": made.about, "auto": made.auto, "thought_of_s": thought_of.as_secs_f64() }))); }
 }
 
 /// A move begins on every open stage: her own one, or a built-in one.

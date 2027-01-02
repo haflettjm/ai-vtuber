@@ -177,6 +177,9 @@ pub struct OperatorScores {
     /// The speaker is engaging in playful flirting or cheeky reciprocal banter.
     #[serde(default)]
     pub flirt_banter: f64,
+    /// The utterance mentions a concrete non-sensitive external topic worth reading up on later.
+    #[serde(default)]
+    pub curiosity_worthy: f64,
 }
 
 /// What to do with a line that came while she was silent.
@@ -228,6 +231,16 @@ pub struct OperatorDecision {
     /// Shared commitment slug chosen from `candidate_moves` or default posture moves.
     #[serde(default)]
     pub committed_move: String,
+    /// Outcome of Nova's previous line based on how this utterance reacted to it.
+    #[serde(default)]
+    pub last_turn_outcome: String,
+    #[serde(default)]
+    pub last_turn_confidence: f64,
+    /// Pragmatic subtext of the current speaker utterance.
+    #[serde(default)]
+    pub speaker_subtext: String,
+    #[serde(default)]
+    pub subtext_confidence: f64,
 }
 
 /// Turns scores into an action for a line that came while she was silent.
@@ -457,6 +470,19 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         0.10
     };
 
+    let curiosity_worthy = if [
+        "patch notes", "new game", "released", "anime", "trailer", "tournament", "update",
+        "meta", "boss", "movie", "album", "song", "drama", "news", "announced",
+    ]
+    .iter()
+    .any(|p| low_utter.contains(p))
+        && words.len() >= 3
+    {
+        0.72
+    } else {
+        0.15
+    };
+
     OperatorScores {
         turn_complete,
         addressed_to_nova,
@@ -470,6 +496,59 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         physical_moment,
         sets_boundary,
         flirt_banter,
+        curiosity_worthy,
+    }
+}
+
+fn local_social_outcome(state: &OperatorState) -> (String, f64) {
+    if state.nova_last_line.trim().is_empty() {
+        return (String::new(), 0.0);
+    }
+    let low = state.user_utterance.to_ascii_lowercase();
+    if ["haha", "lmao", "lol", "good one", "funny", "love that", "nice", "real", "true", "fair"]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        ("landed_warm".into(), 0.72)
+    } else if ["shut up", "annoying", "not funny", "stop", "dumb", "weird", "cringe", "whatever"]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        ("pushback_friction".into(), 0.70)
+    } else if ["huh", "what was that", "makes no sense", "moving on", "anyway"]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        ("fell_flat".into(), 0.62)
+    } else {
+        ("neutral_continue".into(), 0.55)
+    }
+}
+
+fn local_subtext(state: &OperatorState) -> (String, f64) {
+    let low = state.user_utterance.to_ascii_lowercase();
+    if ["rough day", "stressed", "tired", "sad", "depressed", "overwhelmed", "burned out"]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        ("venting_care".into(), 0.78)
+    } else if ["can you remember", "do you even", "test ", "prove it", "what did i say"]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        ("testing_nova".into(), 0.72)
+    } else if ["skill issue", "ratio", "bozo", "clown", "washed", "roasted", "bro really"]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        ("playful_roast".into(), 0.70)
+    } else if ["yeah right", "sure buddy", "totally", "obviously", "love how"]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        ("sarcastic_dry".into(), 0.64)
+    } else {
+        ("sincere".into(), 0.58)
     }
 }
 
@@ -523,7 +602,6 @@ struct SystemOneResp {
 struct SystemOneAnswer {
     noul: Option<f64>,
     choice: Option<String>,
-    #[allow(dead_code)]
     confidence: Option<f64>,
 }
 
@@ -683,6 +761,37 @@ impl Operator {
             "instructions": "Which single posture or move should Nova commit both her voice and her actions to for `user_utterance`, given `nova_stance` and `recent_exchange`?",
             "criteria": choice_criteria
         }));
+        questions.insert("speaker_subtext".into(), json!({
+            "type": "choice",
+            "instructions": "What is the primary pragmatic subtext behind `user_utterance`?",
+            "criteria": {
+                "sincere": "Straightforward question, statement, or genuine conversation.",
+                "sarcastic_dry": "Dry irony, deadpan sarcasm, or saying the opposite of what they mean.",
+                "playful_roast": "Teasing, friendly banter, or lighthearted roasting.",
+                "testing_nova": "Checking whether Nova remembers, pays attention, or actually has a capability.",
+                "venting_care": "Tired, frustrated, stressed, or sharing something personal wanting empathy."
+            }
+        }));
+        questions.insert("curiosity_worthy".into(), json!({
+            "type": "noul",
+            "instructions": "Does `user_utterance` mention a concrete non-sensitive external topic (such as a video game, patch, anime, show, movie, artist, hobby, meme, or tech news) worth reading up on quietly later?",
+            "criteria": {
+                "true": "Names a specific public topic, game, release, show, or news event Nova could look up later.",
+                "false": "Private personal talk, pure banter, logistics, greetings, or no concrete external topic."
+            }
+        }));
+        if !state.nova_last_line.trim().is_empty() {
+            questions.insert("last_turn_outcome".into(), json!({
+                "type": "choice",
+                "instructions": "Based on `user_utterance`, how did the speaker react to Nova's previous line `nova_last_line`?",
+                "criteria": {
+                    "landed_warm": "Amused, engaged, laughing, pleased, or happily riffing off it.",
+                    "neutral_continue": "Normal topic continuation with no strong positive or negative reaction.",
+                    "fell_flat": "Confused, ignored Nova's line, or moved on awkwardly.",
+                    "pushback_friction": "Annoyed, pushing back sharply, correcting her tone, or shutting down a bit."
+                }
+            }));
+        }
         json!({
             "model": self.cfg.model,
             "state": minimal,
@@ -691,7 +800,8 @@ impl Operator {
     }
 
     // Fails when one of the three main answers is missing; optional questions default cleanly.
-    async fn call_jev(&self, state: &OperatorState, key: &str) -> Result<(OperatorScores, String, String, Option<Value>)> {
+    #[allow(clippy::type_complexity)]
+    async fn call_jev(&self, state: &OperatorState, key: &str) -> Result<(OperatorScores, String, (String, f64), (String, f64), String, Option<Value>)> {
         let url = format!("{}/v1/systemone", self.cfg.base_url.trim_end_matches('/'));
         let body = self.build_request_body(state);
         let call = usage::Call::tokens(&self.cfg.base_url, &self.cfg.model).job(usage::TURNS);
@@ -724,6 +834,7 @@ impl Operator {
             physical_moment: parsed.answers.get("physical_moment").and_then(|a| a.noul).unwrap_or(0.0),
             sets_boundary: parsed.answers.get("sets_boundary").and_then(|a| a.noul).unwrap_or(0.0),
             flirt_banter: parsed.answers.get("flirt_banter").and_then(|a| a.noul).unwrap_or(0.0),
+            curiosity_worthy: parsed.answers.get("curiosity_worthy").and_then(|a| a.noul).unwrap_or(0.0),
         };
         let committed_move = parsed
             .answers
@@ -731,8 +842,10 @@ impl Operator {
             .and_then(|a| a.choice.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| local_commit(state));
+        let (last_turn_outcome, last_turn_confidence) = gate_choice(&parsed.answers, "last_turn_outcome", "neutral_continue");
+        let (speaker_subtext, subtext_confidence) = gate_choice(&parsed.answers, "speaker_subtext", "sincere");
         let model = parsed.model.unwrap_or_else(|| self.cfg.model.clone());
-        Ok((scores, committed_move, model, parsed.usage))
+        Ok((scores, committed_move, (last_turn_outcome, last_turn_confidence), (speaker_subtext, subtext_confidence), model, parsed.usage))
     }
 
     /// Judges one line and publishes OPERATOR_DECISION. Never fails: when Jev does not answer in
@@ -741,20 +854,23 @@ impl Operator {
     pub async fn evaluate(&self, state: &OperatorState, bus: &Bus) -> OperatorDecision {
         let start = Instant::now();
         let wants_jev = self.cfg.backend == "jev" || (self.cfg.backend == "auto" && self.api_key.is_some());
-        let (source, model, usage, scores, committed_move, fallback_reason) = if wants_jev {
+        let (source, model, usage, scores, committed_move, outcome_pair, subtext_pair, fallback_reason) = if wants_jev {
             if let Some(key) = &self.api_key {
                 let deadline = Duration::from_millis(self.cfg.timeout_ms.max(1));
                 match tokio::time::timeout(deadline, self.call_jev(state, key)).await {
-                    Ok(Ok((sc, commit, model, usage))) => ("jev", model, usage, sc, commit, None),
-                    Ok(Err(e)) => ("local", "local".into(), None, local_evaluate(state), local_commit(state), Some(format!("{e:#}"))),
-                    Err(_) => ("local", "local".into(), None, local_evaluate(state), local_commit(state), Some("timeout".into())),
+                    Ok(Ok((sc, commit, out_p, sub_p, model, usage))) => ("jev", model, usage, sc, commit, out_p, sub_p, None),
+                    Ok(Err(e)) => ("local", "local".into(), None, local_evaluate(state), local_commit(state), local_social_outcome(state), local_subtext(state), Some(format!("{e:#}"))),
+                    Err(_) => ("local", "local".into(), None, local_evaluate(state), local_commit(state), local_social_outcome(state), local_subtext(state), Some("timeout".into())),
                 }
             } else {
-                ("local", "local".into(), None, local_evaluate(state), local_commit(state), Some("missing api key".into()))
+                ("local", "local".into(), None, local_evaluate(state), local_commit(state), local_social_outcome(state), local_subtext(state), Some("missing api key".into()))
             }
         } else {
-            ("local", "local".into(), None, local_evaluate(state), local_commit(state), None)
+            ("local", "local".into(), None, local_evaluate(state), local_commit(state), local_social_outcome(state), local_subtext(state), None)
         };
+
+        let (last_turn_outcome, last_turn_confidence) = outcome_pair;
+        let (speaker_subtext, subtext_confidence) = subtext_pair;
 
         let mut turn_action = decide_turn(&self.cfg, scores);
         if self.cfg.ignore_unknown_speakers && state.speaker_role == "guest" && !matches!(state.channel.as_str(), "mumble" | "discord") && !state.nova_currently_speaking {
@@ -776,6 +892,10 @@ impl Operator {
                 "usage": usage,
                 "scores": scores,
                 "committed_move": committed_move,
+                "last_turn_outcome": last_turn_outcome,
+                "last_turn_confidence": last_turn_confidence,
+                "speaker_subtext": speaker_subtext,
+                "subtext_confidence": subtext_confidence,
                 "action": action_label,
                 "latency_ms": latency_ms,
                 "fallback_reason": fallback_reason,
@@ -792,8 +912,29 @@ impl Operator {
             latency_ms,
             fallback_reason,
             committed_move,
+            last_turn_outcome,
+            last_turn_confidence,
+            speaker_subtext,
+            subtext_confidence,
         }
     }
+}
+
+fn gate_choice(answers: &HashMap<String, SystemOneAnswer>, key: &str, fallback: &str) -> (String, f64) {
+    let Some(ans) = answers.get(key) else {
+        return (String::new(), 0.0);
+    };
+    let conf = ans.confidence.unwrap_or(0.0);
+    if conf < 0.50 {
+        return (fallback.to_string(), conf);
+    }
+    let choice = ans
+        .choice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    (choice.to_string(), conf)
 }
 
 #[cfg(test)]
@@ -1218,5 +1359,23 @@ mod tests {
             );
             assert_eq!(dec.source, "jev", "case {label} fell back: {:?}", dec.fallback_reason);
         }
+    }
+
+    #[test]
+    fn request_body_batches_social_questions_and_gates_low_confidence() {
+        let op = Operator::from_config(OperatorConfig { backend: "local".into(), ..Default::default() });
+        let mut s = st("haha good one, check the new elden ring patch notes", false);
+        s.nova_last_line = "Cold pizza wins every time.".into();
+        let body = op.build_request_body(&s);
+        let qs = body["questions"].as_object().unwrap();
+        assert!(qs.contains_key("speaker_subtext"));
+        assert!(qs.contains_key("curiosity_worthy"));
+        assert!(qs.contains_key("last_turn_outcome"));
+        let mut ans = HashMap::new();
+        ans.insert("last_turn_outcome".into(), SystemOneAnswer { noul: None, choice: Some("pushback_friction".into()), confidence: Some(0.32) });
+        assert_eq!(gate_choice(&ans, "last_turn_outcome", "neutral_continue"), ("neutral_continue".into(), 0.32));
+        ans.insert("last_turn_outcome".into(), SystemOneAnswer { noul: None, choice: Some("landed_warm".into()), confidence: Some(0.84) });
+        assert_eq!(gate_choice(&ans, "last_turn_outcome", "neutral_continue"), ("landed_warm".into(), 0.84));
+        assert!(local_evaluate(&s).curiosity_worthy >= 0.65);
     }
 }

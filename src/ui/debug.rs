@@ -100,14 +100,30 @@ async fn bundle(State(s): State<AppState>) -> Response {
         .as_array()
         .map(|arr| arr.iter().filter(|e| e["kind"] != "model_call").rev().take(30).cloned().collect())
         .unwrap_or_default();
-    let (pi_status, rag_status, mode) = match &s.brain {
+    let (pi_status, rag_status, social_learning, flagged_moves, mode) = match &s.brain {
         Some(b) => (
             b.pi_harness().map(|p| p.status()).unwrap_or_else(|| json!({ "enabled": false })),
             b.memory().rag_status().await.ok().and_then(|r| serde_json::to_value(r).ok()).unwrap_or_else(|| json!({})),
+            b.social_snapshot(),
+            b.flagged_vision_moves(),
             b.persona_mode().as_str(),
         ),
-        None => (json!({ "enabled": false }), json!({}), "off"),
+        None => (json!({ "enabled": false }), json!({}), json!({}), Vec::new(), "off"),
     };
+    let mut findings = findings;
+    if !flagged_moves.is_empty() {
+        let names: Vec<String> = flagged_moves.iter().map(|(n, _)| n.clone()).collect();
+        findings.push(json!({
+            "severity": "warn",
+            "code": "vision_flagged_moves",
+            "subsystem": "moves",
+            "metric": "vision_flagged_count",
+            "value": flagged_moves.len(),
+            "target": "0 flagged",
+            "summary": format!("Vision self-critique flagged {} move(s) for low score or clipping: {}", names.len(), names.join(", ")),
+            "suggested_action": "Auto moves are skipped automatically; inspect saved moves on /debug and rebuild or remove if needed.",
+        }));
+    }
     let mut snap_meta = crate::stage::stream_meta(
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
     );
@@ -148,6 +164,7 @@ async fn bundle(State(s): State<AppState>) -> Response {
             "telemetry": telemetry,
             "pi": pi_status,
             "rag": rag_status,
+            "social_learning": social_learning,
             "recent_model_calls": recent_calls,
             "recent_steps": recent_steps,
             "recent_run": tail_recent_run(35),

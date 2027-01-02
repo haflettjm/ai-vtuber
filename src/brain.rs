@@ -465,6 +465,7 @@ pub struct Brain {
     deafen_gate: Option<crate::mute::MuteGate>,
     call_voices: Option<Arc<crate::call_voices::CallVoices>>,
     callers: Callers,
+    social: Arc<crate::social::SharedContext>,
     situation_cfg: SituationConfig,
     situation_mode: Mutex<String>,
     situation: Mutex<SituationSnapshot>,
@@ -673,6 +674,7 @@ impl Brain {
             deafen_gate: None,
             call_voices: None,
             callers,
+            social: Arc::new(crate::social::SharedContext::new()),
             situation_cfg: SituationConfig::default(),
             situation_mode: Mutex::new("auto".into()),
             situation: Mutex::new(SituationSnapshot::default()),
@@ -1730,6 +1732,12 @@ impl Brain {
                 _ = tick.tick() => {
                     self.settle_emotes(listening).await;
                     if parts.is_empty() && pending_asr.is_empty() {
+                        if !self.deafened() && !*self.mic_busy.borrow() && !self.is_turn_active() {
+                            let idle_for_s = self.last_activity.lock().unwrap().elapsed().as_secs_f64();
+                            if let Some(topic) = self.social.pop_due_curiosity(wall(), idle_for_s, self.young.here(wall())) {
+                                self.maybe_curiosity_search(&topic, Duration::from_secs(600), true);
+                            }
+                        }
                         let deafen_generation = self.deafen_generation();
                         if let Some(intent) = self.pop_due_initiative().await {
                             let tok = CancelToken::new();
@@ -2004,6 +2012,7 @@ impl Brain {
                     turn_is_local = is_local_event;
                     if !crate::addressing::is_laughter(&text) { self.audience.someone_talked(); }
                     let vocal_tone = e.data.get("vocal_tone").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                    let vocal_stats: Option<crate::asr::VocalStats> = e.data.get("vocal_stats").and_then(|v| serde_json::from_value(v.clone()).ok());
                     if vocal_tone.is_some() {
                         self.working.lock().unwrap().last_vocal_tone = vocal_tone;
                     }
@@ -2046,6 +2055,10 @@ impl Brain {
                         let (op, bus, tx) = (op.clone(), self.bus.clone(), op_tx.clone());
                         let brain = self.clone();
                         let (sp_id, sp_ch) = (tag.id.clone(), tag.channel.clone());
+                        let sp_tag = tag.clone();
+                        let sp_line = line.clone();
+                        let cur_now = wall();
+                        let sp_stats = vocal_stats;
                         tokio::spawn(async move {
                             let dec = op.evaluate(&st, &bus).await;
                             {
@@ -2059,6 +2072,29 @@ impl Brain {
                                 w.flirt_banter = dec.scores.flirt_banter;
                                 w.last_commit_at = Some(Instant::now());
                             }
+                            brain.social.apply_social_outcome(&dec.last_turn_outcome, dec.last_turn_confidence, cur_now);
+                            let shown_actions = brain.social.recent_shown_actions(cur_now);
+                            let is_sens = crate::callers::sensitive(&sp_line);
+                            let is_young = brain.young.here(cur_now);
+                            let topic_hint = if dec.scores.curiosity_worthy >= 0.62 && !is_sens {
+                                Some(sp_line.as_str())
+                            } else {
+                                None
+                            };
+                            let rel_tone = brain.callers.record_social_turn(
+                                &sp_tag,
+                                sp_stats,
+                                &dec.speaker_subtext,
+                                dec.subtext_confidence,
+                                &dec.last_turn_outcome,
+                                dec.last_turn_confidence,
+                                &shown_actions,
+                                topic_hint,
+                                0,
+                                cur_now,
+                            ).await.ok().flatten();
+                            brain.social.set_turn_signals(&dec.speaker_subtext, dec.subtext_confidence, rel_tone);
+                            brain.social.enqueue_curiosity(&sp_line, dec.scores.curiosity_worthy, is_sens, is_young);
                             if dec.scores.claims_minor >= 0.85 {
                                 brain.young.flag_speaker(&sp_id, &sp_ch, brain.is_livestream_context(), wall());
                             }
@@ -2166,7 +2202,10 @@ impl Brain {
                 }
                 USER_TURN => {
                     push_recent(&mut recent_exchange, format!("Them: {}", e.text()));
-                    call.answering(e.data["speaker"]["name"].as_str().unwrap_or(""));
+                    let sp_name = e.data["speaker"]["name"].as_str().unwrap_or("");
+                    let sp_ch = e.data["speaker"]["channel"].as_str().unwrap_or("mic");
+                    self.social.note_room_turn(sp_name, sp_ch, e.wall);
+                    call.answering(sp_name);
                 }
                 SPEECH_START if e.data["filler"] != true => {
                     call.nova_started(Instant::now());
@@ -2179,12 +2218,32 @@ impl Brain {
                     self.audience.nova_stopped(heard, Instant::now());
                     self.emotes.speech_ended(e.t, e.data["spoken_text"].as_str().unwrap_or(""), heard, &std::mem::take(&mut written));
                 }
-                AVATAR_STATE => self.emotes.avatar(&e.data, e.t),
-                BODY_MOVE => self.emotes.showed(e.data["emote"].as_str().unwrap_or(""), e.t, e.t - e.data["thought_of_s"].as_f64().unwrap_or(0.0)),
+                AVATAR_STATE => {
+                    self.emotes.avatar(&e.data, e.t);
+                    if let Some(op) = e.data["op"].as_str() {
+                        let name = e.data["name"].as_str().or_else(|| e.data["emotion"].as_str()).unwrap_or("");
+                        if !name.is_empty() && matches!(op, "gesture" | "expression") {
+                            self.social.note_shown_action(&format!("{op}:{name}"), e.wall);
+                        }
+                    }
+                }
+                BODY_MOVE => {
+                    let emote = e.data["emote"].as_str().unwrap_or("");
+                    self.emotes.showed(emote, e.t, e.t - e.data["thought_of_s"].as_f64().unwrap_or(0.0));
+                    if !emote.is_empty() {
+                        self.social.note_shown_action(emote, e.wall);
+                    }
+                    if let Some(mv_name) = e.data["name"].as_str().filter(|s| !s.is_empty()) {
+                        let about = e.data["about"].as_str().unwrap_or("").to_string();
+                        let is_auto = e.data["auto"].as_bool().unwrap_or(true);
+                        self.spawn_move_vision_critique(mv_name.to_string(), about, is_auto);
+                    }
+                }
                 REACTION => {
                     let who = e.data["speaker"]["name"].as_str().map(str::to_string).unwrap_or_else(|| self.default_mic_speaker().name);
                     let kind = e.data["kind"].as_str().unwrap_or("");
                     let strength = e.data["strength"].as_f64().unwrap_or(0.0);
+                    self.social.note_reaction(kind, e.wall);
                     self.emotes.sound(kind, &if e.data["speaker"].is_object() { e.data["speaker"].clone() } else { json!(self.default_mic_speaker()) }, self.voice_match(), e.t);
                     if self.audience.reacted(kind, &who, Instant::now()) {
                         self.lift_mood().await;
@@ -2230,6 +2289,7 @@ impl Brain {
                 }
                 TURN_CANCEL => {
                     self.ducked.store(false, Ordering::Relaxed);
+                    self.social.note_interrupted(e.wall);
                     self.emotes.cancelled(&e.data, self.voice_match(), e.t);
                     if e.data.get("from_brain").and_then(|v| v.as_bool()) != Some(true) {
                         self.resume_on_cancel.store(false, Ordering::Relaxed);
@@ -2292,6 +2352,7 @@ impl Brain {
             };
             match pi.run_task(req, CancelToken::new()).await {
                 Ok(res) if !res.answer.trim().is_empty() => {
+                    brain.social.record_capability("pi_web_search", true, "", wall());
                     let slug: String = query
                         .to_lowercase()
                         .chars()
@@ -2325,7 +2386,10 @@ impl Brain {
                     }
                 }
                 Ok(_) => {}
-                Err(e) => brain.error("curiosity_web", &e),
+                Err(e) => {
+                    brain.social.record_capability("pi_web_search", false, &e.to_string(), wall());
+                    brain.error("curiosity_web", &e);
+                }
             }
         });
     }
@@ -3204,6 +3268,7 @@ impl Brain {
         ctx_block.push_str(&self.emotes.prompt(moment, wall()));
         ctx_block.push_str(&crate::wardrobe::prompt());
         ctx_block.push_str(&self.battle.prompt_block());
+        ctx_block.push_str(&self.social.speaker_card(&crate::stage::look(), allowed_vis.contains(&"neutral"), now_wall));
         ctx_block.push_str(&self.capabilities_prompt().await);
 
         // Trigger background Pi agent harness when Jev or deterministic check says the user wants
@@ -4387,6 +4452,10 @@ impl Brain {
 
         // Read again: the speaker, or a laugh, may have moved it while this thought was running.
         let mut new_mood = self.mood().await?.apply(&thought.mood.after_reply(), &self.mood_cfg, wall());
+        let (nv, ne) = self.social.mood_nudge(wall());
+        if nv.abs() > 0.001 || ne.abs() > 0.001 {
+            new_mood = new_mood.apply(&MoodChange { valence_delta: nv, energy_delta: ne, label: String::new(), reason: "session temperament".into() }, &self.mood_cfg, wall());
+        }
         new_mood.session = self.session.clone();
         self.working.lock().unwrap().mood = Some(new_mood.clone());
         self.mem.set_state("mood", &serde_json::to_string(&new_mood)?).await?;

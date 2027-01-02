@@ -65,4 +65,5 @@ pub mod safety;
 pub mod script;
 pub mod situation;
 pub mod smart_turn;
+pub mod social;
 pub mod speaker_id;

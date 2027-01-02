@@ -36,6 +36,11 @@ target/
 __pycache__/
 /desktop-app/
 
+# Local agent notes, plans and research; per-machine agent state
+/.internal/
+/.opencode/
+/opencode.json
+
 # pnpm keeps a copy of every package here
 /theater/.pnpm-store/
 
