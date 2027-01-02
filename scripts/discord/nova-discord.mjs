@@ -19,7 +19,7 @@ export function outputMuted(path) {
     const value = JSON.parse(readFileSync(path, 'utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value) ||
         Object.entries(value).some(([key, val]) => !muteFields.has(key) || typeof val !== 'boolean')) return true;
-    return value.discord_output ?? false;
+    return Boolean(value.discord_output || value.local_output);
   } catch (error) {
     if (error.code === 'ENOENT') {
       try { lstatSync(path); return true; } catch (metadataError) { return metadataError.code !== 'ENOENT'; }

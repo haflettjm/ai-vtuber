@@ -198,9 +198,9 @@ fn doing(now: Instant) -> Option<String> {
 
 /// Keeps her state up to date until the session ends.
 pub fn watch(brain: &Arc<crate::brain::Brain>, calls: &Arc<crate::mumble_control::MumbleController>) {
-    let (brain, calls) = (Arc::downgrade(brain), Arc::downgrade(calls));
+    let (brain_w, calls_w) = (Arc::downgrade(brain), Arc::downgrade(calls));
     let once = move || {
-        let (Some(b), Some(c)) = (brain.upgrade(), calls.upgrade()) else { return false };
+        let (Some(b), Some(c)) = (brain_w.upgrade(), calls_w.upgrade()) else { return false };
         b.awareness().see(b.look(&c), Instant::now());
         true
     };
@@ -212,6 +212,16 @@ pub fn watch(brain: &Arc<crate::brain::Brain>, calls: &Arc<crate::mumble_control
         loop {
             tick.tick().await;
             if !once() { return; }
+        }
+    });
+    let vision_w = Arc::downgrade(brain);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(4));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(b) = vision_w.upgrade() else { return };
+            b.refresh_vision_digest().await;
         }
     });
 }

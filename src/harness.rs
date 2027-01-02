@@ -251,7 +251,7 @@ impl Summarizer {
         let reply = self.llm.chat(msgs, true).await?;
         let raw = extract_json(&reply.text).unwrap_or(reply.text);
         let parsed: EpisodeOutput =
-            serde_json::from_str(&raw).map_err(|e| anyhow!("summarizer returned unreadable JSON: {e}"))?;
+            crate::llm::parse_json_lenient(&raw).map_err(|e| anyhow!("summarizer returned unreadable JSON: {e}"))?;
         let summary = one_line(&parsed.summary, DIARY_CHARS);
         if summary.is_empty() {
             return Err(anyhow!("summarizer returned an empty summary"));

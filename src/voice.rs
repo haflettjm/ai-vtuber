@@ -170,10 +170,11 @@ impl Viseme {
 }
 
 /// Something for her body to do at a certain word.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TimedCue {
     Gesture(&'static str),
     Expression(&'static str),
+    Face(String),
     Turn(i16),
     Camera(&'static str, &'static str),
 }
@@ -202,6 +203,7 @@ impl VocalTrack {
         let cues = crate::script::performance(tagged).1.into_iter().filter_map(|cue| match cue {
             crate::script::Cue::Gesture(name, pos) => Some((pos, TimedCue::Gesture(name))),
             crate::script::Cue::Expression(emo, pos) => Some((pos, TimedCue::Expression(emo))),
+            crate::script::Cue::Face(recipe, pos) => Some((pos, TimedCue::Face(recipe))),
             crate::script::Cue::Turn(deg, pos) => Some((pos, TimedCue::Turn(deg))),
             crate::script::Cue::Camera(shot, movement, pos) => Some((pos, TimedCue::Camera(shot, movement))),
             _ => None,

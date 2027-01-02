@@ -91,6 +91,12 @@ struct StageSnapshot {
     #[serde(default)]
     camera_shot: String,
     #[serde(default)]
+    phase: String,
+    #[serde(default)]
+    emotion: String,
+    #[serde(default)]
+    active_clip: String,
+    #[serde(default)]
     wall: f64,
 }
 
@@ -435,6 +441,8 @@ pub async fn serve_with_avatar_and_mumble(
         .route("/avatar/select", post(select_avatar))
         .route("/avatar/options", post(set_avatar_options))
         .route("/avatar/assets/{avatar_id}/textures/{file}", get(get_avatar_texture))
+        .route("/avatar/assets/{avatar_id}/sfx/{file}", get(get_avatar_sfx))
+        .route("/avatar/gogo", get(get_avatar_gogo))
         .route("/avatar/tuning", get(get_avatar_tuning).post(set_avatar_tuning))
         .route("/avatar/telemetry", get(get_avatar_telemetry).post(post_avatar_telemetry))
         .route("/avatar/self", get(get_avatar_self))
@@ -2068,6 +2076,46 @@ async fn get_avatar_texture(
     }
 }
 
+fn is_safe_sfx_file(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        && (name.ends_with(".wav") || name.ends_with(".ogg") || name.ends_with(".mp3"))
+}
+
+async fn get_avatar_sfx(
+    State(s): State<AppState>,
+    AxumPath((avatar_id, file)): AxumPath<(String, String)>,
+) -> Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    if !is_safe_anim_stem(&avatar_id) || !is_safe_sfx_file(&file) {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid sfx path");
+    }
+    let path = s.avatars_root.join(&avatar_id).join("sfx").join(&file);
+    let ctype = if file.ends_with(".wav") {
+        "audio/wav"
+    } else if file.ends_with(".ogg") {
+        "audio/ogg"
+    } else {
+        "audio/mpeg"
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => ([(CONTENT_TYPE, ctype), (CACHE_CONTROL, "no-store")], bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn get_avatar_gogo(State(s): State<AppState>) -> Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    let path = s.animations_dir.join("gogo_catalog.json");
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => ([(CONTENT_TYPE, "application/json"), (CACHE_CONTROL, "no-store")], bytes).into_response(),
+        Err(_) => ([(CACHE_CONTROL, "no-store")], Json(json!({ "groups": [], "poses": [] }))).into_response(),
+    }
+}
+
 /// Whether a name is safe as a part of a path. Also used for avatar folders.
 fn is_safe_anim_stem(stem: &str) -> bool {
     (1..=64).contains(&stem.len())
@@ -2125,7 +2173,7 @@ async fn list_avatar_animations(State(s): State<AppState>) -> Response {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("vrma")) {
                 if let Some(stem) = path.file_stem().and_then(|n| n.to_str()) {
-                    if is_safe_anim_stem(stem) {
+                    if is_safe_anim_stem(stem) && !stem.starts_with("gogo_") {
                         names.push(stem.to_string());
                     }
                 }
@@ -2249,7 +2297,7 @@ async fn post_stage_snapshot(
     if snap.wall <= 0.0 {
         snap.wall = now_wall();
     }
-    crate::stage::note_snapshot(snap.wall, &snap.data_url);
+    crate::stage::note_snapshot(snap.wall, &snap.data_url, &snap.phase, &snap.emotion, &snap.active_clip);
     *s.stage_snapshot.lock().unwrap() = Some(snap);
     s.snapshot_notify.notify_waiters();
     StatusCode::NO_CONTENT.into_response()

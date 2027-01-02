@@ -286,7 +286,7 @@ impl PiHarness {
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .or_else(default_pi_model);
+            .or_else(|| default_pi_model(&agent_dir));
         if let Some(m) = chosen_model.as_deref() {
             cmd.arg("--model").arg(m);
         }
@@ -318,9 +318,7 @@ impl PiHarness {
             json!({ "trace_id": trace_id, "stage": "started", "label": req.label }),
         ));
 
-        let mut answer = String::new();
-        let mut tools_used = Vec::new();
-        let mut skill_changed = false;
+        let mut state = RpcParseState::default();
         let mut buf = Vec::new();
         let deadline = tokio::time::sleep(Duration::from_secs(self.cfg.timeout_s.max(10)));
         tokio::pin!(deadline);
@@ -348,49 +346,21 @@ impl PiHarness {
                     let Ok(record) = serde_json::from_slice::<Value>(&buf) else {
                         continue;
                     };
-                    match record.get("type").and_then(Value::as_str).unwrap_or("") {
-                        "message_update" => {
-                            let ev = &record["assistantMessageEvent"];
-                            if ev["type"] == "text_delta"
-                                && let Some(delta) = ev["delta"].as_str()
-                            {
-                                answer.push_str(delta);
-                            }
+                    if let Some(cancel_reply) = headless_ui_cancel(&record) {
+                        let mut line = serde_json::to_vec(&cancel_reply)?;
+                        line.push(b'\n');
+                        let _ = stdin.write_all(&line).await;
+                        let _ = stdin.flush().await;
+                        continue;
+                    }
+                    match state.apply(&record, &self.bus, &trace_id) {
+                        RpcStep::Continue => {}
+                        RpcStep::Done => break,
+                        RpcStep::Error(err) => {
+                            telemetry::inc("pi_runs.failed", 1);
+                            let _ = child.kill().await;
+                            return Err(anyhow!("{err}"));
                         }
-                        "tool_execution_start" => {
-                            let tool = record["toolName"].as_str().unwrap_or("tool").to_string();
-                            tools_used.push(tool.clone());
-                            if tool == "nova_create_skill" {
-                                skill_changed = true;
-                            }
-                            self.bus.publish(Event::new(
-                                PI_ACTIVITY,
-                                json!({ "trace_id": trace_id, "stage": "tool_start", "tool": tool }),
-                            ));
-                        }
-                        "tool_execution_end" => {
-                            let tool = record["toolName"].as_str().unwrap_or("tool");
-                            let is_err = record["isError"].as_bool().unwrap_or(false);
-                            self.bus.publish(Event::new(
-                                PI_ACTIVITY,
-                                json!({ "trace_id": trace_id, "stage": "tool_end", "tool": tool, "error": is_err }),
-                            ));
-                        }
-                        "response" => {
-                            if record["success"] == false {
-                                let err = record["error"].as_str().unwrap_or("RPC error");
-                                telemetry::inc("pi_runs.failed", 1);
-                                let _ = child.kill().await;
-                                return Err(anyhow!("Pi RPC error: {err}"));
-                            }
-                            if record["command"] == "prompt"
-                                && record["data"]["disposition"] == "handled"
-                            {
-                                break;
-                            }
-                        }
-                        "agent_settled" => break,
-                        _ => {}
                     }
                 }
             }
@@ -398,7 +368,14 @@ impl PiHarness {
 
         drop(stdin);
         let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        if let Some(err) = state.last_error.filter(|_| state.answer.trim().is_empty()) {
+            telemetry::inc("pi_runs.failed", 1);
+            return Err(anyhow!("Pi model error: {err}"));
+        }
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let answer = state.answer.trim().to_string();
+        let tools_used = state.tools_used;
+        let skill_changed = state.skill_changed;
         if skill_changed {
             telemetry::inc("skills_dynamic_created", 1);
         }
@@ -416,12 +393,125 @@ impl PiHarness {
 
         Ok(PiTaskResult {
             trace_id,
-            answer: answer.trim().to_string(),
+            answer,
             tools_used,
             skill_changed,
             elapsed_ms,
         })
     }
+}
+
+#[derive(Default)]
+struct RpcParseState {
+    answer: String,
+    tools_used: Vec<String>,
+    skill_changed: bool,
+    last_error: Option<String>,
+}
+
+enum RpcStep {
+    Continue,
+    Done,
+    Error(String),
+}
+
+fn assistant_text_from_message(msg: &Value) -> String {
+    let Some(parts) = msg.get("content").and_then(Value::as_array) else {
+        return msg.get("content").and_then(Value::as_str).unwrap_or_default().to_string();
+    };
+    let mut out = String::new();
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(t) = part.get("text").and_then(Value::as_str)
+        {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+impl RpcParseState {
+    fn apply(&mut self, record: &Value, bus: &Bus, trace_id: &str) -> RpcStep {
+        match record.get("type").and_then(Value::as_str).unwrap_or("") {
+            "message_update" => {
+                let ev = &record["assistantMessageEvent"];
+                if ev["type"] == "text_delta"
+                    && let Some(delta) = ev["delta"].as_str()
+                {
+                    self.answer.push_str(delta);
+                }
+            }
+            "message_end" => {
+                let msg = &record["message"];
+                if msg["role"] == "assistant" && msg["stopReason"] == "error" {
+                    let err = msg["errorMessage"].as_str().unwrap_or("unknown model error");
+                    self.last_error = Some(err.to_string());
+                }
+            }
+            "tool_execution_start" => {
+                let tool = record["toolName"].as_str().unwrap_or("tool").to_string();
+                self.tools_used.push(tool.clone());
+                if tool == "nova_create_skill" {
+                    self.skill_changed = true;
+                }
+                bus.publish(Event::new(
+                    PI_ACTIVITY,
+                    json!({ "trace_id": trace_id, "stage": "tool_start", "tool": tool }),
+                ));
+            }
+            "tool_execution_end" => {
+                let tool = record["toolName"].as_str().unwrap_or("tool");
+                let is_err = record["isError"].as_bool().unwrap_or(false);
+                bus.publish(Event::new(
+                    PI_ACTIVITY,
+                    json!({ "trace_id": trace_id, "stage": "tool_end", "tool": tool, "error": is_err }),
+                ));
+            }
+            "response" => {
+                if record["success"] == false {
+                    let err = record["error"].as_str().unwrap_or("RPC error");
+                    return RpcStep::Error(format!("Pi RPC error: {err}"));
+                }
+                // Note: response(command="prompt", disposition="handled") is only the command ACK,
+                // emitted before agent_start and tool execution. Keep reading until agent_end.
+            }
+            "agent_end" => {
+                if let Some(last_assistant) = record["messages"]
+                    .as_array()
+                    .and_then(|msgs| msgs.iter().rev().find(|m| m["role"] == "assistant"))
+                {
+                    if last_assistant["stopReason"] == "error" {
+                        let err = last_assistant["errorMessage"]
+                            .as_str()
+                            .unwrap_or("unknown model error");
+                        return RpcStep::Error(format!("Pi model error: {err}"));
+                    }
+                    if self.answer.trim().is_empty() {
+                        let extracted = assistant_text_from_message(last_assistant);
+                        if !extracted.trim().is_empty() {
+                            self.answer = extracted;
+                        }
+                    }
+                }
+                return RpcStep::Done;
+            }
+            "agent_settled" => return RpcStep::Done,
+            _ => {}
+        }
+        RpcStep::Continue
+    }
+}
+
+fn headless_ui_cancel(record: &Value) -> Option<Value> {
+    if record.get("type").and_then(Value::as_str) != Some("extension_ui_request") {
+        return None;
+    }
+    let method = record.get("method").and_then(Value::as_str)?;
+    if !matches!(method, "select" | "confirm" | "input" | "editor") {
+        return None;
+    }
+    let id = record.get("id").and_then(Value::as_str)?;
+    Some(json!({ "type": "extension_ui_response", "id": id, "cancelled": true }))
 }
 
 /// Strictly split on LF (`\n`), stripping an optional preceding `\r`, never on U+2028/U+2029.
@@ -545,7 +635,29 @@ impl Drop for BusyGuard {
     }
 }
 
-fn default_pi_model() -> Option<String> {
+fn provider_has_credentials(provider: &str, agent_dir: &std::path::Path) -> bool {
+    match provider {
+        "openscale" => std::env::var("OPENSCALE_API_KEY").ok().is_some_and(|v| !v.trim().is_empty()),
+        "uncensored-api" => std::env::var("OU_API_KEY").ok().is_some_and(|v| !v.trim().is_empty()),
+        "local" => true,
+        other => std::fs::read_to_string(agent_dir.join("auth.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| v.get(other).is_some()),
+    }
+}
+
+fn default_pi_model(agent_dir: &std::path::Path) -> Option<String> {
+    if let Some(settings) = std::fs::read_to_string(agent_dir.join("settings.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
+        let prov = settings.get("defaultProvider").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let model = settings.get("defaultModel").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if !prov.is_empty() && !model.is_empty() && provider_has_credentials(prov, agent_dir) {
+            return Some(format!("{prov}/{model}"));
+        }
+    }
     if std::env::var("OPENSCALE_API_KEY").ok().is_some_and(|v| !v.trim().is_empty()) {
         return Some("openscale/deepseek/deepseek-v4.1-flash".into());
     }
@@ -572,12 +684,12 @@ fn ensure_pi_models(path: &PathBuf) -> Result<()> {
         *providers = json!({});
     }
     let pmap = providers.as_object_mut().unwrap();
-    pmap.entry("openscale").or_insert_with(|| {
+    let os_entry = pmap.entry("openscale").or_insert_with(|| {
         json!({
             "name": "OpenScale",
             "baseUrl": "https://api.openscale.so/v1",
             "api": "openai-completions",
-            "apiKey": "OPENSCALE_API_KEY",
+            "apiKey": "$OPENSCALE_API_KEY",
             "models": [{
                 "id": "deepseek/deepseek-v4.1-flash",
                 "name": "DeepSeek V4.1 Flash",
@@ -589,17 +701,34 @@ fn ensure_pi_models(path: &PathBuf) -> Result<()> {
             }]
         })
     });
+    if let Some(obj) = os_entry.as_object_mut()
+        && obj
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with('!') || s == "OPENSCALE_API_KEY")
+        && std::env::var("OPENSCALE_API_KEY").ok().is_some_and(|v| !v.trim().is_empty())
+    {
+        obj.insert("apiKey".into(), json!("$OPENSCALE_API_KEY"));
+    }
     let ou = pmap.entry("uncensored-api").or_insert_with(|| {
         json!({
             "name": "OpenUncensored",
             "baseUrl": "https://api.openuncensored.com/v1",
             "api": "openai-completions",
-            "apiKey": "OU_API_KEY",
+            "apiKey": "$OU_API_KEY",
             "models": []
         })
     });
     if let Some(obj) = ou.as_object_mut() {
-        obj.entry("apiKey").or_insert_with(|| json!("OU_API_KEY"));
+        if obj
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with('!') || s == "OU_API_KEY")
+            && std::env::var("OU_API_KEY").ok().is_some_and(|v| !v.trim().is_empty())
+        {
+            obj.insert("apiKey".into(), json!("$OU_API_KEY"));
+        }
+        obj.entry("apiKey").or_insert_with(|| json!("$OU_API_KEY"));
         obj.entry("api").or_insert_with(|| json!("openai-completions"));
         let models = obj.entry("models").or_insert_with(|| json!([]));
         if let Some(arr) = models.as_array_mut() {
@@ -695,5 +824,81 @@ mod tests {
         assert!(wants_agent_task("Hey Nova, search the web for the latest Elden Ring patch"));
         assert!(wants_agent_task("make a skill for TikTok PK battles"));
         assert!(!wants_agent_task("what do you think about pineapple on pizza"));
+    }
+
+    #[test]
+    fn rpc_ignores_prompt_ack_and_waits_for_agent_end() {
+        let bus = Bus::new();
+        let mut st = RpcParseState::default();
+        assert!(matches!(
+            st.apply(&json!({"type": "response", "command": "prompt", "success": true, "data": {"disposition": "handled"}}), &bus, "t1"),
+            RpcStep::Continue
+        ));
+        assert!(matches!(st.apply(&json!({"type": "agent_start"}), &bus, "t1"), RpcStep::Continue));
+        assert!(matches!(
+            st.apply(&json!({"type": "tool_execution_start", "toolName": "web_search"}), &bus, "t1"),
+            RpcStep::Continue
+        ));
+        assert!(matches!(
+            st.apply(&json!({"type": "tool_execution_end", "toolName": "web_search", "isError": false}), &bus, "t1"),
+            RpcStep::Continue
+        ));
+        assert!(matches!(
+            st.apply(&json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Rust 2024 "}}), &bus, "t1"),
+            RpcStep::Continue
+        ));
+        assert!(matches!(
+            st.apply(&json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "is out."}}), &bus, "t1"),
+            RpcStep::Continue
+        ));
+        assert!(matches!(
+            st.apply(&json!({"type": "agent_end", "messages": []}), &bus, "t1"),
+            RpcStep::Done
+        ));
+        assert_eq!(st.tools_used, vec!["web_search"]);
+        assert_eq!(st.answer, "Rust 2024 is out.");
+    }
+
+    #[test]
+    fn rpc_extracts_agent_end_text_and_surfaces_errors() {
+        let bus = Bus::new();
+        let mut st = RpcParseState::default();
+        let step = st.apply(
+            &json!({
+                "type": "agent_end",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "Fallback reply."}]}
+                ]
+            }),
+            &bus,
+            "t2",
+        );
+        assert!(matches!(step, RpcStep::Done));
+        assert_eq!(st.answer, "Fallback reply.");
+
+        let mut err_st = RpcParseState::default();
+        let err_step = err_st.apply(
+            &json!({
+                "type": "agent_end",
+                "messages": [
+                    {"role": "assistant", "stopReason": "error", "errorMessage": "rate limited"}
+                ]
+            }),
+            &bus,
+            "t3",
+        );
+        match err_step {
+            RpcStep::Error(e) => assert!(e.contains("rate limited")),
+            _ => panic!("expected error step"),
+        }
+    }
+
+    #[test]
+    fn headless_ui_cancel_only_cancels_blocking_dialogs() {
+        assert!(headless_ui_cancel(&json!({"type": "extension_ui_request", "id": "1", "method": "setStatus"})).is_none());
+        let cancel = headless_ui_cancel(&json!({"type": "extension_ui_request", "id": "2", "method": "confirm"})).unwrap();
+        assert_eq!(cancel["id"], "2");
+        assert_eq!(cancel["cancelled"], true);
     }
 }

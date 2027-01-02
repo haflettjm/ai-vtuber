@@ -187,11 +187,9 @@ impl Session {
     }
 
     /// Saves the physical desktop mic device so it can stay independently captureable during calls.
+    /// An empty string selects the system default PipeWire microphone.
     pub fn set_local_mic_device(&self, device: impl Into<String>) {
-        let dev = device.into();
-        if !dev.trim().is_empty() {
-            *self.local_mic_device.lock().unwrap() = Some(dev);
-        }
+        *self.local_mic_device.lock().unwrap() = Some(device.into());
     }
 
     /// The physical desktop microphone's mute gate.
@@ -328,7 +326,7 @@ impl Session {
         let aux_cancel = crate::harness::CancelToken::new();
         let aux_local_task = if remote {
             let local_gate = self.local_input_gate();
-            let local_dev = self.local_mic_device.lock().unwrap().clone().filter(|d| !d.trim().is_empty());
+            let local_dev = self.local_mic_device.lock().unwrap().clone();
             if let (Some(local_gate), Some(local_dev)) = (local_gate, local_dev) {
                 match crate::vad::SileroVad::new() {
                     Ok(local_vad) => {
@@ -447,6 +445,26 @@ impl Session {
                         bus.publish(Event::new(TURN_CANCEL, json!({"reason":"remote_audio_disconnected"})));
                         // Never change output devices while old ASR or speech may be in flight.
                         break;
+                    },
+                    None if matches!(initial, Source::Mic { .. }) => {
+                        frames = None;
+                        child = None;
+                        bus.publish(Event::new(ERROR, json!({"where":"audio.mic", "message":"Microphone stream ended; retrying capture"})));
+                        tokio::select! {
+                            _ = &mut shutdown => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                        }
+                        let muted_now = gate.as_ref().map(|g| g.snapshot().muted).unwrap_or_else(|| self.muted.load(Ordering::Relaxed));
+                        if !muted_now && !waiting_for_call {
+                            match initial.start(cfg.audio.frame_samples) {
+                                Ok((new_frames, new_child)) => {
+                                    frames = Some(new_frames);
+                                    child = Some(new_child);
+                                }
+                                Err(e) => bus.publish(Event::new(ERROR, json!({"where":"audio.mic", "message": format!("Could not reopen mic: {e:#}")}))),
+                            }
+                        }
+                        continue;
                     },
                     None => break,
                 },
@@ -638,6 +656,7 @@ async fn run_aux_local_mic(
     cancel: crate::harness::CancelToken,
 ) {
     let source = Source::Mic { device: device.clone() };
+    let label = if device.is_empty() { "default" } else { device.as_str() };
     let mut gate_rx = gate.subscribe();
     let initial = gate.snapshot();
     let mut generation = initial.generation;
@@ -653,7 +672,7 @@ async fn run_aux_local_mic(
         match source.start(cfg.audio.frame_samples) {
             Ok((f, c)) => (Some(f), Some(c)),
             Err(e) => {
-                bus.publish(Event::new(ERROR, json!({"where":"local_mic", "message": format!("Could not open local mic ({device}): {e:#}")})));
+                bus.publish(Event::new(ERROR, json!({"where":"local_mic", "message": format!("Could not open local mic ({label}): {e:#}")})));
                 (None, None)
             }
         }
@@ -686,7 +705,7 @@ async fn run_aux_local_mic(
                 if !state.muted {
                     match source.start(cfg.audio.frame_samples) {
                         Ok((f, c)) => { frames = Some(f); child = Some(c); }
-                        Err(e) => bus.publish(Event::new(ERROR, json!({"where":"local_mic", "message": format!("Could not reopen local mic ({device}): {e:#}")}))),
+                        Err(e) => bus.publish(Event::new(ERROR, json!({"where":"local_mic", "message": format!("Could not reopen local mic ({label}): {e:#}")}))),
                     }
                 }
                 continue;
@@ -1018,6 +1037,13 @@ except BrokenPipeError: pass
         assert!(counter.exists());
         stop.send_replace(true);
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+    }
+
+    #[test]
+    fn default_empty_local_mic_device_is_kept_for_aux_call_capture() {
+        let session = Session::new();
+        session.set_local_mic_device("");
+        assert_eq!(session.local_mic_device.lock().unwrap().as_deref(), Some(""));
     }
 
     #[test]

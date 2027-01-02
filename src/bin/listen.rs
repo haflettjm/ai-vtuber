@@ -350,7 +350,7 @@ async fn listen(
         let (a, b, calls) = (brain.clone(), brain.clone(), mumble.clone());
         let around = Around {
             busy: Box::new(move || a.as_ref().is_some_and(|b| b.is_turn_active() || b.hears_someone())),
-            in_call: Box::new(move || calls.is_connected()),
+            in_call: Box::new(move || calls.is_connected() && !calls.people().is_empty()),
             someone_young: Box::new(move || b.as_ref().is_some_and(|b| b.someone_young())),
         };
         Learner::new(&cfg, "runs", around, brain.as_ref().map(|b| (b.embedder(), b.memory())))
@@ -430,7 +430,7 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
     if cfg.llm.backend != "api" {
         return match vtuber::llm::from_config(&cfg.llm).await {
             Ok(llm) => match vtuber::llm::from_config(&thinker_cfg(cfg, &cfg.llm, false, "", "")).await {
-                Ok(thinker) => finish_brain(cfg, session_id, session, status, llm, thinker, None, &cfg.llm.model, &cfg.llm.backend).await,
+                Ok(thinker) => finish_brain(cfg, session_id, session, status, llm, thinker, None, None, &cfg.llm.model, &cfg.llm.backend).await,
                 Err(e) => off(format!("{e:#}")),
             },
             Err(e) => off(format!("{e:#}")),
@@ -443,25 +443,61 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
         .client_for(BrainRole::Speaker, |b| LlmConfig { slot_id: b.llm.slot_id.or(Some(0)), ..b.llm.clone() })
         .and_then(|talks| {
             let thinker = brains.client_for(BrainRole::Thinker, |b| thinker_cfg(cfg, &b.llm, b.thinks, &b.thinker_model, &b.thinker_effort))?;
+            let summarizer = brains.client_for(BrainRole::Thinker, |b| {
+                let local = vtuber::llm::is_local_url(&b.llm.base_url);
+                LlmConfig {
+                    reasoning_effort: if local { "off".into() } else { "low".into() },
+                    reasoning_budget_tokens: if local { b.llm.reasoning_budget_tokens.or(Some(0)) } else { b.llm.reasoning_budget_tokens },
+                    max_tokens: 2000,
+                    timeout_s: b.llm.timeout_s.max(45),
+                    slot_id: Some(1),
+                    ..b.llm.clone()
+                }
+            })?;
             let vision = brains.client_for(BrainRole::Vision, |b| LlmConfig {
                 vision: "on".into(),
                 reasoning_effort: "off".into(),
                 reasoning_budget_tokens: Some(0),
-                max_tokens: 220,
-                timeout_s: b.llm.timeout_s.max(25),
+                max_tokens: 800,
+                timeout_s: b.llm.timeout_s.max(30),
                 ..b.llm.clone()
             })?;
-            Ok((talks, thinker, vision))
+            Ok((talks, thinker, summarizer, vision))
         });
-    let (llm, thinker, vision) = match clients { Ok(c) => c, Err(e) => return off(e.to_string()) };
+    let (llm, thinker, summarizer, vision) = match clients { Ok(c) => c, Err(e) => return off(e.to_string()) };
     let now = brains.now().llm.clone();
     // Check the model name without delaying startup.
     let st = status.clone();
     if !vtuber::llm::is_local_url(&cfg.llm.base_url) && let Ok(account) = OpenAiCompat::from_env(&cfg.llm) {
+        let fallback = brains
+            .list()
+            .iter()
+            .find(|b| {
+                !vtuber::llm::is_local_url(&b.llm.base_url)
+                    && b.llm.base_url != cfg.llm.base_url
+                    && b.llm.base_url.to_ascii_lowercase().contains("openuncensored")
+            })
+            .and_then(|b| OpenAiCompat::from_env(&b.llm).ok())
+            .map(Arc::new);
         let account = Arc::new(account);
-        vtuber::usage::watch_balance(move || { let account = account.clone(); Box::pin(async move { account.balance().await }) });
+        vtuber::usage::watch_balance(move || {
+            let account = account.clone();
+            let fallback = fallback.clone();
+            Box::pin(async move {
+                match account.balance().await {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        if let Some(fb) = fallback {
+                            fb.balance().await
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            })
+        });
     }
-    let brain = finish_brain(cfg, session_id, session, status, llm, thinker, Some(vision), &now.model, &now.base_url).await;
+    let brain = finish_brain(cfg, session_id, session, status, llm, thinker, Some(summarizer), Some(vision), &now.model, &now.base_url).await;
     if brain.is_some() {
         tokio::spawn(async move {
             let Ok(check) = OpenAiCompat::from_env(&now) else { return };
@@ -489,6 +525,7 @@ async fn finish_brain(
     status: Arc<Mutex<serde_json::Value>>,
     llm: Arc<dyn Llm>,
     thinker: Arc<dyn Llm>,
+    summarizer: Option<Arc<dyn Llm>>,
     vision: Option<Arc<dyn Llm>>,
     model: &str,
     via: &str,
@@ -582,6 +619,7 @@ async fn finish_brain(
     .with_speaker_registry(speaker_reg)
     .with_situation(cfg.situation.clone())
     .with_emotes(&cfg.emotes, cfg.avatar.enabled && cfg.avatar.backend != "dry-run");
+    if let Some(s) = summarizer { brain = brain.with_summarizer_llm(s); }
     if let Some(v) = vision { brain = brain.with_vision(v); }
     if let Some(gate) = session.active_input_gate() { brain = brain.with_input_gate(gate); }
     if session.remote_source.borrow().is_some() {

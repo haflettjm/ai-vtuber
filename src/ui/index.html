@@ -24,12 +24,16 @@ h3{font-size:12.5px;font-weight:600;color:var(--mute);margin:12px 0 6px}
 a{color:var(--blue)}
 svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 h2 svg{color:var(--blue)}
-select,button,input{font:inherit;color:var(--ink);background:rgba(255,255,255,.05);border:1px solid var(--edge);border-radius:var(--radius-pill)}
-select,input{background:var(--field);border-radius:var(--radius-sm)}
+select,button,input:not([type=checkbox],[type=radio],[type=range]){font:inherit;color:var(--ink);background:rgba(255,255,255,.05);border:1px solid var(--edge);border-radius:var(--radius-pill)}
+select,input:not([type=checkbox],[type=radio],[type=range]){background:var(--field);border-radius:var(--radius-sm)}
 option{background:var(--card)}
 select,button{min-height:36px;padding:0 12px;cursor:pointer;justify-content:center;font-size:13px;font-weight:550}
-input:not([type=checkbox],[type=radio]){width:100%;min-height:36px;padding:0 10px}
-input[type=checkbox],input[type=radio]{width:17px;height:17px;margin:0;flex:none;accent-color:var(--accent)}
+input:not([type=checkbox],[type=radio],[type=range]){width:100%;min-height:36px;padding:0 10px}
+input[type=radio]{width:17px;height:17px;margin:0;flex:none;accent-color:var(--accent);cursor:pointer}
+input[type=checkbox]{appearance:none;-webkit-appearance:none;width:18px;height:18px;margin:0;flex:none;border-radius:5px;border:1px solid var(--edge);background:var(--field);cursor:pointer;display:inline-grid;place-content:center;transition:background-color .12s,border-color .12s}
+input[type=checkbox]:hover:enabled{border-color:var(--accent-line)}
+input[type=checkbox]:checked{background:var(--accent);border-color:var(--accent);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%2316100b' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' d='M3.5 8.5 6.6 11.5 12.5 4.8'/%3E%3C/svg%3E");background-size:14px 14px;background-repeat:no-repeat;background-position:center}
+input[type=checkbox]:disabled,input[type=radio]:disabled{opacity:.45;cursor:not-allowed}
 button:hover:enabled,select:hover{border-color:var(--accent-line);background-color:rgba(255,255,255,.09)}
 select:hover{background-color:var(--field)}
 button:disabled{opacity:.55;cursor:not-allowed}
@@ -345,7 +349,7 @@ dt{color:var(--mute)}dd{margin:0;font-variant-numeric:tabular-nums;text-align:ri
         <p class="sub">Mute desktop and call hearing separately at any time.</p>
         <div class="mutes">
           <b>Mute</b><b>Hearing</b><b>Voice</b>
-          <span>Local mic</span><input type="checkbox" data-mute-route="local_input" aria-label="Mute hearing from the local mic"><span class="sub">see below</span>
+          <span>Local</span><input type="checkbox" data-mute-route="local_input" aria-label="Mute hearing from the local mic"><input type="checkbox" data-mute-local-voice aria-label="Mute Nova's voice on local speakers">
           <span>Mumble</span><input type="checkbox" data-mute-route="mumble_input" aria-label="Mute hearing from Mumble"><input type="checkbox" data-mute-route="mumble_output" aria-label="Mute Nova’s voice in Mumble">
           <span>Discord</span><input type="checkbox" data-mute-route="discord_input" aria-label="Mute hearing from Discord"><input type="checkbox" data-mute-route="discord_output" aria-label="Mute Nova’s voice in Discord">
           <span>Everywhere</span><input type="checkbox" data-mute-route="deafened" aria-label="Deafen Nova everywhere"><input type="checkbox" data-mute-route="local_output" aria-label="Mute Nova’s voice everywhere">
@@ -375,10 +379,10 @@ dt{color:var(--mute)}dd{margin:0;font-variant-numeric:tabular-nums;text-align:ri
     <div class="card">
       <label class="field" style="margin:0" for="flirtiness">Flirtiness</label>
       <div class="flirtiness-range">
-        <input id="flirtiness" type="range" min="0" max="100" value="50" aria-describedby="flirtiness-note" disabled>
-        <output id="flirtiness-value" for="flirtiness" aria-hidden="true">50</output>
+        <input id="flirtiness" type="range" min="0" max="100" value="75" aria-describedby="flirtiness-note" disabled>
+        <output id="flirtiness-value" for="flirtiness" aria-hidden="true">75</output>
       </div>
-      <p class="sub" id="flirtiness-note" role="status">Applies to her next reply.</p>
+      <p class="sub" id="flirtiness-note" role="status">Global ceiling for per-person flirting (profiles and decay in Memory &gt; People).</p>
       <div id="age-safety-banner" class="actions" style="margin-top:8px;display:none">
         <span class="sub bad" id="age-safety-label">Under-18 safe mode active</span>
         <button id="age-safety-reset" type="button" class="quiet">Reset 18+ mode</button>
@@ -1129,10 +1133,35 @@ document.addEventListener('keydown',e=>{
   if((e.key==='m'||e.key==='M')&&!e.repeat&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!$('mute').disabled&&!/INPUT|TEXTAREA|SELECT|MOTION-PREVIEW/.test(document.activeElement.tagName)){e.preventDefault();$('mute').click();}
 });
 function showMutes(){
-  document.querySelectorAll('[data-mute-route]').forEach(el=>{el.checked=!!mutes?.[el.dataset.muteRoute];el.disabled=!mutes;});
+  document.querySelectorAll('[data-mute-route]').forEach(el=>{
+    const r=el.dataset.muteRoute;
+    if(r==='local_input'||r==='mumble_input'||r==='discord_input')el.checked=!!(mutes&&(mutes.deafened||mutes[r]));
+    else if(r==='mumble_output'||r==='discord_output')el.checked=!!(mutes&&(mutes.local_output||mutes[r]));
+    else el.checked=!!mutes?.[r];
+    el.disabled=!mutes;
+  });
+  document.querySelectorAll('[data-mute-local-voice]').forEach(el=>{
+    el.checked=!!mutes?.local_output;
+    el.disabled=!mutes;
+  });
   showRoute();
 }
-document.querySelectorAll('[data-mute-route]').forEach(el=>el.addEventListener('change',()=>setMutes([[el.dataset.muteRoute,el.checked]])));
+document.querySelectorAll('[data-mute-route]').forEach(el=>el.addEventListener('change',()=>{
+  const r=el.dataset.muteRoute;
+  if(!el.checked&&mutes?.deafened&&(r==='local_input'||r==='mumble_input'||r==='discord_input')){
+    if(r==='local_input'){setLocalHearing(true);return;}
+    const other=r==='mumble_input'?'discord_input':'mumble_input';
+    setMutes([['local_input',true],[other,true],[r,false],['deafened',false]]);
+    return;
+  }
+  if(!el.checked&&mutes?.local_output&&(r==='mumble_output'||r==='discord_output')){
+    const other=r==='mumble_output'?'discord_output':'mumble_output';
+    setMutes([[other,true],[r,false],['local_output',false]]);
+    return;
+  }
+  setMutes([[r,el.checked]]);
+}));
+document.querySelectorAll('[data-mute-local-voice]').forEach(el=>el.addEventListener('change',()=>setMutes([['local_output',el.checked]])));
 async function refreshMutes(){
   const edit=muteEdit;
   try{
@@ -1425,7 +1454,7 @@ async function loadFlirtiness(){
     showFlirtiness(level);
     flirtinessSlider.disabled=false;
     flirtinessNote.classList.remove('bad');
-    set(flirtinessNote,'Applies to her next reply.');
+    set(flirtinessNote,'Global ceiling for per-person flirting (profiles and decay in Memory > People).');
   }catch(_){
     flirtinessNote.classList.add('bad');
     set(flirtinessNote,'Could not read the flirtiness setting.');
@@ -1460,7 +1489,7 @@ flirtinessSlider.addEventListener('change',async()=>{
   const r=await post('/flirtiness',{level});
   if(r.ok&&validFlirtiness(r.data?.level)){
     showFlirtiness(r.data.level);
-    set(flirtinessNote,'Applies to her next reply.');
+    set(flirtinessNote,'Global ceiling for per-person flirting (profiles and decay in Memory > People).');
   }else{
     showFlirtiness(savedFlirtiness);
     flirtinessNote.classList.add('bad');

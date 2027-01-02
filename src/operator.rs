@@ -171,6 +171,12 @@ pub struct OperatorScores {
     /// The moment calls for a distinct physical body reaction, pose, dance, or acted-out bit.
     #[serde(default)]
     pub physical_moment: f64,
+    /// The speaker sets or updates a personal comfort, flirting, or invitation boundary.
+    #[serde(default)]
+    pub sets_boundary: f64,
+    /// The speaker is engaging in playful flirting or cheeky reciprocal banter.
+    #[serde(default)]
+    pub flirt_banter: f64,
 }
 
 /// What to do with a line that came while she was silent.
@@ -425,6 +431,32 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         0.15
     };
 
+    let sets_boundary = if [
+        "keep it friendly", "stay friendly", "just friends", "stop flirting", "no flirting",
+        "don't flirt", "dont flirt", "keep it platonic", "chill with the flirting",
+        "give me space", "fewer invitations", "stop inviting", "stop asking me to play",
+        "leave me alone",
+    ]
+    .iter()
+    .any(|p| low_utter.contains(p))
+    {
+        0.92
+    } else {
+        0.05
+    };
+
+    let flirt_banter = if sets_boundary < 0.5 && [
+        "cute", "gorgeous", "flirt", "wink", "charming", "hot", "pretty", "date me",
+        "miss you", "blush", "tease", "smooth", "handsome", "attractive",
+    ]
+    .iter()
+    .any(|p| low_utter.contains(p))
+    {
+        0.78
+    } else {
+        0.10
+    };
+
     OperatorScores {
         turn_complete,
         addressed_to_nova,
@@ -436,6 +468,8 @@ pub fn local_evaluate(state: &OperatorState) -> OperatorScores {
         needs_pi_task,
         drip_still_fits,
         physical_moment,
+        sets_boundary,
+        flirt_banter,
     }
 }
 
@@ -618,6 +652,22 @@ impl Operator {
                 "false": "Routine factual talk, troubleshooting, quiet listening, or low-key conversation where ordinary standing talk posture is natural."
             }
         }));
+        questions.insert("sets_boundary".into(), json!({
+            "type": "noul",
+            "instructions": "Is the speaker in `user_utterance` asking to set a personal boundary on flirting or invitations (for example keeping it friendly/platonic, stopping flirting, asking for space, or wanting fewer invitations)?",
+            "criteria": {
+                "true": "The speaker asks to stay friendly, stop flirting, keep it platonic, take space, or stop invitations.",
+                "false": "Ordinary conversation, jokes, or banter without requesting a personal boundary."
+            }
+        }));
+        questions.insert("flirt_banter".into(), json!({
+            "type": "noul",
+            "instructions": "Is `user_utterance` playful flirting, charming teasing, or mutual romantic/cheeky banter toward Nova?",
+            "criteria": {
+                "true": "Warm compliments, playful teasing, cheeky remarks, or mutual flirting.",
+                "false": "Neutral, technical, serious, or strictly friendly talk, or a request to stop flirting."
+            }
+        }));
         if !state.pending_drip.trim().is_empty() {
             questions.insert("drip_still_fits".into(), json!({
                 "type": "noul",
@@ -672,6 +722,8 @@ impl Operator {
             needs_pi_task: parsed.answers.get("needs_pi_task").and_then(|a| a.noul).unwrap_or(0.0),
             drip_still_fits: parsed.answers.get("drip_still_fits").and_then(|a| a.noul).unwrap_or(0.0),
             physical_moment: parsed.answers.get("physical_moment").and_then(|a| a.noul).unwrap_or(0.0),
+            sets_boundary: parsed.answers.get("sets_boundary").and_then(|a| a.noul).unwrap_or(0.0),
+            flirt_banter: parsed.answers.get("flirt_banter").and_then(|a| a.noul).unwrap_or(0.0),
         };
         let committed_move = parsed
             .answers
@@ -930,7 +982,7 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let req = read_http_request(&mut sock).await;
             rc.lock().unwrap().push(req);
-            let body = r#"{"model":"jev-1.14.0","answers":{"turn_complete":{"type":"noul","noul":0.91},"addressed_to_nova":{"type":"noul","noul":0.88},"user_wants_floor":{"type":"noul","noul":0.12}},"usage":{"input_tokens":42,"output_tokens":0}}"#;
+            let body = r#"{"model":"jev-1.14.0","answers":{"turn_complete":{"type":"noul","noul":0.91},"addressed_to_nova":{"type":"noul","noul":0.88},"user_wants_floor":{"type":"noul","noul":0.12},"sets_boundary":{"type":"noul","noul":0.81},"flirt_banter":{"type":"noul","noul":0.07}},"usage":{"input_tokens":42,"output_tokens":0}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -953,6 +1005,8 @@ mod tests {
         assert_eq!(dec.source, "jev");
         assert_eq!(dec.model, "jev-1.14.0");
         assert_eq!(dec.turn_action, TurnAction::ReplyNow);
+        assert!((dec.scores.sets_boundary - 0.81).abs() < 1e-6);
+        assert!((dec.scores.flirt_banter - 0.07).abs() < 1e-6);
 
         let raw_reqs = req_cap.lock().unwrap();
         assert_eq!(raw_reqs.len(), 1);
@@ -969,6 +1023,8 @@ mod tests {
         assert_eq!(body["questions"]["same_topic_interjection"]["type"], "noul");
         assert_eq!(body["questions"]["needs_visual_look"]["type"], "noul");
         assert_eq!(body["questions"]["physical_moment"]["type"], "noul");
+        assert_eq!(body["questions"]["sets_boundary"]["type"], "noul");
+        assert_eq!(body["questions"]["flirt_banter"]["type"], "noul");
         assert_eq!(body["questions"]["turn_commitment"]["type"], "choice");
         assert!(body["questions"].get("drip_still_fits").is_none());
 
@@ -1004,6 +1060,9 @@ mod tests {
         assert!(local_evaluate(&base).needs_visual_look >= 0.70);
         assert!(local_evaluate(&st("bust a move and do a fit check", false)).physical_moment >= 0.80);
         assert!(local_evaluate(&st("can you check the database port config", false)).physical_moment <= 0.20);
+        assert!(local_evaluate(&st("hey keep it friendly please", false)).sets_boundary >= 0.72);
+        assert!(local_evaluate(&st("hey keep it friendly please", false)).flirt_banter < 0.20);
+        assert!(local_evaluate(&st("you are looking super cute tonight", false)).flirt_banter >= 0.65);
         assert_eq!(local_commit(&rich), "call_bluff");
     }
 

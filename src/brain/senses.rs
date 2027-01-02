@@ -177,19 +177,43 @@ impl Brain {
     /// Asks the dedicated vision model for a short factual description of attached pictures.
     pub(super) async fn describe_pictures(&self, query: &str, pictures: &[Arc<str>], source_label: &str) -> Option<String> {
         let vision = self.vision.as_ref()?;
-        let user_text = if query.trim().is_empty() {
-            format!("Image source: {source_label}. What is in view right now?")
+        let temporal = if pictures.len() > 1 {
+            format!(
+                " These {} chronological frames come from a live 10 FPS video stream over the last ~1.5 seconds. Describe both what is visible and the live motion/expression changes across the frames in 2 concise sentences.",
+                pictures.len()
+            )
         } else {
-            format!("Image source: {source_label}. User said: \"{query}\". What is visible in the image?")
+            String::new()
+        };
+        let user_text = if query.trim().is_empty() {
+            format!("Image source: {source_label}.{temporal} What is in view right now?")
+        } else {
+            format!("Image source: {source_label}.{temporal} User said: \"{query}\". What is visible in the image(s)?")
         };
         let msgs = vec![
-            Msg::system("You are Nova's eyes. Describe factually and vividly in 2 short sentences what is visible in the attached image(s), focusing on anything relevant to what the user just asked. Respect the stated image source and never confuse Nova's own 3D avatar stage with the user's screen or caller video. Output plain text only, no JSON, no roleplay."),
+            Msg::system("You are Nova's eyes. Describe factually and vividly in 2 short sentences what is visible in the attached image(s), focusing on live body movement, facial expression, and anything relevant to what the user just asked. Respect the stated image source and never confuse Nova's own 3D avatar stage with the user's screen or caller video. Output plain text only, no JSON, no roleplay."),
             Msg { role: "user".into(), content: user_text, pictures: pictures.to_vec() },
         ];
         match vision.chat(msgs, false).await {
             Ok(reply) => {
                 let text = reply.text.trim();
-                (!text.is_empty()).then(|| text.to_string())
+                let low = text.to_ascii_lowercase();
+                let blind_refusal = [
+                    "couldn't be read as an image",
+                    "could not be read as an image",
+                    "cannot view images",
+                    "can't view images",
+                    "unable to see the attached",
+                    "cannot see the image",
+                ]
+                .iter()
+                .any(|p| low.contains(p));
+                if blind_refusal {
+                    self.error("vision", &anyhow::anyhow!("vision backend could not decode image: {text}"));
+                    None
+                } else {
+                    (!text.is_empty()).then(|| text.to_string())
+                }
             }
             Err(e) => {
                 self.error("vision", &e);

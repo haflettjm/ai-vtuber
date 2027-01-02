@@ -248,6 +248,72 @@ timeout_s = 90
 warm_idle_s = 480
 
 [[brains]]
+key = "qwen4-uncensored"
+label = "Qwen4 35B-A3B Uncensored (Cloud Text)"
+note = "OpenUncensored text model with ZDR compliance. Vision projector is unavailable on this backend."
+thinks = false
+[brains.llm]
+base_url = "https://api.openuncensored.com/v1"
+model = "qwen4-35b-a3b-uncensored"
+api_key_env = "OU_API_KEY"
+vision = "off"
+reasoning_effort = "off"
+temperature = 0.88
+max_tokens = 800
+timeout_s = 30
+[brains.llm.extra_body]
+routing = { compliance = ["zdr"] }
+
+[[brains]]
+key = "qwen38-fast-vision"
+label = "Qwen3.8 27B Fast Vision (Cloud)"
+note = "OpenUncensored fast vision model with ZDR compliance. Sees uploaded images and stage snapshots."
+thinks = false
+[brains.llm]
+base_url = "https://api.openuncensored.com/v1"
+model = "qwen3.8-27b-uncensored-fast"
+api_key_env = "OU_API_KEY"
+vision = "on"
+reasoning_effort = "off"
+temperature = 0.88
+max_tokens = 600
+timeout_s = 30
+[brains.llm.extra_body]
+routing = { compliance = ["zdr"] }
+
+[[brains]]
+key = "local-qwen4"
+label = "Qwen4 Abliterated (Local TabbyAPI)"
+note = "On this computer through TabbyAPI. Free text model."
+thinks = false
+[brains.llm]
+base_url = "http://127.0.0.1:8080/v1"
+model = "huihui-qwen4-abliterated"
+api_key_env = "NOVA_LOCAL_LLM_KEY"
+vision = "off"
+reasoning_effort = "off"
+reasoning_budget_tokens = 0
+temperature = 0.88
+max_tokens = 600
+timeout_s = 45
+
+[[brains]]
+key = "local-gemma4-vision"
+label = "Gemma4 12B Vision (Local TabbyAPI)"
+note = "On this computer through TabbyAPI. Free vision model."
+thinks = false
+[brains.llm]
+base_url = "http://127.0.0.1:8080/v1"
+model = "gemma4-12b-vision-uncensored"
+api_key_env = "NOVA_LOCAL_LLM_KEY"
+vision = "on"
+reasoning_effort = "off"
+reasoning_budget_tokens = 0
+temperature = 0.88
+max_tokens = 500
+timeout_s = 45
+
+[[brains]]
 key = "openscale-deepseek-fast"
 label = "OpenScale DeepSeek V4.1 Flash (low speaker + medium thinker)"
 note = "OpenScale plan model: low-thinking script writer/vision paired with medium-thinking long-term brain."
@@ -261,8 +327,8 @@ api_key_env = "OPENSCALE_API_KEY"
 vision = "on"
 reasoning_effort = "low"
 temperature = 0.88
-max_tokens = 800
-timeout_s = 25
+max_tokens = 1200
+timeout_s = 35
 
 [[brains]]
 key = "openscale-deepseek-high"
@@ -278,8 +344,8 @@ api_key_env = "OPENSCALE_API_KEY"
 vision = "on"
 reasoning_effort = "low"
 temperature = 0.88
-max_tokens = 800
-timeout_s = 25
+max_tokens = 1200
+timeout_s = 35
 
 [[brains]]
 key = "ou-glm53-flash"
@@ -311,5 +377,5 @@ api_key_env = "OPENSCALE_API_KEY"
 vision = "on"
 reasoning_effort = "low"
 temperature = 0.88
-max_tokens = 800
-timeout_s = 25
+max_tokens = 1200
+timeout_s = 35

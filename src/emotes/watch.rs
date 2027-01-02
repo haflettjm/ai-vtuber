@@ -22,7 +22,7 @@ const LOST: f64 = 60.0;
 /// Nobody reacts faster than this.
 const REACT: f64 = 0.3;
 /// How long it takes to say a word: the text arrives when the sentence is over.
-const WORD: f64 = 0.35;
+const WORD: f64 = 0.22;
 /// The sound tagger hears two seconds at a time, so her own voice can ring on in it.
 const OWN_VOICE: f64 = 2.5;
 /// With more spoken words than this, a laugh may be about the words.
@@ -158,7 +158,11 @@ impl Watch {
         self.present = Some(t);
         let Some(a) = &mut self.act else { return };
         a.talked = true;
-        let began = if typed { t } else { t - (text.split_whitespace().count() as f64 * WORD).min(10.0) };
+        let raw_began = if typed { t } else { t - (text.split_whitespace().count() as f64 * WORD).min(6.0) };
+        let began = match a.ended {
+            Some(e) if !typed && t >= e + 0.5 => raw_began.max(e - 0.1),
+            _ => raw_began,
+        };
         let seen: Vec<usize> = (0..a.shows.len()).filter(|i| a.shows[*i].at + REACT <= began).collect();
         // They began before there was anything to see.
         if seen.is_empty() { return; }

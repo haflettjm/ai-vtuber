@@ -289,16 +289,24 @@ function suggestions() {
 // ---------- emotes ----------
 
 const sureness = { not_yet: 'not sure yet', fairly: 'fairly sure', sure: 'sure' };
+let autoOpenedEmotes = false;
 function emotes() {
   const e = all.emotes, about = p('How people take her gestures, faces and moves. She leans a little towards what lands and gives the rest a break, but keeps trying everything now and then. Only the kind of response is kept, never what someone said.');
   if (!e) return [about, el('div', { className: 'empty', textContent: 'This cannot be read right now. Is her brain on?' })];
   const state = !e.on ? 'This is switched off in the config, so nothing new is noticed or used.' : e.paused ? 'Paused: someone under 18 is here, so nothing is noticed or used.' : '';
-  const line = (x) => el('li', { textContent: `${x.emote}, while ${x.moment}: ${sureness[x.sure] ?? x.sure}. Shown ${count(x.shown, 'time')}, ${count(x.responses, 'response')}${x.responses ? `, ${x.clear} of them clearly about it` : ''}.` });
+  const line = (x) => {
+    const progress = x.verdict === 'open' ? ` (building signal: ${Math.min(x.responses, 3)}/3 responses)` : '';
+    return el('li', { textContent: `${x.emote}, while ${x.moment}: ${sureness[x.sure] ?? x.sure}. Shown ${count(x.shown, 'time')}, ${count(x.responses, 'response')}${x.responses ? `, ${x.clear} of them clearly about it` : ''}${progress}.` });
+  };
   const of = (verdict) => e.items.filter((x) => x.verdict === verdict).map(line);
   const part = (title, none, items) => el('div', { className: 'item' }, el('h2', { textContent: title }), items.length ? el('ul', {}, ...items) : p(none, 'quiet'));
-  const open = of('open');
+  const lands = of('lands'), rests = of('rests'), open = of('open');
+  if (!autoOpenedEmotes && !lands.length && !rests.length && open.length) {
+    opened.add('emotes-open');
+    autoOpenedEmotes = true;
+  }
   return [about, state && p(state, 'worse'),
-    ...(e.items.length ? [part('These land', 'None yet.', of('lands')), part('These do not land', 'None yet.', of('rests')), open.length ? fold('emotes-open', `Not sure yet (${open.length})`, el('ul', {}, ...open)) : '',
+    ...(e.items.length ? [part('These land', 'None yet.', lands), part('These do not land', 'None yet.', rests), open.length ? fold('emotes-open', `Not sure yet (${open.length})`, el('ul', {}, ...open)) : '',
       p(`A laugh may be about her words and not the emote, so it counts little. Silence hardly counts. Old responses fade: after ${count(e.half_life_days, 'day')} they count half, in these numbers too.`, 'said'),
       el('div', { className: 'bar' }, deleteButton(() => change('/learning/emotes/reset', {}, 'She starts over with her emotes.'), 'Start over', 'Forget all of this?'))]
       : [el('div', { className: 'empty', textContent: 'Nothing yet. She watches how people respond in the seconds after an emote, while they can see her.' })])];

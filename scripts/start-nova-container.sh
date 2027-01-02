@@ -119,6 +119,7 @@ done
 
 podman run -d \
   --name "$NAME" \
+  --restart=unless-stopped \
   --init \
   --network=host \
   --userns=keep-id \
@@ -127,6 +128,7 @@ podman run -d \
   --env-file "$ENV_TMP" \
   -e "HOME=$HOME" \
   -v "$ROOT/assets/avatars:/app/assets/avatars" \
+  -v "$ROOT/assets/animations:/app/assets/animations" \
   -v "$HOME/.pi:$HOME/.pi" \
   -v "$HOME/.pi:/tmp/.pi" \
   "${PI_HOST_MOUNTS[@]}" \

@@ -34,7 +34,7 @@ const LOCAL_RAG_TABLES: &[&str] = &[
         updated REAL NOT NULL
     )",
     "CREATE TABLE IF NOT EXISTS rag_chunks (
-        id INTEGER PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_key TEXT NOT NULL,
         chunk_idx INTEGER NOT NULL,
         source TEXT NOT NULL,
@@ -76,7 +76,7 @@ const REMOTE_RAG_TABLES: &[&str] = &[
         updated REAL NOT NULL
     )",
     "CREATE TABLE IF NOT EXISTS rag_chunks (
-        id INTEGER PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_key TEXT NOT NULL,
         chunk_idx INTEGER NOT NULL,
         source TEXT NOT NULL,
@@ -640,12 +640,15 @@ impl Memory {
                     vec![HranaArg::Text(doc_key.clone())],
                 ),
             ];
+            let base_id = (now * 1000.0) as i64 * 16;
             for (idx, content, emb) in &embedded {
+                let chunk_id = base_id + *idx;
                 stmts.push((
-                    "INSERT INTO rag_chunks (doc_key, chunk_idx, source, title, content, keywords, meta_json, importance, recalls, last_recall, updated, emb)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, vector32(?))"
+                    "INSERT INTO rag_chunks (id, doc_key, chunk_idx, source, title, content, keywords, meta_json, importance, recalls, last_recall, updated, emb)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, vector32(?))"
                         .to_string(),
                     vec![
+                        HranaArg::Int(chunk_id),
                         HranaArg::Text(doc_key.clone()),
                         HranaArg::Int(*idx),
                         HranaArg::Text(source.clone()),
@@ -659,9 +662,29 @@ impl Memory {
                     ],
                 ));
             }
-            match client.pipeline(stmts).await {
+            match client.pipeline(stmts.clone()).await {
                 Ok(_) => remote_synced = true,
-                Err(err) => eprintln!("Turso RAG sync failed for {doc_key}: {err:#}"),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if msg.contains("shadow row") || msg.contains("vector index") {
+                        let _ = client
+                            .pipeline(vec![
+                                ("DROP INDEX IF EXISTS rag_chunks_vec_idx".to_string(), vec![]),
+                                (
+                                    "CREATE INDEX IF NOT EXISTS rag_chunks_vec_idx ON rag_chunks(libsql_vector_idx(emb))"
+                                        .to_string(),
+                                    vec![],
+                                ),
+                            ])
+                            .await;
+                        match client.pipeline(stmts).await {
+                            Ok(_) => remote_synced = true,
+                            Err(retry_err) => eprintln!("Turso RAG sync failed for {doc_key}: {retry_err:#}"),
+                        }
+                    } else {
+                        eprintln!("Turso RAG sync failed for {doc_key}: {msg}");
+                    }
+                }
             }
         }
 

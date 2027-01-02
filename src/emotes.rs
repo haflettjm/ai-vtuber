@@ -124,8 +124,8 @@ impl Row {
             What::Liked | What::Again => if clear { 1.0 } else { 0.3 },
             What::Disliked => if clear { -1.0 } else { -0.3 },
             What::Stop => if clear { -1.0 } else { -0.15 },
-            What::Laugh => if clear { 0.5 } else { 0.12 },
-            What::Cheer => if clear { 0.6 } else { 0.15 },
+            What::Laugh => if clear { 0.75 } else { 0.22 },
+            What::Cheer => if clear { 0.8 } else { 0.25 },
             What::TalkedOver => -0.1,
             What::Silence => -0.03,
         };
@@ -142,7 +142,7 @@ const KEEP: f64 = 4.0 * HALF_LIFE;
 const MAX_ROWS: usize = 20_000;
 /// With fewer responses, or weaker ones, nothing changes.
 const LEAST_RESPONSES: f64 = 2.8;
-const LEAST_EVIDENCE: f64 = 1.0;
+const LEAST_EVIDENCE: f64 = 0.65;
 /// From this score on, or below the negative of it, an emote has a verdict.
 const CLEAR_SCORE: f64 = 0.25;
 /// Every so often a resting gesture gets another chance, or nobody could change their mind.
@@ -254,10 +254,15 @@ pub(crate) struct Emotes {
 static PAGE: Mutex<Option<f64>> = Mutex::new(None);
 pub(crate) fn page_played() { *PAGE.lock().unwrap() = Some(crate::events::now()); }
 
-/// The key of one of her own moves. A made-up one counts under its kind, and not at all without one:
-/// its name comes from a description, and that may repeat what someone said.
+/// The key of one of her own moves. A made-up one counts under its kind, falling back to `custom`
+/// when its description passes safety checks.
 pub(crate) fn move_key(name: &str, about: &str, made_up: bool) -> Option<String> {
-    let key = if made_up { format!("kind:{}", kind_of(about)?) } else { format!("move:{name}") };
+    let key = if made_up {
+        if !words::is_clean(about) { return None; }
+        format!("kind:{}", kind_of(about).unwrap_or("custom"))
+    } else {
+        format!("move:{name}")
+    };
     words::known(&key).then_some(key)
 }
 
@@ -354,8 +359,10 @@ impl Emotes {
             let (heard, own) = (bare(text), bare(hers));
             if !heard.is_empty() && heard.len() < 3 && heard.iter().all(|w| own.contains(w)) { return; }
         }
+        let from = Self::from(tag, voice_match);
+        let saw = eyes.of(channel) || (from.who == Who::Owner && eyes.stage);
         let mut w = self.watch.lock().unwrap();
-        if eyes.of(channel) { w.said(text, Self::from(tag, voice_match), !spoken, t); } else { w.someone(t); }
+        if saw { w.said(text, from, !spoken, t); } else { w.someone(t); }
     }
 
     /// Laughter or cheering was heard.
@@ -363,7 +370,10 @@ impl Emotes {
 
     fn sound_by(&self, kind: &str, tag: &Value, voice_match: f32, t: f64, eyes: Eyes) {
         let what = match kind { "laugh" => What::Laugh, "cheer" => What::Cheer, _ => return };
-        if self.watching() && eyes.of(tag["channel"].as_str().unwrap_or("mic")) { self.watch.lock().unwrap().sound(what, Self::from(tag, voice_match), t); }
+        let from = Self::from(tag, voice_match);
+        let channel = tag["channel"].as_str().unwrap_or("mic");
+        let saw = eyes.of(channel) || (from.who == Who::Owner && eyes.stage);
+        if self.watching() && saw { self.watch.lock().unwrap().sound(what, from, t); }
     }
 
     /// Her line was stopped. Only a person cutting in is a response.
@@ -371,8 +381,11 @@ impl Emotes {
 
     fn cancelled_by(&self, event: &Value, voice_match: f32, t: f64, eyes: Eyes) {
         let by = &event["by"];
-        if self.watching() && matches!(event["reason"].as_str(), Some("barge_in" | "interject_resume")) && by.is_object() && eyes.of(by["channel"].as_str().unwrap_or("mic")) {
-            self.watch.lock().unwrap().cut_off(Self::from(by, voice_match), t);
+        if self.watching() && matches!(event["reason"].as_str(), Some("barge_in" | "interject_resume")) && by.is_object() {
+            let from = Self::from(by, voice_match);
+            let channel = by["channel"].as_str().unwrap_or("mic");
+            let saw = eyes.of(channel) || (from.who == Who::Owner && eyes.stage);
+            if saw { self.watch.lock().unwrap().cut_off(from, t); }
         }
     }
 

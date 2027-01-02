@@ -217,12 +217,79 @@ fn map_legacy_tag(tag: &str) -> Option<&'static str> {
 pub(crate) enum Cue {
     Gesture(&'static str, usize),
     Expression(&'static str, usize),
+    /// Composable built-in rig facial recipe (for example `"smirk:1.3+bedroom_eyes+blush"`).
+    Face(String, usize),
     /// True to look away, false to look back at the camera.
     LookAway(bool),
     /// Turn her body toward a horizontal yaw offset in degrees (-180..=180).
     Turn(i16, usize),
     /// Streamer-mode camera shot and optional movement.
     Camera(&'static str, &'static str, usize),
+}
+
+/// Canonicalizes a single composable facial-rig token (artist morphs + ARKit equivalents).
+fn map_face_part(raw: &str) -> Option<&'static str> {
+    let s = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match s.as_str() {
+        "smile" | "soft_smile" => Some("smile"),
+        "grin" | "big_smile" | "smile_wide" => Some("grin"),
+        "smirk" | "half_smile" => Some("smirk"),
+        "lipbite" | "bite" | "lip_bite" => Some("lipbite"),
+        "pout" | "pouty" => Some("pout"),
+        "kiss" | "pucker" | "duckface" => Some("kiss"),
+        "tongue" | "blep" | "tongue_out" => Some("tongue"),
+        "cat_mouth" | "triangle" | "triangle_mouth" => Some("cat_mouth"),
+        "disgust" | "cringe" | "ick" => Some("disgust"),
+        "worry_mouth" => Some("worry_mouth"),
+        "frown" => Some("frown"),
+        "gasp" | "o_mouth" | "oh" => Some("gasp"),
+        "relax_mouth" | "relaxed_mouth" => Some("relax_mouth"),
+        "wink" | "wink_l" | "wink_left" => Some("wink"),
+        "wink_r" | "wink_right" => Some("wink_r"),
+        "bedroom_eyes" | "sleepy_eyes" | "half_lidded" | "half" | "heavy_lids" | "sultry" => Some("bedroom_eyes"),
+        "happy_eyes" | "joy_eyes" | "smiling_eyes" => Some("happy_eyes"),
+        "wide_eyes" | "wide" | "big_eyes" | "surprise_eyes" => Some("wide_eyes"),
+        "sad_eyes" | "puppy_eyes" => Some("sad_eyes"),
+        "squint" | "narrow_eyes" => Some("squint"),
+        "shut" | "closed_eyes" | "eyes_closed" => Some("shut"),
+        "eyeroll" | "eye_roll" => Some("eyeroll"),
+        "raise_brow" | "arch_brow" | "brow" | "think_brow" | "skeptical_brow" => Some("raise_brow"),
+        "angry_brow" | "mad_brow" | "mad" | "furrow" => Some("angry_brow"),
+        "sad_brow" => Some("sad_brow"),
+        "worry_brow" | "worry" => Some("worry_brow"),
+        "serious_brow" | "focused_brow" => Some("serious_brow"),
+        "happy_brow" => Some("happy_brow"),
+        "surprise_brow" => Some("surprise_brow"),
+        "blush" | "flushed" => Some("blush"),
+        "tears" | "cry" | "teary" => Some("tears"),
+        "angry_mark" | "vein" | "anger_mark" => Some("angry_mark"),
+        "sweat" | "nervous_sweat" | "sweatdrop" => Some("sweat"),
+        _ => None,
+    }
+}
+
+/// Parses a composable `{face: ...}` expression recipe like `"smirk:1.3+bedroom_eyes+blush"`.
+pub(crate) fn normalize_face_recipe(raw: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for tok in raw.split(['+', ',']).map(str::trim).filter(|s| !s.is_empty()).take(6) {
+        let (name_raw, weight_opt) = match tok.split_once(':') {
+            Some((n, w)) => (n.trim(), Some(w.trim())),
+            None => (tok, None),
+        };
+        let canonical = map_face_part(name_raw)
+            .or_else(|| map_emotion_synonym(name_raw))?;
+        if let Some(w_str) = weight_opt {
+            if let Ok(w) = w_str.parse::<f32>() {
+                if w.is_finite() {
+                    let clamped = (w.clamp(0.2, 1.6) * 100.0).round() / 100.0;
+                    parts.push(format!("{canonical}:{clamped}"));
+                    continue;
+                }
+            }
+        }
+        parts.push(canonical.to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join("+"))
 }
 
 /// Parses a body facing direction or angle in degrees (-180..=180).
@@ -308,6 +375,25 @@ fn map_gesture_synonym(raw: &str) -> Option<&'static str> {
         "angry_jump" | "angryjump" | "stomp" => Some("tantrum"),
         "show_off" | "show_full_body" | "showfullbody" | "full_body" | "outfit" => Some("showcase"),
         "belly_wave" | "bellydance" | "bellydancewave" => Some("belly_dance"),
+        "scoffs" | "eyeroll" | "eye_roll" => Some("scoff"),
+        "laughs" | "giggle" | "giggles" | "chuckle" | "chuckles" => Some("laugh"),
+        "sighs" => Some("sigh"),
+        "shrugs" => Some("shrug"),
+        "nods" => Some("nod"),
+        "waves" => Some("wave"),
+        "points" => Some("point"),
+        "bows" => Some("bow"),
+        "salutes" => Some("salute"),
+        "cheers" => Some("cheer"),
+        "dances" => Some("dance"),
+        "stretches" => Some("stretch"),
+        "gasps" => Some("gasp"),
+        "hugs" => Some("hug"),
+        "winks" => Some("dimple"),
+        "smirks" => Some("shh"),
+        "pouts" => Some("pout"),
+        "shakes" | "headshake" | "head_shake" => Some("shake"),
+        "eyebrow_raise" | "brow_raise" => Some("think"),
         "rumbadance" => Some("rumba"),
         "modelpose" | "catwalk" => Some("model_pose"),
         "gaze_observe" | "gazeobserve" | "observe" => Some("look_around"),
@@ -426,8 +512,15 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
                     }
                 }
                 Some(("face" | "emotion", emo)) => {
-                    if let Some(mapped) = map_emotion_synonym(emo) {
-                        cues.push(Cue::Expression(mapped, spoken_chars));
+                    let has_combo = emo.contains('+') || emo.contains(',') || emo.contains(':');
+                    if !has_combo {
+                        if let Some(mapped) = map_emotion_synonym(emo) {
+                            cues.push(Cue::Expression(mapped, spoken_chars));
+                        } else if let Some(recipe) = normalize_face_recipe(emo) {
+                            cues.push(Cue::Face(recipe, spoken_chars));
+                        }
+                    } else if let Some(recipe) = normalize_face_recipe(emo) {
+                        cues.push(Cue::Face(recipe, spoken_chars));
                     }
                 }
                 Some(("look", "away")) => cues.push(Cue::LookAway(true)),
@@ -446,13 +539,18 @@ pub(crate) fn performance(text: &str) -> (String, Vec<Cue>) {
                 None => {
                     if tag == "pause" || tag == "beat" {
                         out.push_str("[pause]");
-                    } else if matches!(tag.as_str(), "sarcasm" | "sarcastic" | "eyeroll" | "eye roll" | "deadpan") {
+                    } else if matches!(tag.as_str(), "eyeroll" | "eye roll") {
+                        cues.push(Cue::Gesture("scoff", spoken_chars));
+                        cues.push(Cue::Face("eyeroll".into(), spoken_chars));
+                    } else if matches!(tag.as_str(), "sarcasm" | "sarcastic" | "deadpan") {
                         cues.push(Cue::Gesture("scoff", spoken_chars));
                         cues.push(Cue::Expression("teasing", spoken_chars));
                     } else if let Some(name) = find_gesture(&tag) {
                         cues.push(Cue::Gesture(name, spoken_chars));
                     } else if let Some(mapped) = map_emotion_synonym(&tag) {
                         cues.push(Cue::Expression(mapped, spoken_chars));
+                    } else if let Some(recipe) = normalize_face_recipe(&tag) {
+                        cues.push(Cue::Face(recipe, spoken_chars));
                     }
                 }
                 _ => (),

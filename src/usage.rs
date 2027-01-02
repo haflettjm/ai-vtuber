@@ -475,9 +475,15 @@ impl Meter {
                     Ok(v) => { b.last = v; b.last["at"] = json!(now()); }
                     // The last good figure stays, with its time.
                     Err(e) => {
-                        eprintln!("Could not read the provider's balance: {e:#}");
-                        if !b.last.is_object() { b.last = json!({}); }
-                        b.last["error"] = json!("The provider did not give a balance");
+                        let msg = format!("{e:#}");
+                        if msg.contains("does not expose /credits") {
+                            b.fetch = None;
+                            b.last = json!({"unsupported": true});
+                        } else {
+                            eprintln!("Could not read the provider's balance: {msg}");
+                            if !b.last.is_object() { b.last = json!({}); }
+                            b.last["error"] = json!("The provider did not give a balance");
+                        }
                     }
                 }
             });

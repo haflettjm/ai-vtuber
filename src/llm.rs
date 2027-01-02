@@ -213,22 +213,23 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
     }
     let is_openscale = cfg.base_url.to_ascii_lowercase().contains("openscale.so");
     let model_low = cfg.model.to_ascii_lowercase();
-    let local_qwen = is_local_url(&cfg.base_url) || (model_low.contains("qwen4") && !is_openscale);
+    let local_server = is_local_url(&cfg.base_url);
+    let local_qwen = local_server && model_low.contains("qwen");
     let effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
     if json_mode && !(local_qwen && effort != "off") {
         body["response_format"] = json!({"type": "json_object"});
     }
-    if local_qwen {
-        if is_local_url(&cfg.base_url) {
-            body["cache_prompt"] = json!(true);
-            if !json_mode {
-                body["repeat_penalty"] = json!(1.12);
-                body["presence_penalty"] = json!(0.25);
-            }
-            if let Some(slot) = cfg.slot_id {
-                body["id_slot"] = json!(slot);
-            }
+    if local_server {
+        body["cache_prompt"] = json!(true);
+        if !json_mode {
+            body["repeat_penalty"] = json!(1.12);
+            body["presence_penalty"] = json!(0.25);
         }
+        if let Some(slot) = cfg.slot_id {
+            body["id_slot"] = json!(slot);
+        }
+    }
+    if local_qwen {
         let kwargs = match effort.as_str() {
             "off" => Some(json!({"reasoning_effort": "off", "enable_thinking": false})),
             "low" | "medium" => Some(json!({"reasoning_effort": "low"})),
@@ -392,12 +393,18 @@ impl Llm for OpenAiCompat {
             }
             self.answered();
             let message = &v["choices"][0]["message"];
+            let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or_default();
             let raw = message["content"].as_str().unwrap_or_default();
             call.answer = raw.into();
             call.reasoning = reasoning_of(message).into();
             call.tokens = (v["usage"]["prompt_tokens"].as_u64().unwrap_or(0), v["usage"]["completion_tokens"].as_u64().unwrap_or(0));
-            call.done();
             let text = strip_think_and_fences(raw).to_string();
+            if text.trim().is_empty() && finish_reason == "length" && !call.reasoning.is_empty() {
+                let why = format!("LLM exhausted max_tokens ({}) during reasoning before producing content", self.cfg.max_tokens);
+                call.failed(&why);
+                bail!(why);
+            }
+            call.done();
             Ok(ChatReply {
                 text,
                 prompt_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
@@ -540,10 +547,11 @@ impl Llm for OpenAiCompat {
                 }
                 return Err(format!("{unsure} Pictures then go to the model provider set there."));
             }
-            // llama-server tells what its loaded model takes.
+            // llama-server reports vision in /props; TabbyAPI reports the active model in /v1/model.
+            let local_key = self.active_key().unwrap_or_default();
             let root = self.cfg.base_url.trim_end_matches('/').trim_end_matches("/v1");
             let mut req = self.http.get(format!("{root}/props")).timeout(Duration::from_secs(4));
-            if !self.key.is_empty() { req = req.bearer_auth(&self.key); }
+            if !local_key.is_empty() { req = req.bearer_auth(&local_key); }
             let props: Option<Value> = async { usage::send_free(req).await.ok()?.error_for_status().ok()?.json().await.ok() }.await;
             match props.and_then(|p| p["modalities"]["vision"].as_bool()) {
                 Some(true) => {
@@ -555,7 +563,34 @@ impl Llm for OpenAiCompat {
                     *self.vision_cache.lock().unwrap() = Some(Err(msg.clone()));
                     Err(msg)
                 }
-                None => Err(unsure.into()),
+                None => {
+                    let base = self.cfg.base_url.trim_end_matches('/');
+                    let mut mreq = self.http.get(format!("{base}/model")).timeout(Duration::from_secs(4));
+                    if !local_key.is_empty() { mreq = mreq.bearer_auth(&local_key); }
+                    let active: Option<Value> = async { usage::send_free(mreq).await.ok()?.error_for_status().ok()?.json().await.ok() }.await;
+                    if let Some(m) = active {
+                        let id = m["id"].as_str().unwrap_or(&self.cfg.model).to_ascii_lowercase();
+                        if model_entry_has_vision(&m) == Some(true) || id.contains("vision") {
+                            *self.vision_cache.lock().unwrap() = Some(Ok(()));
+                            return Ok(());
+                        }
+                    }
+                    let mut lreq = self.http.get(format!("{base}/models")).timeout(Duration::from_secs(4));
+                    if !local_key.is_empty() { lreq = lreq.bearer_auth(&local_key); }
+                    let list: Option<Value> = async { usage::send_free(lreq).await.ok()?.error_for_status().ok()?.json().await.ok() }.await;
+                    if let Some(entry) = list.and_then(|v| {
+                        v["data"].as_array().and_then(|arr| {
+                            arr.iter().find(|m| m["id"].as_str() == Some(self.cfg.model.as_str())).cloned()
+                        })
+                    }) {
+                        let id = entry["id"].as_str().unwrap_or_default().to_ascii_lowercase();
+                        if model_entry_has_vision(&entry) == Some(true) || id.contains("vision") {
+                            *self.vision_cache.lock().unwrap() = Some(Ok(()));
+                            return Ok(());
+                        }
+                    }
+                    Err(unsure.into())
+                }
             }
         })
     }
@@ -576,6 +611,13 @@ impl Llm for OpenAiCompat {
             Ok(())
         })
     }
+}
+
+/// Parses JSON via `serde_json::Value` first so duplicate object keys emitted by some
+/// cloud models deduplicate instead of failing struct deserialization.
+pub fn parse_json_lenient<T: serde::de::DeserializeOwned>(raw: &str) -> serde_json::Result<T> {
+    let val: Value = serde_json::from_str(raw)?;
+    serde_json::from_value(val)
 }
 
 /// Detects vision capability on a `/v1/models` entry, supporting string and OpenScale schema-2.4 object modalities.
@@ -1145,6 +1187,49 @@ mod tests {
         assert_eq!(model_entry_has_vision(&text_only), Some(false));
 
         assert_eq!(model_entry_has_vision(&json!({"id": "unknown"})), None);
+    }
+
+    #[test]
+    fn remote_qwen_never_receives_local_chat_template_kwargs() {
+        let msgs = vec![Msg::user("hi")];
+        let ou_qwen = build_chat_body(&LlmConfig {
+            base_url: "https://api.openuncensored.com/v1".into(),
+            model: "qwen4-35b-a3b-uncensored".into(),
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        }, &msgs, false);
+        assert!(ou_qwen.get("chat_template_kwargs").is_none());
+        assert_eq!(ou_qwen["reasoning_effort"], json!("none"));
+
+        let local_qwen = build_chat_body(&LlmConfig {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "huihui-qwen4-abliterated".into(),
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        }, &msgs, false);
+        assert!(local_qwen.get("chat_template_kwargs").is_some());
+        assert_eq!(local_qwen["cache_prompt"], json!(true));
+
+        let local_gemma = build_chat_body(&LlmConfig {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "gemma4-12b-vision-uncensored".into(),
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        }, &msgs, false);
+        assert_eq!(local_gemma["cache_prompt"], json!(true));
+        assert!(local_gemma.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn parse_json_lenient_deduplicates_repeated_keys() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct Sample {
+            goal: String,
+            bring_up: Vec<String>,
+        }
+        let s: Sample = parse_json_lenient(r#"{"bring_up":["a"],"goal":"g","bring_up":["b"]}"#).unwrap();
+        assert_eq!(s.goal, "g");
+        assert_eq!(s.bring_up, vec!["b"]);
     }
 }
 

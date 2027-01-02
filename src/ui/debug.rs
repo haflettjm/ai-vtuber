@@ -108,17 +108,16 @@ async fn bundle(State(s): State<AppState>) -> Response {
         ),
         None => (json!({ "enabled": false }), json!({}), "off"),
     };
-    let snap_meta = s.stage_snapshot.lock().unwrap().as_ref().map(|sn| {
-        json!({
-            "available": true,
-            "width": sn.width,
-            "height": sn.height,
-            "scene": sn.scene,
-            "facing_deg": sn.facing_deg,
-            "camera_shot": sn.camera_shot,
-            "wall": sn.wall,
-        })
-    }).unwrap_or_else(|| json!({ "available": false }));
+    let mut snap_meta = crate::stage::stream_meta(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
+    );
+    if let (Some(obj), Some(sn)) = (snap_meta.as_object_mut(), s.stage_snapshot.lock().unwrap().as_ref()) {
+        obj.insert("width".into(), json!(sn.width));
+        obj.insert("height".into(), json!(sn.height));
+        obj.insert("scene".into(), json!(sn.scene));
+        obj.insert("facing_deg".into(), json!(sn.facing_deg));
+        obj.insert("camera_shot".into(), json!(sn.camera_shot));
+    }
 
     let health_score = {
         let mut score = 100i32;

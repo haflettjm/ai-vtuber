@@ -72,7 +72,7 @@ struct StoryOutput { story: Vec<String> }
 /// Reads the model's answer. Anything doubtful is an error, and the old text stays.
 fn read_story(raw: &str, before: usize) -> Result<Vec<String>> {
     let Some(json) = extract_json(raw) else { bail!("the story came back unreadable") };
-    let out: StoryOutput = serde_json::from_str(&json).map_err(|e| anyhow::anyhow!("the story came back unreadable: {e}"))?;
+    let out: StoryOutput = crate::llm::parse_json_lenient(&json).map_err(|e| anyhow::anyhow!("the story came back unreadable: {e}"))?;
     let lines: Vec<String> = out.story.iter()
         .map(|l| one_line(l, LINE_CHARS).trim_start_matches("- ").to_string())
         .filter(|l| l.chars().any(char::is_alphabetic))

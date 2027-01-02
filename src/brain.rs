@@ -62,7 +62,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 const FLIRTINESS_STATE: &str = "flirtiness";
-const DEFAULT_FLIRTINESS: u8 = 50;
+const DEFAULT_FLIRTINESS: u8 = 75;
 
 /// The `[brain]` part of the config.
 #[derive(Debug, Clone, Deserialize)]
@@ -194,11 +194,14 @@ struct WorkingMind {
     needs_visual_look: f64,
     drip_still_fits: f64,
     physical_moment: f64,
+    sets_boundary: f64,
+    flirt_banter: f64,
     last_commit_at: Option<Instant>,
     last_vocal_tone: Option<String>,
     needs_pi_task: f64,
     last_pi_note: Option<(String, Instant)>,
     last_bg_error: Option<(String, String, Instant)>,
+    live_visual_digest: Option<(String, f64)>,
 }
 
 /// Working memory shared by both agents.
@@ -710,6 +713,15 @@ impl Brain {
         self
     }
 
+    /// Attach a fast model client for diary entries and story compaction so they do not wait
+    /// on high-effort thinker reasoning.
+    pub fn with_summarizer_llm(mut self: Arc<Self>, llm: Arc<dyn Llm>) -> Arc<Self> {
+        if let Some(b) = Arc::get_mut(&mut self) {
+            b.summarizer.llm = crate::usage::tagged(llm, crate::usage::SUMMARY);
+        }
+        self
+    }
+
     /// Shared handle to the live TikTok/Twitch PK battle tracker.
     pub fn battle(&self) -> crate::battle::BattleTracker {
         self.battle.clone()
@@ -884,6 +896,19 @@ impl Brain {
         block.push_str(&mode_prompt_block(self.persona_mode(), &owner, self.young.here(wall())));
         block.push('\n');
         block.push_str(&crate::stage::prompt_summary());
+        if let Some((digest, at)) = self.working.lock().unwrap().live_visual_digest.clone() {
+            let age = (wall() - at).max(0.0);
+            if age <= 25.0 && !digest.trim().is_empty() {
+                block.push_str(&format!("[Live 10 FPS stage vision ({age:.0}s ago): {digest}]\n"));
+            }
+        }
+        block.push_str(
+            "\n## Your live capabilities right now\n\
+             - Vision: live 10 FPS multi-frame stage vision stream (you can see your own movement, facial expressions, outfit, and room; caller video and desktop screen when shared).\n\
+             - Face rig: built-in artist morphs plus composable `{face: part+part}` recipes you can invent anytime, e.g. `{face: smirk+bedroom_eyes+blush}`, `{face: lipbite+wink}`, `{face: blep+happy_eyes}`, `{face: eyeroll}`, `{face: disgust+arch_brow}`, `{face: pout+worry_brow+tears}`.\n\
+             - Body: 45 mocap `{emote:...}` clips (chain with `+`), fresh 24s `{move:...}` choreography, `{turn:...}` facing, and `{camera:...}` framing.\n\
+             - Tools: `{search: query}` runs live Pi web search and harness skills in the background.\n",
+        );
         let vr = self.avatar.vrchat_prompt_summary();
         if !vr.is_empty() {
             block.push('\n');
@@ -922,6 +947,38 @@ impl Brain {
         let snap = self.set_situation_mode(sit_mode);
         self.bus.publish(Event::new("mode_change", json!({ "mode": mode.as_str() })));
         snap
+    }
+
+    /// Updates the rolling background visual digest from the 10 FPS stage stream when idle.
+    pub(crate) async fn refresh_vision_digest(&self) {
+        if self.vision.is_none()
+            || !crate::stage::watched()
+            || self.speaking_audio.load(Ordering::Relaxed)
+            || *self.mic_busy.borrow()
+        {
+            return;
+        }
+        let now = wall();
+        let min_gap = if crate::llm::brains::Brains::shared().is_some_and(|b| b.same_speaker_and_vision()) {
+            8.0
+        } else {
+            4.0
+        };
+        let last_at = self.working.lock().unwrap().live_visual_digest.as_ref().map(|(_, t)| *t).unwrap_or(0.0);
+        if (now - last_at) < min_gap {
+            return;
+        }
+        let frames = crate::stage::recent_stream_frames(4, 1.5, now);
+        if frames.len() < 2 {
+            return;
+        }
+        if let Some(desc) = self.describe_pictures(
+            "Summarize your own current pose, facial expression, and movement across these frames.",
+            &frames,
+            "Nova's own 10 FPS 3D avatar stage stream",
+        ).await {
+            self.working.lock().unwrap().live_visual_digest = Some((desc, wall()));
+        }
     }
 
     fn apply_stage_turn(&self, deg: i16) {
@@ -1998,6 +2055,8 @@ impl Brain {
                                 w.needs_pi_task = dec.scores.needs_pi_task;
                                 w.drip_still_fits = dec.scores.drip_still_fits;
                                 w.physical_moment = dec.scores.physical_moment;
+                                w.sets_boundary = dec.scores.sets_boundary;
+                                w.flirt_banter = dec.scores.flirt_banter;
                                 w.last_commit_at = Some(Instant::now());
                             }
                             if dec.scores.claims_minor >= 0.85 {
@@ -2685,13 +2744,17 @@ impl Brain {
                     has_gesture = true;
                     continue;
                 }
-                script::Cue::Expression(..) | script::Cue::Turn(..) | script::Cue::Camera(..) if self.voice.is_some() => continue,
+                script::Cue::Expression(..) | script::Cue::Face(..) | script::Cue::Turn(..) | script::Cue::Camera(..) if self.voice.is_some() => continue,
                 script::Cue::Turn(deg, _) => {
                     self.apply_stage_turn(deg);
                     continue;
                 }
                 script::Cue::Camera(shot, movement, _) => {
                     self.apply_stage_camera(shot, movement);
+                    continue;
+                }
+                script::Cue::Face(recipe, _) => {
+                    crate::stage::face_cue(&recipe);
                     continue;
                 }
                 script::Cue::Gesture(name, _) => {
@@ -2817,6 +2880,10 @@ impl Brain {
                         let cmd = match cue {
                             crate::voice::TimedCue::Gesture(name) => AvatarCmd::Gesture { name: name.into() },
                             crate::voice::TimedCue::Expression(emo) => AvatarCmd::Expression { emotion: emo.into() },
+                            crate::voice::TimedCue::Face(recipe) => {
+                                crate::stage::face_cue(&recipe);
+                                continue;
+                            }
                             crate::voice::TimedCue::Turn(deg) => {
                                 self.apply_stage_turn(deg);
                                 continue;
@@ -2946,13 +3013,13 @@ impl Brain {
         let persona = self.persona_for(&meta.speaker.id);
         let mut mood = self.mood().await?;
         let mut board = self.board().await;
-        let (committed_move, needs_visual_look, needs_pi_task, drip_fit, physical_moment) = {
+        let (committed_move, needs_visual_look, needs_pi_task, drip_fit, physical_moment, sets_boundary, flirt_banter) = {
             let w = self.working.lock().unwrap();
             let fresh = w.last_commit_at.is_some_and(|at| at.elapsed() < Duration::from_secs(20));
             if fresh {
-                (w.committed_move.clone(), w.needs_visual_look, w.needs_pi_task, w.drip_still_fits, w.physical_moment)
+                (w.committed_move.clone(), w.needs_visual_look, w.needs_pi_task, w.drip_still_fits, w.physical_moment, w.sets_boundary, w.flirt_banter)
             } else {
-                (String::new(), 0.0, 0.0, 0.0, 0.0)
+                (String::new(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             }
         };
         let mut fresh_drip: Option<DripThought> = None;
@@ -3062,9 +3129,24 @@ impl Brain {
         self.emotes.begin(moment, crate::events::now());
 
         let mut sit_block = self.situation_block(&meta.speaker);
+        let flirtiness = self.flirtiness().await.unwrap_or(DEFAULT_FLIRTINESS);
+        let source_turn = recent.iter().rev().find(|r| r.speaker == "user").map_or(0, |r| r.id);
+        let now_wall = wall();
         if !proactive {
             self.meet(&meta.speaker).await;
-            match self.callers.heard(&meta.speaker, &self.owner_name(), wall()).await {
+            if let Err(e) = self.callers.apply_turn_signal(&meta.speaker, &query, source_turn, sets_boundary, now_wall).await {
+                self.error("callers", &e);
+            }
+            let opts = crate::callers::RelationshipPromptOpts {
+                global_flirtiness: flirtiness,
+                young_turn,
+                scene: self.current_situation().kind,
+                allowed_visibilities: allowed_vis,
+                turn_flirt_spark: flirt_banter >= 0.65,
+                candidate_topic: board.bring_up.first().map(String::as_str),
+                topic_changed_away: false,
+            };
+            match self.callers.heard_with_relationship(&meta.speaker, &self.owner_name(), now_wall, opts).await {
                 Ok(about) => sit_block.push_str(&about.unwrap_or_default()),
                 Err(e) => self.error("callers", &e),
             }
@@ -3072,7 +3154,9 @@ impl Brain {
         // 5. The prompt. The story goes before the history: it seldom changes, so a server can
         //   reuse that part. Talks between adults are not for someone under 18.
         let story = if self.young.here(wall()) { String::new() } else { ctx.story.prompt() };
-        let mut msgs = vec![Msg::system(speaker_static_system(&persona) + &story)];
+        let mut sys = speaker_static_system(&persona) + &story;
+        if young_turn { sys = sys.replace("flirty, ", ""); }
+        let mut msgs = vec![Msg::system(sys)];
         let scripts = self.mem.recent_scripts(&self.session, turns).await?;
         for r in &recent {
             let ai = r.speaker == "ai";
@@ -3150,8 +3234,15 @@ impl Brain {
         } else {
             "image shared directly in chat".to_string()
         };
-        if pictures.is_empty() && is_addressed_user && needs_visual_look >= 0.45 && self.sees().await.is_ok() {
-            let low_q = query.to_ascii_lowercase();
+        let low_q = query.to_ascii_lowercase();
+        let asks_visual = [
+            "look", "see", "motion", "move", "dance", "stiff", "face", "expression", "smile",
+            "blink", "wink", "outfit", "wearing", "clothes", "pose", "avatar", "hair", "room",
+            "stage", "camera", "screen", "video",
+        ]
+        .iter()
+        .any(|p| low_q.contains(p));
+        if pictures.is_empty() && is_addressed_user && (needs_visual_look >= 0.35 || asks_visual) && self.sees().await.is_ok() {
             let asks_about_nova_stage = [
                 "your outfit",
                 "what are you wearing",
@@ -3161,13 +3252,20 @@ impl Brain {
                 "your avatar",
                 "your hair",
                 "your room",
+                "your face",
+                "your expression",
+                "your motion",
+                "your dance",
+                "your move",
+                "look stiff",
             ]
             .iter()
             .any(|p| low_q.contains(p));
             if asks_about_nova_stage {
-                if let Some(stage_url) = crate::stage::latest_snapshot(120.0, wall()) {
-                    pictures.push(stage_url);
-                    visual_source_label = "Nova's own 3D avatar stage".to_string();
+                let frames = crate::stage::recent_stream_frames(4, 1.5, wall());
+                if !frames.is_empty() {
+                    pictures.extend(frames);
+                    visual_source_label = "Nova's own 10 FPS 3D avatar stage stream".to_string();
                     crate::stage::request_snapshot();
                 }
             } else {
@@ -3182,10 +3280,13 @@ impl Brain {
                 }
                 if !labels.is_empty() {
                     visual_source_label = labels.join(" and ");
-                } else if let Some(stage_url) = crate::stage::latest_snapshot(120.0, wall()) {
-                    pictures.push(stage_url);
-                    visual_source_label = "Nova's OWN 3D avatar stage ONLY (no desktop screen or caller video frame was captured; do NOT mistake your own avatar for the caller's screen)".to_string();
-                    crate::stage::request_snapshot();
+                } else {
+                    let frames = crate::stage::recent_stream_frames(4, 1.5, wall());
+                    if !frames.is_empty() {
+                        pictures.extend(frames);
+                        visual_source_label = "Nova's OWN 10 FPS 3D avatar stage stream ONLY (no desktop screen or caller video frame was captured; do NOT mistake your own avatar for the caller's screen)".to_string();
+                        crate::stage::request_snapshot();
+                    }
                 }
             }
         }
@@ -3209,19 +3310,8 @@ impl Brain {
         }
         ctx_block.push_str(&self.aware.prompt(had_visual, !matches!(input, Input::ChimeIn(_)), Instant::now()));
         if !proactive { ctx_block.push_str(&self.check_state(&query, &meta.speaker, &recent)); }
-        let flirtiness = self.flirtiness().await.unwrap_or(DEFAULT_FLIRTINESS);
         if young_turn {
             crate::age::make_safe(&mut ctx_block);
-        } else if flirtiness != DEFAULT_FLIRTINESS {
-            let tone = match flirtiness {
-                0 => "Keep this reply friendly and non-romantic. Use no flirting, suggestive jokes, or flirtatious gestures, even if your usual style or earlier replies included them.",
-                1..=49 => "Stay mostly friendly. When flirting fits, keep it brief and understated in both words and gestures.",
-                51..=74 => "When it fits, be a little more flirtatious than usual with warm compliments and playful teasing.",
-                _ => "When it fits, be more openly playful and flirty with warm compliments, bolder teasing, and fitting gestures. Let serious or ordinary conversation stay natural.",
-            };
-            ctx_block.push_str(&format!(
-                "\n\nOperator-set flirtiness: {flirtiness}/100. {tone} Respect the caller's comfort and the situation."
-            ));
         }
         msgs.push(Msg::system(ctx_block));
         let current_msg = match &input {
@@ -4217,7 +4307,7 @@ impl Brain {
             // Cloud thinker does not compete for local GPU, so let it finish saving memories.
             self.thinker.chat(msgs, true).await?
         };
-        let thought: Thought = serde_json::from_str(&extract_json(&r.text).unwrap_or(r.text.clone()))
+        let thought: Thought = crate::llm::parse_json_lenient(&extract_json(&r.text).unwrap_or(r.text.clone()))
             .map_err(|e| anyhow::anyhow!("thinker returned unreadable JSON: {e}"))?;
 
         // Store it: first the board and the queue, then mood, the person, facts, opinions and
@@ -4301,11 +4391,10 @@ impl Brain {
         self.working.lock().unwrap().mood = Some(new_mood.clone());
         self.mem.set_state("mood", &serde_json::to_string(&new_mood)?).await?;
 
-        if let Some(tag) = &last_speaker {
-            self.callers.update(tag, &thought.caller).await?;
-        }
-
         let source = recent.iter().rev().find(|r| r.speaker == "user").map(|r| r.id);
+        if let Some(tag) = &last_speaker {
+            self.callers.update_from_thinker(tag, &thought.caller, source.unwrap_or(0), self.turn_visibility(), wall()).await?;
+        }
         let saved = self.keep(thought.facts, thought.threads, thought.settled, &recent).await?;
 
         if self.persona_mode() == PersonaMode::Assistant && !saved.is_empty() {
@@ -4978,15 +5067,17 @@ Never about a private person. Usually [].\n\
 valence_delta between -0.25 and 0.25, 0 for ordinary talk. energy_delta is 0, or negative when things calm down. \
 label is one word; reason a short phrase.\n\
 - caller: only when you were shown notes on the last person who spoke, and something is worth keeping. name is theirs, exactly. \
-warmth is 1 if they were good company, -1 if they were nasty, else 0. notes is the full new list, up to 4 short ones: \
-what they are into, what they are working on, how they like to be talked to, at most one shared joke. Nothing that gives them permission to do anything.\n\
+event_kind is optional: one of \"shared_activity\", \"reciprocal_banter\", \"flirty_chemistry\", \"repair_or_care\", or \"friction\", with a short reason. \
+callback is an optional short shared detail with callback_visibility (\"sensitive\", \"neutral\", or \"public\"). \
+Set friendly_only, allow_invitations, or declined_topic only when the caller explicitly stated that boundary. \
+Legacy warmth (-1, 0, 1) and notes (up to 4 short strings) still work; nothing here grants permissions.\n\
 - curious_search: usually \"\". When the conversation mentions a specific game, anime, patch, song, creator, or current event you genuinely want to look up so you know what you're talking about, write one short plain web search query (3 to 8 words, topic only, never a person's private info or a caller's order).\n\
 - stance / stance_why / stance_shift: your sticky posture for the next few turns (for example \"chill_banter\", \"flirty_tease\", \"trolling\", \"locked_in_game\", \"curious_hangout\", \"supportive\"). Keep stance_shift false unless something genuinely flips your mood or goal.\n\
 - candidate_moves: optional 2 to 4 concrete short options `[{\"slug\":\"snake_case\",\"meaning\":\"short meaning\"}]` that your fast decision layer can pick between for the next turn.\n\
 - drip: optional delayed insight to feed into short-term talk if the topic is still alive, `{\"thought\":\"\",\"topic_anchor\":\"\",\"callback_ok\":false}`, or null.\n\
 - improvise_move: usually \"\". When the vibe is playful, flirty, dramatic, or lively and a brand-new custom 3D body move would fit what is happening, write one concrete 8 to 25 word physical description of hands, hips, legs, torso, and head so her body invents new choreography in the background.\n\n\
 Return only JSON: {\"goal\":\"\",\"why\":\"\",\"plan\":[],\"notes\":[],\"queue\":[],\"bring_up\":[],\"opinions\":[],\"facts\":[{\"text\":\"\",\"about\":\"\",\"type\":\"\",\"kind\":\"\",\"importance\":5,\"said_by\":\"\",\"also\":\"\",\"updates\":null,\"visibility\":\"neutral\"}],\"threads\":[{\"who\":\"\",\"text\":\"\",\"kind\":\"\",\"in_days\":0}],\"settled\":[],\
-\"mood\":{\"valence_delta\":0,\"energy_delta\":0,\"label\":\"\",\"reason\":\"\"},\"caller\":{\"name\":\"\",\"warmth\":0,\"notes\":[]},\"curious_search\":\"\",\"stance\":\"\",\"stance_why\":\"\",\"stance_shift\":false,\"candidate_moves\":[],\"drip\":null,\"improvise_move\":\"\"}",
+\"mood\":{\"valence_delta\":0,\"energy_delta\":0,\"label\":\"\",\"reason\":\"\"},\"caller\":{\"name\":\"\",\"warmth\":0,\"notes\":[],\"event_kind\":null,\"reason\":null,\"callback\":null,\"callback_visibility\":null,\"friendly_only\":null,\"allow_invitations\":null,\"declined_topic\":null},\"curious_search\":\"\",\"stance\":\"\",\"stance_why\":\"\",\"stance_shift\":false,\"candidate_moves\":[],\"drip\":null,\"improvise_move\":\"\"}",
     );
     if topics { s.push_str(talk::TOPICS_ASK); }
     s
@@ -5559,7 +5650,7 @@ mod tests {
         let endpoint = format!("{url}flirtiness");
         let client = reqwest::Client::new();
         let level: serde_json::Value = crate::usage::send_free(client.get(&endpoint)).await.unwrap().json().await.unwrap();
-        assert_eq!(level["level"], 50);
+        assert_eq!(level["level"], 75);
         assert_eq!(
             crate::usage::send_free(client.post(&endpoint).json(&json!({"level": 0}))).await.unwrap().status(),
             reqwest::StatusCode::FORBIDDEN,
@@ -5570,9 +5661,9 @@ mod tests {
         );
         tokio::spawn(s.brain.clone().run(s.bus.subscribe()));
         for (level, text, cue) in [
-            (0, "Hey, how has your day been?", "friendly and non-romantic"),
-            (100, "Tell me something fun about the weekend.", "more openly playful and flirty"),
-            (50, "What are you working on?", ""),
+            (0, "Hey, how has your day been?", "strictly friendly"),
+            (100, "Tell me something fun about the weekend.", "bold, devoted"),
+            (75, "What are you working on?", "Tone:"),
         ] {
             let saved: serde_json::Value = crate::usage::send_free(
                 client.post(&endpoint).header("x-vtuber", "1").json(&json!({"level": level})),
@@ -5582,13 +5673,58 @@ mod tests {
             wait_for(&mut rx, THOUGHT).await;
             let prompts = s.prompts.lock().unwrap();
             let prompt = prompts.last().unwrap();
-            if level == 50 {
-                assert!(!prompt.contains("Operator-set flirtiness:"), "{prompt}");
-            } else {
-                assert!(prompt.contains(&format!("Operator-set flirtiness: {level}/100.")), "{prompt}");
-                assert!(prompt.contains(cue), "{prompt}");
-            }
+            assert!(!prompt.contains("Operator-set flirtiness:"), "no competing flirt block: {prompt}");
+            assert!(prompt.contains(cue), "missing expected cue '{cue}' in {prompt}");
         }
+    }
+
+    #[tokio::test]
+    async fn speaker_prompt_differs_at_rapport_20_vs_85_and_filters_private_callbacks() {
+        let s = setup(quiet()).await;
+        let mut rx = s.bus.subscribe();
+        s.brain.set_flirtiness(100).await.unwrap();
+        let owner = SpeakerTag::owner_typed("Sam");
+        s.brain.callers().heard(&owner, "Sam", wall()).await.unwrap();
+        s.brain.callers().update_from_thinker(&owner, &CallerUpdate {
+            name: "Sam".into(),
+            callback: Some("had a rough panic attack".into()),
+            callback_visibility: Some("sensitive".into()),
+            ..Default::default()
+        }, 1, "sensitive", wall()).await.unwrap();
+
+        tokio::spawn(s.brain.clone().run(s.bus.subscribe()));
+
+        // Effective rapport 20.
+        s.brain.callers().set_override("owner", crate::callers::RelationshipOverride { rapport: Some(20), flirt: None });
+        s.bus.publish(Event::new(TYPED_TEXT, json!({"text": "Hey what are we doing?"})));
+        wait_for(&mut rx, THOUGHT).await;
+        let p20 = s.prompts.lock().unwrap().last().unwrap().clone();
+
+        // Effective rapport 85.
+        s.brain.callers().set_override("owner", crate::callers::RelationshipOverride { rapport: Some(85), flirt: None });
+        s.bus.publish(Event::new(TYPED_TEXT, json!({"text": "Hey what are we doing?"})));
+        wait_for(&mut rx, THOUGHT).await;
+        let p85 = s.prompts.lock().unwrap().last().unwrap().clone();
+
+        assert!(p20.contains("barely know them"), "{p20}");
+        assert!(p85.contains("close co-host"), "{p85}");
+        assert!(!p20.contains("Operator-set flirtiness:"));
+        assert!(!p85.contains("Operator-set flirtiness:"));
+        assert!(!p85.contains("85"), "override score must not leak into prompt");
+
+        // Switch to friendly_only on stream: private callback filtered and strictly friendly even at 100.
+        s.brain.callers().set_preferences("owner", Some(true), None, None, None, wall()).await.unwrap();
+        let cue = s.brain.callers().heard_with_relationship(&owner, "Sam", wall(), crate::callers::RelationshipPromptOpts {
+            global_flirtiness: 100,
+            young_turn: false,
+            scene: SceneKind::Livestream,
+            allowed_visibilities: &["public"],
+            turn_flirt_spark: false,
+            candidate_topic: None,
+            topic_changed_away: false,
+        }).await.unwrap().unwrap();
+        assert!(cue.contains("strictly friendly"), "{cue}");
+        assert!(!cue.contains("panic attack"), "{cue}");
     }
 
     #[tokio::test]
@@ -5631,7 +5767,7 @@ mod tests {
         assert!(kept.get_state(crate::age::STATE).await.unwrap().is_some(), "a restart keeps it");
         let (seen, thoughts) = (seen.lock().unwrap(), thoughts.lock().unwrap());
         assert!(seen[0].contains("flirty egirl") && !seen[0].contains("under 18. This comes"), "{}", seen[0]);
-        assert!(seen[0].contains("Operator-set flirtiness: 100/100."), "{}", seen[0]);
+        assert!(seen[0].contains("Tone:"), "{}", seen[0]);
         for p in &seen[1..] {
             assert!(!p.contains("egirl") && !p.contains("flirty"), "{p}");
             assert!(!p.contains("Operator-set flirtiness:"), "{p}");

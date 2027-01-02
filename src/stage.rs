@@ -4,6 +4,7 @@
 //! play it. Each spoken line has an id. `pcm` and `end` go out while the line downloads, `play` says
 //! when the speakers started, and `stop` says that the line was cut off.
 
+use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -16,7 +17,6 @@ use base64_encode::encode;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
 use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
 
 // Everything for the open stage pages. A page that falls 1024 messages behind misses some.
 static TAP: LazyLock<broadcast::Sender<Arc<str>>> = LazyLock::new(|| broadcast::channel(1024).0);
@@ -92,7 +92,7 @@ fn word(v: &Value) -> bool {
 fn setting_ok(key: &str, v: &Value) -> bool {
     let within = |low: f64, high: f64| v.as_f64().is_some_and(|n| (low..=high).contains(&n));
     match key {
-        "scene" | "time" | "shot" => word(v),
+        "scene" | "time" | "shot" | "gogo_pose" => word(v),
         "light" => within(0.2, 2.0),
         "bow_night" => within(0.0, 1.0),
         "bow_key" | "bow_fill" | "bow_practical" => within(0.0, 2.0),
@@ -101,7 +101,9 @@ fn setting_ok(key: &str, v: &Value) -> bool {
         "cam_dist" => within(0.2, 25.0),
         "cam_y" => within(-3.0, 3.0),
         "turn_deg" => within(-180.0, 180.0),
-        "gaze" | "turn" => v.is_boolean(),
+        "gogo_height" => within(-1.5, 1.5),
+        "gogo_speed" => within(0.0, 2.5),
+        "gaze" | "turn" | "gogo_stationary" => v.is_boolean(),
         _ => false,
     }
 }
@@ -124,7 +126,12 @@ pub(crate) fn look() -> Value {
 
 fn act_ok(key: &str, v: &Value) -> bool {
     match key {
-        "gesture" | "expression" | "clip" | "move" => word(v),
+        "gesture" | "expression" | "clip" | "move" | "sps_sfx" => word(v),
+        "gogo_stop" => v.is_boolean() || word(v),
+        "face" => v.as_str().is_some_and(|s| {
+            (1..=96).contains(&s.len())
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+:. -".contains(&b))
+        }),
         "turn_deg" => v.as_i64().is_some_and(|d| (-180..=180).contains(&d)),
         "cam" => v.as_object().is_some_and(|obj| {
             obj.get("shot").is_some_and(word)
@@ -134,25 +141,123 @@ fn act_ok(key: &str, v: &Value) -> bool {
     }
 }
 
+/// One frame in the rolling 10 FPS live stage vision stream (3.0 s window).
+#[derive(Clone)]
+struct StageStreamFrame {
+    wall: f64,
+    data_url: Arc<str>,
+    phase: String,
+    emotion: String,
+    active_clip: String,
+}
+
+const STREAM_CAPACITY: usize = 30;
 static LIVE_MOTION: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(json!({})));
 static LIVE_BY_KIND: LazyLock<Mutex<Map<String, Value>>> = LazyLock::new(|| Mutex::new(Map::new()));
-static LAST_SNAPSHOT: LazyLock<Mutex<Option<(f64, Arc<str>)>>> = LazyLock::new(|| Mutex::new(None));
+static STAGE_STREAM: LazyLock<Mutex<VecDeque<StageStreamFrame>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(STREAM_CAPACITY)));
 
-/// Stores the latest live stage JPEG data URL for on-demand vision fallback.
-pub(crate) fn note_snapshot(wall: f64, data_url: &str) {
-    if !data_url.is_empty() {
-        *LAST_SNAPSHOT.lock().unwrap() = Some((wall, Arc::from(data_url)));
+/// Stores a live stage JPEG frame in the rolling 10 FPS ring buffer.
+pub(crate) fn note_snapshot(wall: f64, data_url: &str, phase: &str, emotion: &str, active_clip: &str) {
+    if data_url.is_empty() {
+        return;
     }
+    let mut ring = STAGE_STREAM.lock().unwrap();
+    if ring.len() >= STREAM_CAPACITY {
+        ring.pop_front();
+    }
+    ring.push_back(StageStreamFrame {
+        wall,
+        data_url: Arc::from(data_url),
+        phase: phase.to_string(),
+        emotion: emotion.to_string(),
+        active_clip: active_clip.to_string(),
+    });
 }
 
 /// Returns the latest live stage snapshot if it is no older than `max_age_s`.
 pub(crate) fn latest_snapshot(max_age_s: f64, now_wall: f64) -> Option<Arc<str>> {
-    LAST_SNAPSHOT
+    STAGE_STREAM
         .lock()
         .unwrap()
-        .as_ref()
-        .filter(|(wall, _)| (now_wall - *wall) <= max_age_s)
-        .map(|(_, url)| url.clone())
+        .back()
+        .filter(|f| (now_wall - f.wall) <= max_age_s)
+        .map(|f| f.data_url.clone())
+}
+
+/// Returns up to `max_frames` chronological frames sampled evenly from the last `span_s` seconds
+/// of the rolling 10 FPS stage vision buffer so vision models see live motion and expressions.
+pub(crate) fn recent_stream_frames(max_frames: usize, span_s: f64, now_wall: f64) -> Vec<Arc<str>> {
+    if max_frames == 0 {
+        return Vec::new();
+    }
+    let ring = STAGE_STREAM.lock().unwrap();
+    let eligible: Vec<&StageStreamFrame> = ring
+        .iter()
+        .filter(|f| (now_wall - f.wall) <= span_s.max(0.2))
+        .collect();
+    if eligible.is_empty() {
+        return ring
+            .back()
+            .filter(|f| (now_wall - f.wall) <= 30.0)
+            .map(|f| vec![f.data_url.clone()])
+            .unwrap_or_default();
+    }
+    if eligible.len() <= max_frames {
+        return eligible.into_iter().map(|f| f.data_url.clone()).collect();
+    }
+    let mut out = Vec::with_capacity(max_frames);
+    let last = eligible.len() - 1;
+    for i in 0..max_frames {
+        let idx = if max_frames == 1 {
+            last
+        } else {
+            (i * last) / (max_frames - 1)
+        };
+        out.push(eligible[idx].data_url.clone());
+    }
+    out
+}
+
+/// Live 10 FPS stream health metrics and current visual metadata for `/debug/bundle` and prompts.
+pub(crate) fn stream_meta(now_wall: f64) -> Value {
+    let ring = STAGE_STREAM.lock().unwrap();
+    let Some(latest) = ring.back() else {
+        return json!({
+            "available": false,
+            "fps": 0.0,
+            "buffered_frames": 0,
+            "latest_age_ms": Value::Null,
+        });
+    };
+    let recent: Vec<&StageStreamFrame> = ring.iter().filter(|f| (now_wall - f.wall) <= 2.0).collect();
+    let fps = if recent.len() >= 2 {
+        let span = (recent.last().unwrap().wall - recent.first().unwrap().wall).max(0.1);
+        ((recent.len() - 1) as f64 / span).clamp(0.0, 60.0)
+    } else if !recent.is_empty() {
+        1.0
+    } else {
+        0.0
+    };
+    json!({
+        "available": true,
+        "fps": (fps * 10.0).round() / 10.0,
+        "buffered_frames": ring.len(),
+        "latest_age_ms": ((now_wall - latest.wall).max(0.0) * 1000.0).round(),
+        "phase": latest.phase,
+        "emotion": latest.emotion,
+        "active_clip": latest.active_clip,
+        "wall": latest.wall,
+    })
+}
+
+/// Dispatches a composable built-in/custom facial expression recipe to every open stage.
+pub(crate) fn face_cue(recipe: &str) {
+    let trimmed = recipe.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    send(json!({ "t": "stage", "set": {}, "do": { "face": trimmed } }));
 }
 
 /// Records the latest animation/scene telemetry snapshot reported by an open stage.
@@ -231,11 +336,16 @@ pub(crate) fn prompt_summary() -> String {
         .filter(|s| !s.is_empty())
         .map(|s| format!("Body stance: {s}\n"))
         .unwrap_or_default();
+    let stream = stream_meta(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64());
+    let stream_fps = stream["fps"].as_f64().unwrap_or(0.0);
+    let gogo_pose = look["gogo_pose"].as_str().filter(|s| !s.is_empty() && *s != "none");
+    let gogo_line = gogo_pose.map(|p| format!("Active GoGo Loco pose: {p}\n")).unwrap_or_default();
     format!(
         "## Stage, scene, and body motion right now\n\
          Scene: {scene} (time: {time}, camera: {shot}, facing: {facing:.0} deg)\n\
          {posture_line}\
-         Expression: {emotion} | Clip: {vrma} | Gestures: {gesture_str} | Stage FPS: {fps:.0}\n\
+         {gogo_line}\
+         Expression: {emotion} | Clip: {vrma} | Gestures: {gesture_str} | Stage FPS: {fps:.0} | Vision Stream: {stream_fps:.1} FPS\n\
          {warn_line}"
     )
 }

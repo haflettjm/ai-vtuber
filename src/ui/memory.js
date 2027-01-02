@@ -215,11 +215,91 @@ const PASS = { all: () => true, sensitive: (f) => (f.visibility || 'neutral') ==
 /** Whether the fact list shows it as it is narrowed now. */
 const passes = (f) => only !== 'wrong' && PASS[only](f) && (!kindOnly || f.kind === kindOnly) && (!aboutOnly || f.about === +aboutOnly) && fits(f.text, f.kind, f.heard_from, byId(f.about)?.name || '');
 
+function stageLabel(s) {
+  return ({ new: 'New', warming_up: 'Warming up', regular: 'Regular', inner_circle: 'Inner circle' })[s] || s || 'New';
+}
+function relBadges(rel) {
+  if (!rel) return [];
+  const out = [
+    el('span', { className: 'badge', textContent: stageLabel(rel.stage) }),
+    el('span', { textContent: `Rapport ${rel.effective_rapport}/100` }),
+    el('span', { textContent: `Flirt ${rel.effective_flirt}/100` }),
+  ];
+  if (rel.friendly_only) out.push(el('span', { className: 'badge', textContent: 'Friendly only' }));
+  if (rel.paused) out.push(el('span', { className: 'badge', textContent: 'Paused' }));
+  if (!rel.allow_invitations) out.push(el('span', { className: 'badge', textContent: 'No invites' }));
+  if (rel.override) out.push(el('span', { className: 'badge', textContent: 'Override active' }));
+  return out;
+}
+function relationshipCard(rel) {
+  const key = rel.key;
+  const ov = rel.override || {};
+  const rSlider = el('input', { type: 'range', min: 0, max: 100, value: ov.rapport ?? rel.effective_rapport, 'aria-label': 'Override rapport' });
+  const rNum = el('input', { type: 'number', min: 0, max: 100, value: ov.rapport ?? rel.effective_rapport, style: 'width:72px', 'aria-label': 'Override rapport number' });
+  rSlider.oninput = () => { rNum.value = rSlider.value; };
+  rNum.oninput = () => { rSlider.value = rNum.value; };
+  const fSlider = el('input', { type: 'range', min: 0, max: 100, value: ov.flirt ?? rel.effective_flirt, 'aria-label': 'Override flirt' });
+  const fNum = el('input', { type: 'number', min: 0, max: 100, value: ov.flirt ?? rel.effective_flirt, style: 'width:72px', 'aria-label': 'Override flirt number' });
+  fSlider.oninput = () => { fNum.value = fSlider.value; };
+  fNum.oninput = () => { fSlider.value = fNum.value; };
+  const [friendlyBox, friendlyLabel] = check('Keep friendly', !!rel.friendly_only);
+  const [invitesBox, invitesLabel] = check('Allow invitations', rel.allow_invitations !== false);
+  const [pausedBox, pausedLabel] = check('Pause updates', !!rel.paused);
+  const capInput = el('input', { type: 'number', min: 0, max: 100, placeholder: 'none', value: rel.flirt_ceiling ?? '', style: 'width:80px', 'aria-label': 'Flirt ceiling' });
+  const sendPrefs = () => change('/memory/relationship', {
+    key, action: 'set_preferences',
+    friendly_only: friendlyBox.checked,
+    allow_invitations: invitesBox.checked,
+    paused: pausedBox.checked,
+    flirt_ceiling: capInput.value === '' ? null : Math.max(0, Math.min(100, +capInput.value)),
+  }, 'Updated relationship preferences.');
+  friendlyBox.onchange = sendPrefs;
+  invitesBox.onchange = sendPrefs;
+  pausedBox.onchange = sendPrefs;
+  const meterRow = (label, earned, effective) => el('div', { className: 'row' },
+    el('span', { textContent: `${label}: Earned ${earned}/100, Effective ${effective}/100` }),
+    el('progress', { max: 100, value: effective, style: 'flex:1 1 120px' }));
+  const evidence = rel.evidence || [];
+  const callbacks = rel.callbacks || [];
+  const suppressed = rel.suppressed_topics || [];
+  return el('div', { className: 'item' },
+    el('h2', { textContent: 'Relationship & Flirting Profile' }),
+    el('div', { className: 'row' }, ...relBadges(rel)),
+    meterRow('Rapport', rel.earned_rapport, rel.effective_rapport),
+    meterRow('Flirt', rel.earned_flirt, rel.effective_flirt),
+    p(`Decay half-lives: ${rel.flirt_half_life_days || 7}d flirt, ${rel.rapport_half_life_days || 21}d rapport. Visits alone add no free earned rapport.`),
+    el('div', { className: 'line' }, friendlyLabel, invitesLabel, pausedLabel,
+      el('span', { className: 'pair' }, labelled('Flirt ceiling', capInput), button('Save cap', sendPrefs, 'quiet'))),
+    el('div', { className: 'item' },
+      el('div', { className: 'text', textContent: 'Operator debug override (this run only)' }),
+      el('div', { className: 'line' }, labelled('Rapport', rSlider), rNum),
+      el('div', { className: 'line' }, labelled('Flirt', fSlider), fNum),
+      el('div', { className: 'line' },
+        button('Apply override', () => change('/memory/relationship', {
+          key, action: 'set_override',
+          rapport: Math.max(0, Math.min(100, +rNum.value)),
+          flirt: Math.max(0, Math.min(100, +fNum.value)),
+        }, 'Applied session-only override.')),
+        button('Clear override', () => change('/memory/relationship', { key, action: 'clear_override' }, 'Cleared override.'), 'quiet'))),
+    rel.pending_invite ? el('div', { className: 'row' },
+      el('span', { textContent: `Pending invite: "${rel.pending_invite.topic}"` }),
+      button('Clear invite', () => change('/memory/relationship', { key, action: 'clear_invite' }, 'Cleared invite.'), 'quiet')) : '',
+    suppressed.length ? el('div', { className: 'names' },
+      el('span', { textContent: 'Suppressed topics:' }),
+      ...suppressed.map((t) => el('span', { className: 'pair' },
+        el('span', { className: 'badge', textContent: t }),
+        button('Reopen', () => change('/memory/relationship', { key, action: 'reopen_topic', topic: t }, `Reopened ${t}.`), 'quiet')))) : '',
+    callbacks.length ? el('details', {}, el('summary', { textContent: count(callbacks.length, 'shared callback') }),
+      el('ul', {}, ...callbacks.map((c) => el('li', { textContent: `"${c.text}" (${c.visibility}, ${when(c.wall)})` })))) : '',
+    evidence.length ? el('details', {}, el('summary', { textContent: count(evidence.length, 'recent event') }),
+      el('ul', {}, ...evidence.map((e) => el('li', { textContent: `${when(e.wall)}: ${e.kind} (R ${e.rapport_delta >= 0 ? '+' : ''}${e.rapport_delta}, F ${e.flirt_delta >= 0 ? '+' : ''}${e.flirt_delta}) ${e.reason}` })))) : '');
+}
+
 function whoItem(w) {
   const facts = all.facts.filter((f) => f.about === w.id), box = el('div', { className: 'item' });
   const names = w.names.map((n) => n.name).join(', ');
   box.append(button(w.kind === 'self' ? 'Nova herself' : nameOf(w), () => show(shelfOf(w), w.id), 'quiet name'),
-    el('div', { className: 'row' }, ...[w.kind !== 'person' && w.kind !== 'self' && w.kind, count(facts.length, 'fact'), names && `also ${names}`, w.met && `met ${times(w.met)}, last ${when(w.last_seen)}`,
+    el('div', { className: 'row' }, ...relBadges(w.relationship), ...[w.kind !== 'person' && w.kind !== 'self' && w.kind, count(facts.length, 'fact'), names && `also ${names}`, w.met && `met ${times(w.met)}, last ${when(w.last_seen)}`,
       w.open.length && `${w.open.length} to ask about`, w.alike.length && `maybe the same as ${w.alike.map((id) => byId(id)?.name).join(', ')}`].filter(Boolean).map((t) => el('span', { textContent: t }))));
   return box;
 }
@@ -279,6 +359,7 @@ function drawWho(w) {
       !self && button('Forget everything', () => forgetWho(w, head), 'quiet'))));
   const more = button('Add a fact', () => add(editFact, { about: w.id }));
   panel.replaceChildren(el('div', { className: 'bar' }, button(shelf === 'people' ? 'All people' : 'All things and places', () => show(shelf, 0)), more), card('who', head),
+    !self && w.relationship ? relationshipCard(w.relationship) : '',
     ...twins.map((o) => el('div', { className: 'notice soft' }, el('span', { textContent: `${o.name} may be the same.` }), o.owner ? button(`Open ${o.name}`, () => show(shelfOf(o), o.id)) : button('Merge them', () => mergeWho(w, head, o.id)))),
     ...(w.open.length ? [el('h2', { textContent: 'To ask about next time' }), ...w.open.map((t) => el('div', { className: 'item' }, el('div', { className: 'text', textContent: t.text }), el('div', { className: 'row' },
       el('span', { textContent: t.kind }), el('span', { textContent: `said ${when(t.wall)}` }), t.due ? el('span', { textContent: `due ${new Date(t.due * 1000).toLocaleDateString()}` }) : '',

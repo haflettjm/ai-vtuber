@@ -5,10 +5,11 @@ use super::What;
 use crate::moves::remark;
 
 /// Her ready-made gestures and scripted emotes, with the words people use for them.
-const GESTURES: [(&str, &str, &[&str]); 42] = [
+const GESTURES: [(&str, &str, &[&str]); 45] = [
     ("present", "open hands", &["present"]), ("dismiss", "waving it off", &["dismiss"]), ("wave", "wave", &["wave", "waves", "waved", "waving"]),
+    ("big_wave", "big wave", &["bigwave", "wave", "waves", "waved", "waving"]),
     ("nod", "nod", &["nod", "nods", "nodded", "nodding"]), ("shake", "head shake", &["headshake"]), ("shrug", "shrug", &["shrug", "shrugs", "shrugged", "shrugging"]),
-    ("bow", "bow", &["bow", "bows", "bowed", "bowing"]), ("point", "pointing", &["pointing", "pointed"]), ("laugh", "small laugh", &["laugh", "laughs", "laughed", "laughing", "giggle", "chuckle"]),
+    ("bow", "bow", &["bow", "bows", "bowed", "bowing"]), ("salute", "salute", &["salute", "salutes", "saluted", "saluting"]), ("point", "pointing", &["pointing", "pointed"]), ("laugh", "small laugh", &["laugh", "laughs", "laughed", "laughing", "giggle", "chuckle"]),
     ("think", "thinking pose", &["thinking"]), ("sigh", "sigh", &["sigh", "sighs", "sighed", "sighing"]), ("scoff", "scoff", &["scoff", "scoffs", "scoffed", "eyeroll"]),
     ("gasp", "gasp", &["gasp", "gasps", "gasped"]), ("stretch", "stretch", &["stretch", "stretches", "stretched", "stretching"]),
     ("laugh_hard", "big laugh", &["laugh", "laughs", "laughed", "laughing", "cackle", "cackling"]), ("victory", "victory pose", &["victory", "pose", "posed", "posing", "peace"]),
@@ -21,7 +22,7 @@ const GESTURES: [(&str, &str, &[&str]); 42] = [
     ("frame", "finger frame", &["fingerframe"]), ("impatient", "impatient wait", &["impatient"]), ("jump", "joyful jump", &["joyfuljump"]),
     ("tantrum", "stomp hop", &["tantrum"]), ("showcase", "outfit showcase", &["showcase"]), ("model_pose", "model pose", &["catwalk"]),
     ("rumba", "rumba", &["rumba"]), ("belly_dance", "belly dance", &["bellydance"]), ("check_time", "check time", &["wristwatch"]),
-    ("airplane", "airplane glide", &["airplane"]), ("encourage", "encourage", &["encourage"]), ("struggle", "flail", &["flail", "flailing"]),
+    ("airplane", "airplane glide", &["airplane"]), ("encourage", "encourage", &["encourage"]), ("narrate", "story hands", &["narrate", "gesturing"]), ("struggle", "flail", &["flail", "flailing"]),
 ];
 /// Her faces, with the words people use for them.
 const FACES: [(&str, &[&str]); 9] = [
@@ -29,9 +30,10 @@ const FACES: [(&str, &[&str]); 9] = [
     ("annoyed", &["glare", "glaring"]), ("surprised", &[]), ("shy", &["blush", "blushing"]), ("angry", &["scowl"]), ("calm", &[]),
 ];
 /// Moves she makes up are never the same twice, so they are counted by kind.
-const KINDS: [&str; 27] = [
+const KINDS: [&str; 38] = [
     "twirl", "spin", "jump", "hop", "bow", "curtsy", "wave", "clap", "salute", "stretch", "sway", "stomp", "skip", "peace", "heart", "laugh", "dance", "nod", "shrug", "pose",
     "wink", "kiss", "tease", "flirt", "beckon", "hip", "hair",
+    "dougie", "jerk", "roll", "lean", "squat", "kick", "point", "groove", "shimmy", "bounce", "custom",
 ];
 
 /// The kind of a move from the description of it, if it has one of ours.
@@ -64,7 +66,7 @@ pub(crate) fn label(key: &str) -> String {
 /// How much of it there is to see: a dance is noticed before the face that goes with it.
 pub(super) fn presence(key: &str) -> f64 {
     match key.split_once(':') {
-        Some(("gesture", "wave" | "bow" | "stretch" | "victory" | "cheer" | "slump" | "dance" | "laugh_hard"
+        Some(("gesture", "wave" | "big_wave" | "bow" | "salute" | "stretch" | "victory" | "cheer" | "slump" | "dance" | "laugh_hard"
             | "heart" | "hug" | "jump" | "tantrum" | "showcase" | "model_pose" | "rumba" | "belly_dance"
             | "airplane" | "struggle" | "shh" | "pout" | "cat_paws" | "puppy_paws" | "impatient") | ("kind" | "move", _)) => 1.0,
         Some(("gesture", _)) => 0.35,
@@ -94,6 +96,9 @@ fn words(text: &str) -> Vec<String> {
 fn clean(text: &str) -> bool {
     !crate::age::says_minor(text) && !crate::callers::has_slur(text)
 }
+
+/// Public check for callers in `emotes` before categorizing improvised moves.
+pub(crate) fn is_clean(text: &str) -> bool { clean(text) }
 
 /// What a sentence after an emote was.
 #[derive(Debug, Clone, Copy, PartialEq)]

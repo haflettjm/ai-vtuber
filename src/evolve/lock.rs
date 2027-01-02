@@ -84,9 +84,11 @@ pub fn unknown_cue(text: &str) -> Option<String> {
     while let Some(at) = rest.find('{') {
         let Some(end) = rest[at..].find('}').map(|e| at + e + 1) else { return Some(rest[at..].to_string()) };
         let cue = &rest[at..end];
-        let moved = cue[1..].trim_start().strip_prefix("move:").is_some_and(|m| m.trim_end_matches('}').trim().len() > 2);
+        let inner = cue[1..].trim_start();
+        let moved = inner.strip_prefix("move:").is_some_and(|m| m.trim_end_matches('}').trim().len() > 2);
+        let search = inner.strip_prefix("search:").is_some_and(|q| !q.trim_end_matches('}').trim().is_empty());
         let (said, cues) = crate::script::performance(cue);
-        if !moved && cues.is_empty() && said.is_empty() { return Some(cue.to_string()); }
+        if !moved && !search && cues.is_empty() && said.is_empty() { return Some(cue.to_string()); }
         rest = &rest[end..];
     }
     None

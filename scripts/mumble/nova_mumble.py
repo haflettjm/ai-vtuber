@@ -89,7 +89,7 @@ def output_muted(path):
         if (not isinstance(value, dict) or value.keys() - MUTE_FIELDS or
                 any(type(v) is not bool for v in value.values())):
             return True
-        return value.get('mumble_output', False)
+        return value.get('mumble_output', False) or value.get('local_output', False)
     except FileNotFoundError:
         return os.path.lexists(path)
     except (OSError, ValueError, UnicodeError):

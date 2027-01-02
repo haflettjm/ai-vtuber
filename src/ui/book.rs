@@ -27,6 +27,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/memory/who/split", post(who_split))
         .route("/memory/who/forget", post(who_forget))
         .route("/memory/who/thread", post(who_thread))
+        .route("/memory/relationship", post(relationship))
         .route("/memory/undo", post(undo))
         .route("/memory/try", post(try_out))
         .route("/memory/tidy", get(tidy).post(tidy_start))
@@ -73,10 +74,14 @@ async fn steady(work: impl Future<Output = anyhow::Result<Value>> + Send + 'stat
 
 /// Everyone and everything she knows, with what the caller notes tell about people.
 async fn who_list(b: &Brain, m: &Memory, all: &[Who], facts: &[crate::memory::FactRow]) -> anyhow::Result<Value> {
-    let notes: std::collections::HashMap<_, _> = b.callers().all().await?.into_iter().collect();
+    let callers = b.callers();
+    let notes: std::collections::HashMap<_, _> = callers.all().await?.into_iter().collect();
     let threads = m.all_threads().await?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
     Ok(all.iter().map(|w| {
-        let seen: Vec<_> = w.accounts.iter().filter_map(|a| notes.get(a)).collect();
+        let seen_pairs: Vec<_> = w.accounts.iter().filter_map(|a| notes.get(a).map(|c| (a.as_str(), c))).collect();
+        let seen: Vec<_> = seen_pairs.iter().map(|(_, c)| *c).collect();
+        let rel = seen_pairs.iter().max_by(|a, b| a.1.last_seen.total_cmp(&b.1.last_seen)).map(|(k, c)| callers.summary_for(k, c, now));
         let mut told: Vec<&str> = vec![];
         for f in facts.iter().filter(|f| f.about == Some(w.id)) {
             let from = if f.heard_from.is_empty() { "you" } else { f.heard_from.as_str() };
@@ -88,6 +93,7 @@ async fn who_list(b: &Brain, m: &Memory, all: &[Who], facts: &[crate::memory::Fa
             "accounts": w.accounts, "told_by": told,
             "met": seen.iter().map(|c| c.met).sum::<u32>(), "last_seen": seen.iter().map(|c| c.last_seen).fold(0.0, f64::max),
             "notes": seen.iter().flat_map(|c| &c.notes).collect::<Vec<_>>(),
+            "relationship": rel,
             "open": threads.iter().filter(|t| t.0 == w.id).map(|t| &t.1).collect::<Vec<_>>(),
             "alike": all.iter().filter(|o| o.id != w.id && alike(w, o)).map(|o| o.id).collect::<Vec<_>>(),
         })
@@ -96,9 +102,12 @@ async fn who_list(b: &Brain, m: &Memory, all: &[Who], facts: &[crate::memory::Fa
 
 /// The whole content of the page.
 async fn everything(b: &Brain, m: &Memory) -> anyhow::Result<Value> {
-    let people: Vec<Value> = b.callers().all().await?.into_iter().map(|(key, c)| {
+    let callers = b.callers();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let people: Vec<Value> = callers.all().await?.into_iter().map(|(key, c)| {
         let name = key.split_once(':').map_or(key.as_str(), |(_, n)| n).to_string();
-        json!({"key": key, "name": name, "met": c.met, "last_seen": c.last_seen, "warmth": c.warmth, "notes": c.notes})
+        let rel = callers.summary_for(&key, &c, now);
+        json!({"key": key, "name": name, "met": c.met, "last_seen": c.last_seen, "warmth": c.warmth, "notes": c.notes, "relationship": rel})
     }).collect();
     let (facts, all) = (m.facts(b.half_life_days()).await?, m.who().await?);
     Ok(json!({
@@ -237,6 +246,50 @@ struct ThreadBody { who: i64, id: i64 }
 async fn who_thread(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<ThreadBody>) -> Response {
     let (_, m) = match brain(&s, &headers, true) { Ok(x) => x, Err(r) => return r };
     steady(async move { anyhow::ensure!(m.close_thread(body.who, body.id).await?, "that was already gone"); Ok(json!({"id": body.id})) }).await
+}
+
+#[derive(Deserialize)]
+struct RelationshipBody {
+    key: String,
+    action: String,
+    friendly_only: Option<bool>,
+    paused: Option<bool>,
+    allow_invitations: Option<bool>,
+    flirt_ceiling: Option<Option<u8>>,
+    rapport: Option<u8>,
+    flirt: Option<u8>,
+    topic: Option<String>,
+}
+
+async fn relationship(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<RelationshipBody>) -> Response {
+    let (b, _) = match brain(&s, &headers, true) { Ok(x) => x, Err(r) => return r };
+    done(async {
+        let callers = b.callers();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        let key = body.key.trim().to_string();
+        anyhow::ensure!(!key.is_empty(), "missing caller key");
+        match body.action.as_str() {
+            "set_preferences" => {
+                let ok = callers.set_preferences(&key, body.friendly_only, body.paused, body.allow_invitations, body.flirt_ceiling, now).await?;
+                anyhow::ensure!(ok, "person not found in caller memory");
+            }
+            "set_override" => {
+                callers.set_override(&key, crate::callers::RelationshipOverride { rapport: body.rapport, flirt: body.flirt });
+            }
+            "clear_override" => {
+                callers.clear_override(&key);
+            }
+            "reopen_topic" => {
+                let topic = body.topic.as_deref().unwrap_or_default();
+                let _ = callers.reopen_topic(&key, topic, now).await?;
+            }
+            "clear_invite" => {
+                let _ = callers.clear_invite(&key, now).await?;
+            }
+            _ => anyhow::bail!("unknown relationship action"),
+        }
+        Ok(json!({"ok": true, "key": key, "action": body.action}))
+    }.await)
 }
 
 async fn undo(State(s): State<AppState>, headers: HeaderMap) -> Response {
