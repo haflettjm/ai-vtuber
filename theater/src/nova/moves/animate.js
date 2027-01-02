@@ -136,7 +136,7 @@ function read(spec, spots, shoulder) {
     return { spot: under ? spot.map((n, i) => n - ([0, .05, .035][i] ?? 0)) : spot, with: HELD[v] ?? 'chest', word: v };
   };
   const rest = { t: 0, yaw: 0, x: 0, z: 0, left: 'flat', right: 'flat', weight: .5, sway: 0, up: null, high: 0, low: 0, push: 0, jump: 0, to: [0, 0, 0], hd: [0, 0, 0], lh: hand('lh', 'rest'), rh: hand('rh', 'rest'), over: 0 };
-  const list = [rest], knees = { lk: 0, rk: 0 };
+  const list = [rest];
   let yaw = 0, side = 0;
   for (const pose of spec.poses) {
     const s = { ...list.at(-1), t: pose.t, jump: 0 };
@@ -150,16 +150,18 @@ function read(spec, spots, shoulder) {
     s.yaw = yaw;
     for (const name of ['lh', 'rh']) if (name in pose) s[name] = hand(name, pose[name]);
     for (const [key, name] of [['ll', 'left'], ['rl', 'right']]) if (pose[key] in LEGS) s[name] = pose[key];
+    // Reset opposite foot when alternating front/behind steps without explicitly clearing it.
+    if ((pose.rl === 'front' || pose.rl === 'behind') && !pose.ll && s.left === pose.rl) s.left = 'flat';
+    if ((pose.ll === 'front' || pose.ll === 'behind') && !pose.rl && s.right === pose.ll) s.right = 'flat';
     // Hips that go up take her onto her toes.
     const rise = pose.hp && !pose.jump ? pose.hp[1] : 0;
     for (const name of ['left', 'right']) if (rise > 3 && s[name] === 'flat') s[name] = 'tip'; else if (pose.hp && rise <= 0 && s[name] === 'tip' && !pose.ll && !pose.rl) s[name] = 'flat';
     if (pose.ll === 'tip' && !pose.rl) s.right = 'tip'; else if (pose.rl === 'tip' && !pose.ll) s.left = 'tip';
-    for (const key in knees) if (pose[key]) knees[key] = pose[key][0];
-    // One leg at a time can leave the floor or rest; the new wish wins.
-    const lifted = knees.lk > 12 ? 'left' : knees.rk > 12 ? 'right' : LEGS[s.left].up ? 'left' : LEGS[s.right].up ? 'right' : null;
+    // Knee lifts are per-pose so omitting lk/rk puts the foot cleanly back on the floor.
+    const lk = pose.lk?.[0] ?? 0, rk = pose.rk?.[0] ?? 0;
+    const lifted = lk > 12 ? 'left' : rk > 12 ? 'right' : LEGS[s.left].up ? 'left' : LEGS[s.right].up ? 'right' : null;
     if (LEGS[s.left].free && LEGS[s.right].free) s[pose.ll in LEGS && !(pose.rl in LEGS) ? 'right' : 'left'] = 'flat';
-    s.up = lifted; s.high = Math.max(38, lifted === 'left' ? knees.lk : knees.rk);
-    if (!lifted || knees[lifted === 'left' ? 'lk' : 'rk'] <= 12) s.high = 0;
+    s.up = lifted; s.high = lifted === 'left' ? (lk > 12 ? Math.max(38, lk) : 0) : lifted === 'right' ? (rk > 12 ? Math.max(38, rk) : 0) : 0;
     if (lifted && LEGS[s[lifted === 'left' ? 'right' : 'left']].free) s[lifted === 'left' ? 'right' : 'left'] = 'flat';
     const free = lifted ?? (LEGS[s.left].free ? 'left' : LEGS[s.right].free ? 'right' : null), size = clamp(Math.abs(side), 0, 16);
     s.sway = free ? (free === 'left' ? -1 : 1) * Math.max(size, 6) : clamp(side, -16, 16);
@@ -208,6 +210,7 @@ export function animate(spec, rig = null) {
   // Every change gets the time that a body needs for it. The rest of the move keeps its beat.
   const rhythmic = stances.length >= 7;
   const scale = rhythmic ? .50 : (spec.tempo === 'slow' ? .80 : .74);
+  const stepScale = rhythmic ? (spec.tempo === 'quick' ? .46 : .58) : 1.0;
   const schedule = () => {
     const times = [0];
     for (let i = 1; i < stances.length; i++) {
@@ -215,7 +218,7 @@ export function animate(spec, rig = null) {
       let need = rhythmic ? .22 : .3;
       for (const name of SHAPE) need = Math.max(need, far(a[name].spot ?? a[name], b[name].spot ?? b[name]) > .001 ? scale * LONG[name](far(a[name].spot ?? a[name], b[name].spot ?? b[name])) : 0);
       need = Math.max(need, a.low !== b.low ? scale * LONG.y(Math.abs(a.low - b.low)) : 0, a.yaw !== b.yaw && !spin ? scale * LONG.tn(Math.abs(a.yaw - b.yaw)) : 0, a.weight !== b.weight ? .32 + .32 * Math.abs(a.weight - b.weight) : 0);
-      let feet = steps.reduce((sum, step) => sum + pace(step), 0) + (spin ? SHIFT + 1.2 + Math.abs(spin.by) / 280 : 0);
+      let feet = steps.reduce((sum, step) => sum + pace(step), 0) * stepScale + (spin ? SHIFT + 1.2 + Math.abs(spin.by) / 280 : 0);
       if (b.jump) feet = Math.max(feet, (hop?.length ? .46 : .85) / tempo);
       if (a.jump && !hop?.length) feet += .24;
       // Only enforce leg-lift and weight-shift floors when a leg actually switches floor state.
@@ -232,7 +235,7 @@ export function animate(spec, rig = null) {
   // Brief settle before fade-out without padding dead stillness onto the end of every clip.
   const home = times.at(-1), duration = home + (plans.at(-1).steps.length ? .85 : .65), count = Math.ceil(duration * FPS) + 1;
   const when = t => { let k = 1; while (k < stances.length - 1 && stances[k].t < t) k++; return times[k - 1] + clamp((t - stances[k - 1].t) / (stances[k].t - stances[k - 1].t), 0, 1) * (times[k] - times[k - 1]); };
-  const steps = walk(stances, plans, times, count, tempo);
+  const steps = walk(stances, plans, times, count, tempo * stepScale);
 
   // The hips arrive first, then chest and head, and the hands last, one after the other.
   const late = { y: -.06, sway: -.06, to: -.02, hd: .05, lh: 0, rh: .07 };
@@ -423,12 +426,34 @@ export function animate(spec, rig = null) {
         const k = rad(high), thigh = low.clone().multiplyScalar(Math.cos(k)).addScaledVector(ahead, Math.sin(k) - .1 * popOnly + .62 * kick).normalize();
         const calf = low.clone().multiplyScalar(1 - .85 * popOnly - .42 * kick).addScaledVector(ahead, -.12 - .3 * Math.sin(k) - .95 * popOnly + .75 * kick).normalize();
         const hang = start.clone().addScaledVector(thigh, legA).addScaledVector(calf, legB);
-        [l.a, l.b, l.pole] = reach(start, l.place.clone().lerp(hang, l.up), legA, legB, l.ahead);
+        if (l.up > 0) hang.y = Math.max(hang.y, l.place.y + .22);
+        const footTarget = l.place.clone().lerp(hang, l.up);
+        [l.a, l.b, l.pole] = reach(start, footTarget, legA, legB, l.ahead);
         at[`${l.side}UpperLeg`] = l.hip; at[`${l.side}LowerLeg`] = l.hip.clone().addScaledVector(l.a, legA);
         at[`${l.side}Foot`] = at[`${l.side}LowerLeg`].clone().addScaledVector(l.b, legB);
       }
       centre(at, mass).add(root);
       root.x += goals[0][f] - mass.x; root.z += goals[1][f] - mass.z;
+      const oldY = root.y;
+      for (const l of legs) {
+        if (l.up < .05 && l.off < .05) {
+          const flat = Math.hypot(l.place.x - root.x - l.hip.x, l.place.z - root.z - l.hip.z), maxReach = leg * .980;
+          if (flat < maxReach) root.y = Math.min(root.y, l.place.y - l.hip.y + Math.sqrt(maxReach * maxReach - flat * flat));
+        }
+      }
+      if (oldY - root.y > .0005) {
+        for (const l of legs) {
+          const start = l.hip.clone().add(root), ahead = V(0, 0, 1).applyQuaternion(yaw), low = V(0, -1, 0);
+          const k = rad(high), thigh = low.clone().multiplyScalar(Math.cos(k)).addScaledVector(ahead, Math.sin(k) - .1 * popOnly + .62 * kick).normalize();
+          const calf = low.clone().multiplyScalar(1 - .85 * popOnly - .42 * kick).addScaledVector(ahead, -.12 - .3 * Math.sin(k) - .95 * popOnly + .75 * kick).normalize();
+          const hang = start.clone().addScaledVector(thigh, legA).addScaledVector(calf, legB);
+          if (l.up > 0) hang.y = Math.max(hang.y, l.place.y + .22);
+          const footTarget = l.place.clone().lerp(hang, l.up);
+          [l.a, l.b, l.pole] = reach(start, footTarget, legA, legB, l.ahead);
+          at[`${l.side}UpperLeg`] = l.hip; at[`${l.side}LowerLeg`] = l.hip.clone().addScaledVector(l.a, legA);
+          at[`${l.side}Foot`] = at[`${l.side}LowerLeg`].clone().addScaledVector(l.b, legB);
+        }
+      }
     }
     return top;
   };

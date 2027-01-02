@@ -45,9 +45,21 @@ pub(super) struct Talk {
 }
 
 /// What she says on her own.
-// `Resume`: what she was cut off in. `Intent`: something the thinker put on the board. `Topic`: one
-// of her own topics.
-pub(super) enum OwnIdea { Resume(InterruptedSpeech), Intent(String), Topic(Topic) }
+// `Resume`: what she was cut off in. `WorkRep`: an autonomous practice or work iteration.
+// `Intent`: something the thinker put on the board. `Topic`: one of her own topics.
+pub(super) enum OwnIdea {
+    Resume(InterruptedSpeech),
+    WorkRep {
+        rep: u8,
+        max_reps: u8,
+        kind: String,
+        goal: String,
+        review: Option<String>,
+        watch_screen: bool,
+    },
+    Intent(String),
+    Topic(Topic),
+}
 
 impl Talk {
     /// A line of a person in the room, meant for her or not. `hush` is how long she keeps quiet
@@ -289,6 +301,13 @@ impl Brain {
                 return slot.take().map(OwnIdea::Resume);
             }
         }
+        // Bounded autonomous practice/work reps run ahead of normal idle chat cooldowns.
+        if !self.young.here(wall()) && !crate::moves::is_busy() {
+            if let Some((rep, max_reps, kind, goal, review, watch_screen)) = self.social.pop_due_work_rep(wall()) {
+                self.touch();
+                return Some(OwnIdea::WorkRep { rep, max_reps, kind, goal, review, watch_screen });
+            }
+        }
         if !self.cfg.proactive { return None; }
         let scene = self.current_situation().kind;
         let live = scene == crate::situation::SceneKind::Livestream;
@@ -391,6 +410,29 @@ pub(super) fn own_idea_prompt(idea: &OwnIdea, stream: bool) -> String {
              If it is still worth it, say only the part they missed, in new words, as one short sentence. Do not start over.)",
             ir.spoken, ir.remainder
         ),
+        OwnIdea::WorkRep { rep, max_reps, kind, goal, review, watch_screen } => {
+            if kind == "physical_practice" {
+                let note = review.as_deref().unwrap_or(
+                    "first autonomous follow-up rep: check your foot speed, hip swing, and arm circles",
+                );
+                let screen_hint = if *watch_screen {
+                    " If reference frames are attached, compare your footwork and tempo to what is playing on screen."
+                } else {
+                    ""
+                };
+                format!(
+                    "(Autonomous practice rep {rep} of {max_reps} for \"{goal}\". \
+                     Latest self-review: {note}.{screen_hint} \
+                     In one short punchy sentence, call out one specific adjustment you are making right now based on that review without using em dashes or claiming stock emotes are hand-built. \
+                     Then emit one fresh {{move:...}} cue (never a stock {{emote:...}}) with fast, concrete beat-by-beat footwork, hip lead, and arm/head movement that fixes the weak spot.)"
+                )
+            } else {
+                format!(
+                    "(Autonomous work step {rep} of {max_reps} for \"{goal}\". \
+                     Take the next concrete step right now using {{search:...}} if you need facts, or summarize what you just found and test the next angle in one or two tight sentences.)"
+                )
+            }
+        }
         OwnIdea::Intent(what) => format!(
             "(Nobody has said anything for a while. Something occurs to you: {what}. \
              Say it naturally, as if it just came to mind; keep it short.)"

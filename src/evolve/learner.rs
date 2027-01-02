@@ -9,7 +9,7 @@ use super::store::{read, write_whole, Store};
 use super::replay::Spent;
 use crate::config::Config;
 use crate::embed::Embed;
-use crate::events::{Event, CHAT_MESSAGE, FINAL_TEXT, PARTIAL_TEXT, SPEECH_START, TYPED_TEXT, USER_TURN, VOICE_START};
+use crate::events::{Event, CHAT_MESSAGE, FINAL_TEXT, PARTIAL_TEXT, SPEECH_START, TYPED_TEXT, USER_TURN, VOICE_DISCARD, VOICE_START};
 use crate::harness::CancelToken;
 use crate::memory::Memory;
 use anyhow::{bail, Result};
@@ -157,6 +157,8 @@ struct Passed { report: Report, newest: f64, moves: Option<motion::Outcome>, mov
 struct Quiet {
     /// Any sound or reply.
     sound: Instant,
+    /// Sound time before the latest raw `VOICE_START`, restored on `VOICE_DISCARD`.
+    before_voice: Instant,
     /// Someone said or typed something.
     talk: Option<Instant>,
     began: Instant,
@@ -213,7 +215,7 @@ impl Learner {
             emotes: Default::default(),
             settings: Mutex::new(settings),
             now: Mutex::new(Now { phase: Phase::Resting, idle: false, line: String::new(), started: 0.0, staged: 0, spent: Arc::default(), stop: CancelToken::new(), pause: CancelToken::new() }),
-            quiet: Mutex::new(Quiet { sound: at, talk: None, began: at, searched: false }),
+            quiet: Mutex::new(Quiet { sound: at, before_voice: at, talk: None, began: at, searched: false }),
             book: Mutex::new(book),
         })
     }
@@ -227,12 +229,19 @@ impl Learner {
     /// The config as it was at the start. The choice of the owner is in [`Self::settings`].
     pub fn config(&self) -> &Config { &self.cfg }
 
+    /// The config with the live runtime Speaker model when `Brains::shared()` is active.
+    pub fn live_config(&self) -> Config {
+        let mut cfg = self.cfg.clone();
+        cfg.llm = crate::llm::brains::talking(&cfg.llm);
+        cfg
+    }
+
     /// What the owner chose on the page.
     pub fn settings(&self) -> Settings { self.settings.lock().unwrap().0.clone() }
 
     /// Keeps the choice of the owner. A run with a reviewer that is no longer chosen ends.
     pub fn choose(&self, s: Settings) -> Result<Settings> {
-        let s = s.save(&self.cfg)?;
+        let s = s.save(&self.live_config())?;
         let was = std::mem::replace(&mut *self.settings.lock().unwrap(), (s.clone(), None)).0;
         let same = (was.reviewer, &was.address, &was.model) == (s.reviewer, &s.address, &s.model);
         let idle = self.now.lock().unwrap().idle;
@@ -248,13 +257,17 @@ impl Learner {
             let b = self.book.lock().unwrap();
             (b.last.clone(), used_today(&b))
         };
+        let in_call = (self.around.in_call)();
         let n = self.now.lock().unwrap();
         let spent = *n.spent.lock().unwrap();
+        let idle_note = (settings.idle && settings.reviewer != Reviewer::Off && n.phase == Phase::Resting && in_call)
+            .then_some("Paused while in a call; idle learning resumes after the call ends.");
         json!({
             "on": settings.reviewer != Reviewer::Off, "warning": warning, "phase": n.phase, "idle_run": n.idle, "line": n.line,
             "started": n.started, "staged": n.staged, "tokens": spent.tokens(), "calls": spent.calls,
             "last": last.filter(|_| n.phase == Phase::Resting),
             "idle_tokens_today": today, "idle_tokens_most": self.cfg.evolve.idle_daily_tokens,
+            "in_call": in_call, "idle_note": idle_note,
         })
     }
 
@@ -277,7 +290,7 @@ impl Learner {
             let mut n = self.now.lock().unwrap();
             if n.phase != Phase::Resting { return Ok(()); }
             *n = Now {
-                phase: Phase::Waiting, idle, line: String::new(), started: unix_now(), staged: 0, spent: Arc::default(),
+                phase: Phase::Waiting, idle, line: "Waiting for current talk to settle...".into(), started: unix_now(), staged: 0, spent: Arc::default(),
                 stop: stop.clone(), pause: CancelToken::new(),
             };
         }
@@ -285,11 +298,19 @@ impl Learner {
         Ok(())
     }
 
-    /// Nobody speaks and nothing is said, for `settle`.
-    fn is_quiet(&self) -> bool { !(self.around.busy)() && self.quiet.lock().unwrap().sound.elapsed() >= self.pace.settle }
+    /// Nobody speaks and nothing is said, for `settle`. Manual runs via a cloud service only
+    /// wait a short pause so mic blips do not deadlock Learn now.
+    fn is_quiet_for(&self, idle: bool) -> bool {
+        let settle = if !idle && self.settings().reviewer == Reviewer::Service {
+            self.pace.settle.min(Duration::from_secs(2))
+        } else {
+            self.pace.settle
+        };
+        !(self.around.busy)() && self.quiet.lock().unwrap().sound.elapsed() >= settle
+    }
 
     /// Whether a run of her own may go on right now.
-    fn may_idle(&self) -> bool { self.is_quiet() && !(self.around.in_call)() && !(self.around.someone_young)() }
+    fn may_idle(&self) -> bool { self.is_quiet_for(true) && !(self.around.in_call)() && !(self.around.someone_young)() }
 
     /// One run from start to end. Talk interrupts it: a run of the owner then waits and goes on, a
     /// run of her own ends.
@@ -299,11 +320,15 @@ impl Learner {
         let mut last = LastRun { started, idle, ..Default::default() };
         if idle { self.book.lock().unwrap().idle_runs.push((started, 0)); }
         self.save(&last);
-        let quiet = || if idle { self.may_idle() } else { self.is_quiet() };
+        let quiet = || if idle { self.may_idle() } else { self.is_quiet_for(false) };
         let (how, error) = loop {
             while !quiet() && !stop.is_cancelled() {
                 if idle { break; }
-                self.now.lock().unwrap().phase = Phase::Waiting;
+                {
+                    let mut n = self.now.lock().unwrap();
+                    n.phase = Phase::Waiting;
+                    n.line = "Waiting for current talk to settle...".into();
+                }
                 tokio::select! { _ = tokio::time::sleep(TICK) => {} _ = stop.cancelled() => {} }
             }
             if stop.is_cancelled() { break (End::Stopped, String::new()); }
@@ -380,7 +405,7 @@ impl Learner {
     async fn pass(&self, idle: bool, limit: usize, mined: Option<Mined>, spent: &Arc<Mutex<Spent>>, pause: &CancelToken) -> Result<Passed> {
         let mined = match mined { Some(m) => m, None => self.mine().await? };
         let newest = mined.entries.iter().map(|e| e.wall).fold(0.0, f64::max);
-        let mut cfg = self.cfg.clone();
+        let mut cfg = self.live_config();
         cfg.evolve = self.settings().apply(&cfg);
         let evolver = (self.make)(cfg).await?;
         let left = self.cfg.evolve.idle_daily_tokens.saturating_sub(used_today(&self.book.lock().unwrap())).max(1);
@@ -445,7 +470,15 @@ impl Learner {
     /// Writes down how the run stands.
     fn save(&self, last: &LastRun) {
         let mut b = self.book.lock().unwrap();
-        if last.idle && let Some(r) = b.idle_runs.last_mut() { r.1 = last.spent.tokens(); }
+        if last.idle {
+            if last.ended > 0.0 && matches!(last.how, End::Talk | End::CutOff) && last.spent.tokens() == 0 {
+                if let Some(pos) = b.idle_runs.iter().rposition(|r| r.0 == last.started) {
+                    b.idle_runs.remove(pos);
+                }
+            } else if let Some(r) = b.idle_runs.last_mut() {
+                r.1 = last.spent.tokens();
+            }
+        }
         b.idle_runs.retain(|r| unix_now() - r.0 < DAY.max(self.pace.every));
         b.last = Some(last.clone());
         let dir = Path::new(&self.cfg.evolve.dir);
@@ -458,27 +491,44 @@ impl Learner {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let (sound, talk) = tokio::select! {
-                _ = tick.tick() => ((self.around.busy)(), false),
+            let (sound, talk, abort_idle, is_voice_start) = tokio::select! {
+                _ = tick.tick() => { let busy = (self.around.busy)(); (busy, false, busy, false) },
                 e = events.recv() => match e {
                     Ok(e) => match e.kind.as_str() {
-                        // A cough stops a run too, but only words count as talk.
-                        VOICE_START | PARTIAL_TEXT | SPEECH_START => (true, false),
-                        FINAL_TEXT | TYPED_TEXT | USER_TURN | CHAT_MESSAGE => (true, true),
+                        // Raw mic onset resets quiet for manual checks, but only real speech aborts an idle run.
+                        VOICE_START => (true, false, false, true),
+                        VOICE_DISCARD => {
+                            let mut q = self.quiet.lock().unwrap();
+                            q.sound = q.before_voice;
+                            continue;
+                        }
+                        PARTIAL_TEXT | SPEECH_START => (true, false, true, false),
+                        FINAL_TEXT | TYPED_TEXT | USER_TURN | CHAT_MESSAGE => (true, true, true, false),
                         _ => continue,
                     },
-                    Err(RecvError::Lagged(_)) => (true, false),
+                    Err(RecvError::Lagged(_)) => (true, false, true, false),
                     Err(RecvError::Closed) => return self.stop(),
                 }
             };
             {
+                let at = Instant::now();
                 let mut q = self.quiet.lock().unwrap();
-                if sound { q.sound = Instant::now(); }
-                if talk { q.talk = Some(Instant::now()); q.searched = false; }
+                if sound {
+                    q.before_voice = if is_voice_start { q.sound } else { at };
+                    q.sound = at;
+                }
+                if talk { q.talk = Some(at); q.searched = false; }
             }
             {
                 let n = self.now.lock().unwrap();
-                if n.phase != Phase::Resting && (sound || (n.idle && !self.may_idle())) { n.pause.cancel(); }
+                if n.phase != Phase::Resting {
+                    let should_pause = if n.idle {
+                        abort_idle || (self.around.in_call)() || (self.around.someone_young)()
+                    } else {
+                        sound
+                    };
+                    if should_pause { n.pause.cancel(); }
+                }
             }
             if !sound && self.is_due() { self.clone().look(); }
         }
@@ -494,8 +544,8 @@ impl Learner {
         }
         let b = self.book.lock().unwrap();
         let most = self.cfg.evolve.idle_daily_tokens;
-        // With little left it would only begin something it cannot finish.
-        b.idle_runs.iter().all(|r| unix_now() - r.0 >= self.pace.every) && most > 0 && used_today(&b) < most - most / 5 && { drop(b); self.may_idle() }
+        // Ignore 0-token idle runs so aborted attempts do not lock out auto-learning for idle_every_h.
+        b.idle_runs.iter().filter(|r| r.1 > 0).all(|r| unix_now() - r.0 >= self.pace.every) && most > 0 && used_today(&b) < most - most / 5 && { drop(b); self.may_idle() }
     }
 
     /// Searches the logs for something to learn from and starts a run when there is any. Once after

@@ -11,7 +11,7 @@ use crate::script::{self, Script};
 use anyhow::Result;
 
 /// Skills that are always on are paid for in every turn, so they get less room.
-const ALWAYS_CHARS: usize = 800;
+const ALWAYS_CHARS: usize = 1150;
 /// The limits of a skill that is used only when it fits.
 const SKILL_CHARS: usize = 2400;
 /// One edit adds at most this much.
@@ -210,7 +210,7 @@ mod tests {
             assert!(check_file(now.files.len(), file, Some(text), &bloated).is_err(), "{file}");
         }
         let creeping = format!("{}{}", now.files["00-conversation.md"], "- One more thing here.\n".repeat(12));
-        assert!(check_size(7, Some(&now.files["00-conversation.md"]), &creeping).unwrap_err().contains("800"));
+        assert!(check_size(7, Some(&now.files["00-conversation.md"]), &creeping).unwrap_err().contains("1150"));
         assert!(check_size(16, None, "---\nname: a\ndescription: b\n---\nc").is_err());
     }
 

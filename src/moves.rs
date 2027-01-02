@@ -504,10 +504,14 @@ pub(crate) fn keep(id: u64, file: &[u8]) -> Result<Move, Refused> {
     if let Some(d) = elapsed {
         crate::telemetry::record("move_e2e_ms", d.as_secs_f64() * 1000.0);
     }
+    let mut severe_bad_auto = false;
     if let Some(rec) = &made.record {
         if let Some(req_s) = rec.poses.as_ref().and_then(|p| p["duration"].as_f64()).filter(|&d| d > 0.1) {
             crate::telemetry::record("move_stretch_ratio", (made.seconds / req_s).clamp(0.1, 10.0));
         }
+        let slide = rec.score.get("foot_slide_cm").copied().unwrap_or(0.0);
+        let jolt = rec.score.get("jolt").copied().unwrap_or(0.0);
+        severe_bad_auto = made.auto && (slide > 8.0 || jolt > 22.0);
         for (field, metric) in [
             ("hips_usual", "move_hips_usual"),
             ("hands_usual", "move_hands_usual"),
@@ -528,7 +532,38 @@ pub(crate) fn keep(id: u64, file: &[u8]) -> Result<Move, Refused> {
         play(&made.name);
         if let Some(d) = elapsed { in_talk(&made, d); }
     }
+    if severe_bad_auto {
+        let name = made.name.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            evict_auto_move(&name);
+        });
+    }
     Ok(made.listed())
+}
+
+/// Returns `(seconds, foot_slide_cm, jolt, is_auto)` for a saved move.
+pub(crate) fn move_metrics(name: &str) -> Option<(f64, f64, f64, bool)> {
+    let lib = library();
+    let m = lib.moves.iter().find(|m| m.name == name)?;
+    let sc = m.record.as_ref().map(|r| &r.score);
+    let slide = sc.and_then(|s| s.get("foot_slide_cm").copied()).unwrap_or(0.0);
+    let jolt = sc.and_then(|s| s.get("jolt").copied()).unwrap_or(0.0);
+    Some((m.seconds, slide, jolt, m.auto))
+}
+
+/// Deletes an auto-generated cached move if present. Manual named moves are untouched.
+pub(crate) fn evict_auto_move(name: &str) -> bool {
+    let mut lib = library();
+    if !lib.moves.iter().any(|m| m.name == name && m.auto) {
+        return false;
+    }
+    let ok = lib.delete(name, false).is_ok();
+    drop(lib);
+    if ok {
+        tell_stages();
+    }
+    ok
 }
 
 /// Summary of saved custom moves for `/debug/bundle` and actionable diagnostics.
@@ -577,7 +612,7 @@ pub(crate) fn audit_summary() -> Value {
 }
 
 /// Deletes cached `auto: true` moves (`only_bad`: delete only stretched, sliding, jerky, or negative-rated ones).
-pub(crate) fn purge_auto(only_bad: bool) -> usize {
+pub(crate) fn purge_auto(only_bad: bool) -> Vec<String> {
     let victims: Vec<String> = {
         let lib = library();
         lib.moves.iter().filter(|m| {
@@ -589,16 +624,16 @@ pub(crate) fn purge_auto(only_bad: bool) -> usize {
             let slide = sc.and_then(|s| s.get("foot_slide_cm").copied()).unwrap_or(0.0);
             let jolt = sc.and_then(|s| s.get("jolt").copied()).unwrap_or(0.0);
             let bad_react = m.reactions.iter().any(|r| !r.good);
-            sc.is_none_or(|s| s.is_empty()) || bad_react || stretch > 1.4 || slide > 4.0 || jolt > 6.5
+            sc.is_none_or(|s| s.is_empty()) || bad_react || stretch > 1.45 || slide > 6.0 || jolt > 14.0
         }).map(|m| m.name.clone()).collect()
     };
-    let mut removed = 0usize;
+    let mut removed = Vec::new();
     for name in victims {
         if library().delete(&name, false).is_ok() {
-            removed += 1;
+            removed.push(name);
         }
     }
-    if removed > 0 { tell_stages(); }
+    if !removed.is_empty() { tell_stages(); }
     removed
 }
 
@@ -685,6 +720,17 @@ pub(crate) fn wish_from(line: &str) -> bool {
     true
 }
 
+/// True while a custom move is currently synthesizing/building or started on stage within the last 5.5s.
+pub(crate) fn is_busy() -> bool {
+    let lib = library();
+    let job_active = lib.job.as_ref().is_some_and(|j| {
+        matches!(j.step, Step::Waiting | Step::Thinking | Step::Building)
+            && j.since.elapsed() < Duration::from_secs(25)
+    });
+    let clip_playing = lib.shown.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(5500));
+    job_active || clip_playing
+}
+
 /// True when the stage is open, move generation runs on a non-local model, no job is active,
 /// and at least `cooldown` has elapsed since the previous move job started.
 pub(crate) fn can_improvise_now(cooldown: Duration) -> bool {
@@ -735,13 +781,18 @@ pub(crate) fn improvise_background(about: &str) -> bool {
 /// The speaker's model tuned for fast plain-line key poses (no runaway reasoning latency).
 pub fn llm_config(speaker: &LlmConfig) -> LlmConfig {
     let local = crate::llm::is_local_url(&speaker.base_url);
+    let mut extra_body = speaker.extra_body.clone();
+    if !local {
+        extra_body.insert("reasoning".into(), json!({"enabled": false}));
+    }
     LlmConfig {
-        max_tokens: 2400,
+        max_tokens: 1100,
         timeout_s: 45,
         temperature: 0.55,
         reasoning_effort: if local { speaker.reasoning_effort.clone() } else { "off".into() },
         reasoning_budget_tokens: if local { speaker.reasoning_budget_tokens } else { Some(0) },
         slot_id: Some(1),
+        extra_body,
         ..speaker.clone()
     }
 }
@@ -865,7 +916,8 @@ fn is_dance_or_complex_routine(about: &str, seconds: Option<f64>, live: bool) ->
     if seconds.is_some_and(|s| s >= 12.0) { return true; }
     let low = about.to_ascii_lowercase();
     let live_keys = [
-        "dougie", "griddy", "macarena", "twerk", "salsa", "rumba",
+        "dougie", "griddy", "macarena", "twerk", "salsa", "semba", "rumba",
+        "quick-slow", "quick quick", "footwork", "body roll", "sultry", "stripper", "belly",
         "hip hop", "hip-hop", "freestyle", "choreo", "routine",
         "tiktok", "tik tok", "20 second", "full dance",
     ];
@@ -888,13 +940,26 @@ async fn think(llm: &dyn Llm, mut talk: Talk, id: u64, about: &str, seconds: Opt
         ask.push_str(&format!("Current body stance on stage: {stance}. Transition naturally from or adjust against how she is standing right now.\n"));
     }
     if !looped && is_dance_or_complex_routine(about, seconds, live) {
-        let target_hint = seconds.map_or_else(|| "16 to 22 seconds".into(), |s| format!("{s} seconds"));
-        ask.push_str(&format!(
-            "Build a rich, full multi-section choreography ({target_hint}, 16 to 26 poses in time order, easy or quick pace, beats 0.55 to 0.85s apart): \
-            (1) intro groove setting wide or loose stance, (2) main signature motif played out on the left side and then mirrored on the right side with double-bounces and asymmetric arm/hand styling, \
-            (3) mid-routine switch-up (low squat drop, rapid hip pops, knee lift, or full tn 360 spin), and (4) clean attitude finisher pose.\n"
-        ));
-        if about.to_ascii_lowercase().contains("dougie") {
+        let low = about.to_ascii_lowercase();
+        let full_showcase = seconds.is_some_and(|s| s >= 14.0)
+            || ["20 second", "full dance", "full routine"].iter().any(|k| low.contains(k));
+        if live && !full_showcase {
+            let target_hint = seconds.map_or_else(|| "7 to 10 seconds".into(), |s| format!("{s} seconds"));
+            ask.push_str(&format!(
+                "Build a snappy, expressive live dance rep ({target_hint}, 8 to 12 poses in time order, beats 0.45 to 0.70s apart): clear groove, active leg/footwork shifts, asymmetric arms, hip sway, head attitude, and a clean hold.\n"
+            ));
+        } else {
+            let target_hint = seconds.map_or_else(|| "16 to 22 seconds".into(), |s| format!("{s} seconds"));
+            ask.push_str(&format!(
+                "Build a rich, full multi-section choreography ({target_hint}, 16 to 24 poses in time order, easy or quick pace, beats 0.50 to 0.80s apart): \
+                (1) intro groove setting wide or loose stance, (2) main signature motif played out on the left side and then mirrored on the right side with double-bounces and asymmetric arm/hand styling, \
+                (3) mid-routine switch-up (low squat drop, rapid hip pops, knee lift, or full tn 360 spin), and (4) clean attitude finisher pose.\n"
+            ));
+        }
+        ask.push_str(
+            "When the description asks for fast, quick, snapping, salsa, semba, or pumping steps, write quick on the first line and actively step the legs on every beat (alternating rl front ll behind, ll front rl behind, ll side, rl tap, or rl cross) while pairing torso sway (to) opposite hips (hp), asymmetric arm circles (lh/rh chest, out, up, front, waist), and head movement (hd). Never leave feet static in a footwork dance.\n"
+        );
+        if low.contains("dougie") {
             ask.push_str(
                 "For the Dougie specifically: plant wide legs (ll wide rl wide), hit a two-beat double-bounce swagger on the left hip (hp 10 -6 2 to 6 -8 10 then deeper hp 14 -14 4 to 10 -10 14) with alternating chest/out forearm pumps (lh chest rh out), run the signature Dougie slick-back hand pass over the head from front to back (lh head then lh nape with hd 6 -10 10 fc smirk brow), then hit the two-beat double-bounce swagger on the right hip (hp -10 -6 2 to 6 8 -10 then hp -14 -14 4 to 10 10 -14) with rh head then rh nape, add a low hip-pop drop switch-up and tn 360 spin, and land a cocky finisher.\n"
             );

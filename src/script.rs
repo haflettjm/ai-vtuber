@@ -118,7 +118,7 @@ pub fn clean_tags(text: &str) -> (String, Vec<String>) {
             }
         }
     }
-    (collapse_ws(&out), removed)
+    (collapse_ws(&strip_spoken_dashes(&out)), removed)
 }
 
 /// Whether a bracket holds up to four words with a swear word or slang among them.
@@ -159,6 +159,31 @@ fn is_spoken_bracket_word(inner: &str) -> bool {
                 | "dude"
         )
     })
+}
+
+/// Removes em and en dashes from spoken lines while leaving `{...}` cue tags intact.
+fn strip_spoken_dashes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_cue = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => { in_cue = true; out.push(c); }
+            '}' => { in_cue = false; out.push(c); }
+            '\u{2014}' | '\u{2013}' if !in_cue => {
+                while out.ends_with(' ') { out.pop(); }
+                while chars.peek() == Some(&' ') { chars.next(); }
+                if !out.is_empty() && !out.ends_with([',', '.', '!', '?', ':', ';']) {
+                    out.push(',');
+                }
+                if chars.peek().is_some_and(|n| !matches!(n, ',' | '.' | '!' | '?' | ':' | ';')) {
+                    out.push(' ');
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -1050,5 +1075,15 @@ mod tests {
         assert_eq!(parse_turn_deg("back"), Some(180));
         assert_eq!(parse_turn_deg("999"), None);
         assert_eq!(parse_camera_cue("unknown_shot"), None);
+    }
+
+    #[test]
+    fn strip_spoken_dashes_preserves_cues_and_removes_em_en_dashes() {
+        let raw = "{move:fast salsa \u{2014} quick steps} Hold on \u{2014} watch this \u{2013} cleaner footwork!";
+        let cleaned = strip_spoken_dashes(raw);
+        assert!(cleaned.starts_with("{move:fast salsa \u{2014} quick steps}"), "{cleaned}");
+        assert!(!cleaned[cleaned.find('}').unwrap()..].contains('\u{2014}'), "{cleaned}");
+        assert!(!cleaned[cleaned.find('}').unwrap()..].contains('\u{2013}'), "{cleaned}");
+        assert!(cleaned.contains("Hold on, watch this, cleaner footwork!"), "{cleaned}");
     }
 }

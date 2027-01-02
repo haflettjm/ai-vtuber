@@ -923,6 +923,11 @@ impl Brain {
         block
     }
 
+    /// Clears cached Vision move grades for purged/evicted auto moves.
+    pub fn clear_move_grades(&self, names: &[String]) {
+        self.social.remove_move_grades(names);
+    }
+
     /// Loads persisted response-judge lessons from `memory.db` into `SharedContext`.
     async fn load_response_lessons(&self) {
         if let Ok(Some(raw)) = self.mem.get_state("response_lessons").await {
@@ -1558,6 +1563,10 @@ impl Brain {
         }
         if let Err(e) = self.emotes.load(&self.mem, wall()).await { self.error("emotes", &e); }
         self.load_response_lessons().await;
+        let purged = crate::moves::purge_auto(true);
+        if !purged.is_empty() {
+            self.social.remove_move_grades(&purged);
+        }
         self.guard_emotes().await;
         let mut trips = self.kill.trips();
         let gap = Duration::from_millis(self.cfg.turn_gap_ms);
@@ -2114,6 +2123,7 @@ impl Brain {
                         && self.active_turn.lock().unwrap().as_ref().is_some_and(|t| !t.is_cancelled());
                     if unspoken_call_turn && is_backchannel(&text) { continue; }
                     if unspoken_call_turn && is_explicit_stop(&text) {
+                        self.social.stop_work_loop();
                         self.cancel_turn_by("barge_in", Some(&tag), uid);
                         continue;
                     }
@@ -2424,6 +2434,11 @@ impl Brain {
                     if e.data["allowed"] == true {
                         if let Some(key) = crate::emotes::cue_key(&e.data["cmd"]) {
                             self.social.note_shown_action(&key, e.wall);
+                            if e.data["cmd"]["op"].as_str() == Some("gesture") {
+                                if let Some(gn) = e.data["cmd"]["name"].as_str().filter(|s| !s.is_empty()) {
+                                    self.social.note_stage_clip(format!("[stock emote] {gn}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -2440,6 +2455,8 @@ impl Brain {
                         }
                     }
                     if let Some(mv_name) = e.data["name"].as_str().filter(|s| !s.is_empty()) {
+                        let short_about: String = about.chars().take(72).collect();
+                        self.social.note_stage_clip(format!("[custom .vrma] {mv_name} ({short_about})"));
                         self.spawn_move_vision_critique(mv_name.to_string(), about, is_auto);
                     }
                 }
@@ -3240,6 +3257,12 @@ impl Brain {
         // 1. What is this about, and did she have an unfinished line?
         let start = Instant::now();
         let is_addressed_user = matches!(input, Input::User(_) | Input::Late(..));
+        let (is_work_rep, is_physical_work_rep, work_watch_screen) = match &input {
+            Input::Initiative(talk::OwnIdea::WorkRep { kind, watch_screen, .. }) => {
+                (true, kind == "physical_practice", *watch_screen)
+            }
+            _ => (false, false, false),
+        };
         let (query, proactive, pending_resume) = match &input {
             Input::User(t) => {
                 self.last_user_words.store(t.split_whitespace().count(), Ordering::Relaxed);
@@ -3258,6 +3281,7 @@ impl Brain {
             Input::ChimeIn(t) => (t.clone(), false, None),
             Input::Initiative(idea) => (match idea {
                 talk::OwnIdea::Resume(ir) => ir.remainder.clone(),
+                talk::OwnIdea::WorkRep { goal, .. } => goal.clone(),
                 talk::OwnIdea::Intent(what) => what.clone(),
                 talk::OwnIdea::Topic(t) => t.what.clone(),
             }, true, None),
@@ -3307,6 +3331,25 @@ impl Brain {
                 (String::new(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             }
         };
+        if !proactive && is_addressed_user && !young_turn {
+            if crate::social::SharedContext::wants_work_loop_stop(&query)
+                || crate::talk::wants_quiet(&query) == Some(true)
+            {
+                self.social.stop_work_loop();
+            } else if let Some((kind, watch_screen)) =
+                crate::social::SharedContext::detect_work_loop_request(&query, physical_moment)
+            {
+                let low_rep = query.to_ascii_lowercase();
+                let max_reps = if low_rep.contains("two rep") || low_rep.contains("2 rep") {
+                    2
+                } else if low_rep.contains("three rep") || low_rep.contains("3 rep") {
+                    3
+                } else {
+                    4
+                };
+                self.social.start_work_loop(&query, kind, max_reps, watch_screen, wall());
+            }
+        }
         let mut fresh_drip: Option<DripThought> = None;
         let mut board_dirty = false;
         if board.stance_turns_left > 0 && !proactive {
@@ -3374,8 +3417,7 @@ impl Brain {
                     chosen.push((s.name.clone(), s.body.clone() + &crate::moves::suits(&s.moves)));
                 }
             }
-            if !proactive
-                && crate::moves::requests_body_action(&query)
+            if ((!proactive && crate::moves::requests_body_action(&query)) || is_physical_work_rep)
                 && !chosen.iter().any(|(n, _)| n == "avatar-body")
             {
                 if let Some((s, _)) = skills
@@ -3534,7 +3576,10 @@ impl Brain {
         ]
         .iter()
         .any(|p| low_q.contains(p));
-        if pictures.is_empty() && is_addressed_user && (needs_visual_look >= 0.35 || asks_visual) && self.sees().await.is_ok() {
+        if pictures.is_empty()
+            && ((is_addressed_user && (needs_visual_look >= 0.35 || asks_visual)) || (is_work_rep && work_watch_screen))
+            && self.sees().await.is_ok()
+        {
             let asks_about_nova_stage = [
                 "your outfit",
                 "what are you wearing",
@@ -3566,8 +3611,31 @@ impl Brain {
                     pictures.push(frame_url);
                     labels.push(format!("live Mumble call video from {sender}"));
                 }
-                if let Ok(Some(frame_url)) = crate::computer::capture_window_frame(None).await {
+                let wants_motion_burst = (is_work_rep && work_watch_screen)
+                    || [
+                        "watch", "dance", "salsa", "semba", "video", "stream", "moving",
+                        "copy", "footwork", "steps", "side by side", "how she", "how they",
+                    ]
+                    .iter()
+                    .any(|p| low_q.contains(p));
+                let mut desktop_frames = 0usize;
+                if wants_motion_burst {
+                    for i in 0..3 {
+                        if i > 0 {
+                            tokio::time::sleep(Duration::from_millis(320)).await;
+                        }
+                        if let Ok(Some(frame_url)) = crate::computer::capture_window_frame(None).await {
+                            pictures.push(Arc::from(frame_url));
+                            desktop_frames += 1;
+                        }
+                    }
+                } else if let Ok(Some(frame_url)) = crate::computer::capture_window_frame(None).await {
                     pictures.push(Arc::from(frame_url));
+                    desktop_frames = 1;
+                }
+                if desktop_frames > 1 {
+                    labels.push(format!("{desktop_frames} chronological frames (~0.65s live burst) of host desktop screen / reference video"));
+                } else if desktop_frames == 1 {
                     labels.push("host desktop screen (including open apps and call windows)".to_string());
                 }
                 if !labels.is_empty() {
@@ -3623,6 +3691,11 @@ impl Brain {
         }
 
         // 6. Ask the model. With a voice the rest happens in `speak_voiced`.
+        let allow_move_fallback = !young_turn
+            && (is_physical_work_rep
+                || (!proactive
+                    && is_addressed_user
+                    && (physical_moment >= 0.65 || crate::moves::requests_body_action(&query))));
         let before = self.said_before(&query).await;
         let voice_pair = self.voice.clone();
         if let Some((voice, vcfg)) = voice_pair {
@@ -3633,6 +3706,7 @@ impl Brain {
                     msgs,
                     &query,
                     proactive,
+                    allow_move_fallback,
                     board,
                     mood,
                     facts,
@@ -3714,6 +3788,7 @@ impl Brain {
 
         let mut script = script;
         let cues = extract_cues_from_lines(&script.lines);
+        self.ensure_promised_move(&query, &spoken, &script, allow_move_fallback);
         for gate in [&self.input_gate, &self.local_input_gate].into_iter().flatten() {
             gate.unregister_turn(&cancel);
         }
@@ -3728,7 +3803,7 @@ impl Brain {
         self.said(&spoken).await;
         self.finish_turn(proactive, true);
         drop(_one_at_a_time);
-        if !proactive || self.thinks_alone() {
+        if !proactive || self.thinks_alone() || self.social.has_active_work_loop(wall()) {
             self.think_bell.notify_one();
         }
         Ok(())
@@ -3854,6 +3929,7 @@ impl Brain {
         msgs: Vec<Msg>,
         query: &str,
         proactive: bool,
+        allow_move_fallback: bool,
         board: Board,
         mood: Mood,
         facts: Vec<Hit>,
@@ -4159,6 +4235,7 @@ impl Brain {
                 };
                 self.close_speech_session(Some(&outcome.spoken_text), &cancel).await;
                 let final_script = Script { lines, mood: Some(ec.mood) };
+                self.ensure_promised_move(query, &plain_text(&final_script), &final_script, allow_move_fallback);
                 return self.finalize_voiced_turn(&final_script, &outcome, proactive, turn_id, None, &cancel).await;
             }
 
@@ -4233,6 +4310,7 @@ impl Brain {
                 return Ok(());
             }
             let cues = extract_cues_from_lines(&script.lines);
+            self.ensure_promised_move(query, &plain_text(&script), &script, allow_move_fallback);
             let playback = self.perform(&mut script, meta.speaker.trusted).await;
             self.publish_reply(turn_id, &plain_text(&script), &script, &cues, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
             let outcome = self.speak_with_voice(voice.as_ref(), &playback, &mood, &cancel, false, false).await?;
@@ -4336,11 +4414,37 @@ impl Brain {
             return Ok(());
         }
         let cues = extract_cues_from_lines(&script.lines);
+        self.ensure_promised_move(query, &plain_text(&script), &script, allow_move_fallback);
         let playback = self.perform(&mut script, meta.speaker.trusted).await;
         self.publish_reply(turn_id, &plain_text(&script), &script, &cues, proactive, &board, &mood, &validation, &facts, &past, &chosen, &skill_candidates, embed_ms, retrieve_ms, llm_s, tokens, start);
         self.audit_mark_dispatched(audit_key.as_deref()).await;
         let outcome = self.speak_with_voice(voice.as_ref(), &playback, &mood, &cancel, false, false).await?;
         self.finalize_voiced_turn(&script, &outcome, proactive, turn_id, audit_key.as_deref(), &cancel).await
+    }
+
+    /// Triggers background custom move synthesis when a physical or practice reply promised
+    /// movement without emitting a `{move:...}`, `{emote:...}`, or `{gesture:...}` cue.
+    fn ensure_promised_move(&self, query: &str, spoken: &str, script: &Script, allow: bool) {
+        if !allow {
+            return;
+        }
+        let has_cue = script
+            .lines
+            .iter()
+            .any(|l| l.text.contains("{move:") || l.text.contains("{emote:") || l.text.contains("{gesture:"));
+        if has_cue {
+            return;
+        }
+        let low_sp = spoken.to_ascii_lowercase();
+        let promised = [
+            "watch", "rolling", "repping", "running it", "cranking", "here goes",
+            "feet", "hips", "rep ", "salsa", "step",
+        ]
+        .iter()
+        .any(|w| low_sp.contains(w));
+        if promised {
+            let _ = crate::moves::improvise_background(&format!("{query}, {spoken}"));
+        }
     }
 
     /// The end of a spoken turn: keeps an unfinished line for later, stores what was heard, and
@@ -4391,7 +4495,7 @@ impl Brain {
 
         self.said(delivered).await;
         self.finish_turn(proactive, !outcome.interrupted || outcome.muted);
-        if !proactive || self.thinks_alone() {
+        if !proactive || self.thinks_alone() || self.social.has_active_work_loop(wall()) {
             self.think_bell.notify_one();
         }
         Ok(())
@@ -4880,7 +4984,7 @@ fn has_hard_topic_stop(text: &str) -> bool {
 /// How long it must be quiet before she speaks up, in seconds. Shorter for something that cannot
 /// wait and in a quick exchange, longer when they say little or she is tired.
 fn dynamic_wait_s(idle_s: f64, urgency: &str, fast_cadence: bool, last_words: usize, energy: f32) -> f64 {
-    let base = if urgency == "soon" { idle_s * 0.65 } else { idle_s };
+    let base = if urgency == "soon" { (idle_s * 0.35).clamp(5.5, 10.0) } else { idle_s };
     if urgency == "soon" && fast_cadence && energy >= 0.50 {
         base * 0.80
     } else if (last_words > 0 && last_words <= 2) || energy < 0.35 {
@@ -5263,6 +5367,7 @@ fn speaker_static_system(persona: &str) -> String {
          MOOD: <emotion> | <valence_delta> | <energy_delta> | <1-word mood>\n\
          <what she says out loud, and nothing else: no markdown, no emoji>\n\
          - Do not open by repeating their words back.\n\
+         - Never use em dashes; use commas or periods for spoken pauses.\n\
          - Vocal tags go right before the words they colour: {audio_tags}. Most replies need none, never more than 1, and she rarely laughs. Never put spoken words or swear words in brackets: write plain `fuck`, never `[fuck]`.\n\
          - Body cues go just before the words they go with and must match the literal meaning of what you say. For ordinary talk use natural subtle cues ({{emote:nod}}, {{emote:shrug}}, {{emote:think}}, {{emote:point}}, {{emote:present}}, {{emote:narrate}}, {{emote:encourage}}, {{emote:wave}}, {{emote:shake}}) or no extra emote at all. Save big situational emotes ({{emote:heart}}, {{emote:shh}}, {{emote:dimple}}, {{emote:cat_paws}}, {{emote:puppy_paws}}, {{emote:cute_fists}}, {{emote:model_pose}}, {{emote:showcase}}, {{emote:pout}}, {{emote:impatient}}, {{emote:tantrum}}, {{emote:check_time}}, {{emote:cheer}}, {{emote:victory}}, {{emote:jump}}, {{emote:dance}}, {{emote:rumba}}, {{emote:belly_dance}}) for moments that genuinely call for flirting, secrets, showing off your outfit, celebrating, sulking, or dancing. You can chain 2-step combos with `+` when it fits. Full palette: {{emote:shh}}, {{emote:dimple}}, {{emote:heart}}, {{emote:cat_paws}}, {{emote:puppy_paws}}, {{emote:cute_fists}}, {{emote:model_pose}}, {{emote:showcase}}, {{emote:pout}}, {{emote:impatient}}, {{emote:tantrum}}, {{emote:check_time}}, {{emote:fidget}}, {{emote:look_around}}, {{emote:frame}}, {{emote:encourage}}, {{emote:narrate}}, {{emote:present}}, {{emote:wave}}, {{emote:big_wave}}, {{emote:bow}}, {{emote:salute}}, {{emote:cheer}}, {{emote:victory}}, {{emote:jump}}, {{emote:dance}}, {{emote:rumba}}, {{emote:belly_dance}}, {{emote:stretch}}, {{emote:slump}}, {{emote:point}}, {{emote:shrug}}, {{emote:think}}, {{emote:nod}}, {{emote:shake}}, {{emote:scoff}}, {{emote:gasp}}, {{look:away}}, {{look:camera}}. {{face:<emotion>}} changes her face mid-reply.\n\
          - <emotion> is what shows on her face. Calm and teasing are her usual ones; the rest need a reason.\n\
@@ -5359,7 +5464,7 @@ A joke that was made is over: never note it down to use again, and keep no debts
 She has a live 3D body: when asked to emote or move, tell the speaker to do it at once. \
 Let her be flirty and absurd, and let her go soft and devoted when the moment asks for it. Flirting, innuendo and dirty jokes are natural with adults who enjoy them. If someone may be under 18, or does not like it, tell the speaker to stop the flirting and dirty jokes with them. If someone is hurting, say so and tell the speaker to drop the act.\n\
 - queue: up to 3 real things to come back to, or none `[{\"what\":\"...\",\"urgency\":\"soon|lull|weave\"}]`. Something someone told her beats a joke. Drop what is stale (\
-\"soon\" for quick follow-ups, \"lull\" for quiet moments, \"weave\" to work into the next normal reply). When hanging out 1-on-1 or in a chill call with the owner or a friend and remembered facts about them are thin, queue a genuine personal curiosity hook about their tastes, projects, games, or life.\n\
+\"soon\" for quick follow-ups, \"lull\" for quiet moments, \"weave\" to work into the next normal reply). When the user tells her to keep going, keep practicing, or keep dancing while a video plays, queue an `urgency: \"soon\"` item telling the speaker to emit the next improved `{move:...}` rep applying her latest move self-review. When hanging out 1-on-1 or in a chill call with the owner or a friend and remembered facts about them are thin, queue a genuine personal curiosity hook about their tastes, projects, games, or life.\n\
 - bring_up: up to 2 things she honestly wonders about.\n\
 - opinions: when she took a side, `[{\"topic\":\"\",\"stance\":\"\",\"valence\":0,\"confidence\":0.8,\"reason\":\"\"}]`. She keeps a side until a good argument wins her over; then write the new one and what changed her mind. \
 Never about a private person. Usually [].\n\

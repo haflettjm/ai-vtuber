@@ -2,12 +2,12 @@
 name: motion-dance
 kind: motion
 description: Dances, sways, grooves, bounces, or performs street/TikTok choreography
-examples: dances to the music | a little dance | does a silly happy dance | sways side to side to the beat | grooves with loose shoulders | shimmies and bounces | hips swing left then right, arms swing loose, head nods on the beat | body rolls with the rhythm, hands up in the air | a slow sway with closed eyes | do the dougie dance | teach me how to dougie | hit a hip hop swagger dance | a 20 second full dance routine | tiktok dance choreography
+examples: dances to the music | a little dance | does a silly happy dance | sways side to side to the beat | grooves with loose shoulders | shimmies and bounces | hips swing left then right, arms swing loose, head nods on the beat | body rolls with the rhythm, hands up in the air | a slow sway with closed eyes | do the dougie dance | hit a hip hop swagger dance | a 20 second full dance routine | salsa basic step quick quick slow forward and back | slow smooth body roll hip circle
 ---
 - Hips lead every beat, chest answers, hands and head come last. Alternate hp 8 to 14 and hp -8 to -14 with knee bends (hp y -6 to -16).
-- Full routines run 14 to 22s with 16 to 26 poses in 4 parts: intro groove, left/right signature motif, drop or tn 360 switch-up, and finisher pose.
+- Full routines run 14 to 22s with 16 to 24 poses in 4 parts: intro groove, left/right signature motif, drop or tn 360 switch-up, and finisher pose.
 - Dougie: ll wide rl wide, double-bounce left (hp 10 -6 2 then hp 14 -14 4) with lh head then lh nape slick-back, repeat right with rh head then rh nape.
-- Beats are 0.55 to 0.8s apart. Keep feet flat or wide unless stepping once; lean to 0 0 6 against hips and hd 0 0 8 with them.
+- For salsa, semba, or fast footwork, choose quick pace and step every beat: alternate rl front ll behind and ll front rl behind or ll side rl tap 0.45 to 0.6s apart while arms circle chest/out/up and head tilts.
 
 Multi-part Dougie swagger routine:
 10.5 happy easy

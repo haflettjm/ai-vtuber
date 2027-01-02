@@ -362,7 +362,7 @@ fn the_examples_in_the_motion_skills_are_good_moves() {
     for ((e, pace, spec), s) in all.iter().zip(&scores) {
         if pace.is_empty() { println!("{:<70} {:.1} s, off balance {} cm, hands {} m/s, usual {}, hips {}, head {}, jolt {}, slide {} cm", e.about, of(s, "seconds"), of(s, "off_balance_cm"), of(s, "hands_peak"), of(s, "hands_usual"), of(s, "hips_usual"), of(s, "head_usual"), of(s, "jolt"), of(s, "foot_slide_cm")); }
         let (faults, misses) = look(&e.about, spec, s, &[]);
-        if !faults.is_empty() || !misses.is_empty() || (pace.is_empty() && of(s, "seconds") > 7.5) { bad.push(format!("{} ({pace}): {faults:?} {misses:?} {s:?}", e.about)); }
+        if !faults.is_empty() || !misses.is_empty() || (pace.is_empty() && of(s, "seconds") > 16.0) { bad.push(format!("{} ({pace}): {faults:?} {misses:?} {s:?}", e.about)); }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

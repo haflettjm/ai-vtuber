@@ -179,13 +179,16 @@ struct PurgeBody {
     only_bad: bool,
 }
 
-async fn purge_auto_moves(headers: HeaderMap, body: Option<Json<PurgeBody>>) -> Response {
+async fn purge_auto_moves(State(s): State<AppState>, headers: HeaderMap, body: Option<Json<PurgeBody>>) -> Response {
     if let Err(r) = require_vtuber(&headers) {
         return r;
     }
     let only_bad = body.is_some_and(|b| b.only_bad);
     let removed = crate::moves::purge_auto(only_bad);
-    Json(json!({ "ok": true, "removed": removed, "only_bad": only_bad })).into_response()
+    if let Some(b) = &s.brain {
+        b.clear_move_grades(&removed);
+    }
+    Json(json!({ "ok": true, "removed": removed.len(), "names": removed, "only_bad": only_bad })).into_response()
 }
 
 async fn clear_skill_overrides(headers: HeaderMap) -> Response {

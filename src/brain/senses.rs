@@ -183,7 +183,12 @@ impl Brain {
     /// Asks the dedicated vision model for a short factual description of attached pictures.
     pub(super) async fn describe_pictures(&self, query: &str, pictures: &[Arc<str>], source_label: &str, persist_rag: bool) -> Option<String> {
         let vision = self.vision.as_ref()?;
-        let temporal = if pictures.len() > 1 {
+        let temporal = if pictures.len() > 1 && source_label.to_ascii_lowercase().contains("desktop") {
+            format!(
+                " These {} chronological frames are a live motion burst of the desktop screen / reference video. Describe leg and footwork speed, step direction (forward-back vs side-to-side), hip motion, arm circles, and overall tempo in 2 concise sentences.",
+                pictures.len()
+            )
+        } else if pictures.len() > 1 {
             format!(
                 " These {} chronological frames come from a live 10 FPS video stream over the last ~1.5 seconds. Describe both what is visible and the live motion/expression changes across the frames in 2 concise sentences.",
                 pictures.len()
@@ -264,6 +269,8 @@ impl Brain {
             }
             let prompt = format!(
                 "Grade this 3D avatar animation named \"{move_name}\" (intent: \"{about}\") across these {} chronological frames. \
+                 Evaluate legs/footwork, hips, arms, fluidity/speed, and whether limbs clip through the body. \
+                 Set clipping=true ONLY for severe arm or leg intersection through the torso or head, NOT normal hair or horn overlap or background color changes. \
                  Return ONLY JSON: {{\"score\": 1-5, \"readable\": true/false, \"clipping\": true/false, \"note\": \"short phrase\"}}",
                 frames.len()
             );
@@ -285,19 +292,34 @@ impl Brain {
                 }
                 Err(_) => None,
             };
+            let metrics = crate::moves::move_metrics(&move_name);
+            let (secs, slide, jolt) = metrics.map(|(s, sl, j, _)| (s, sl, j)).unwrap_or((0.0, 0.0, 0.0));
             if let Some(ref g) = parsed {
-                if g.score >= 4 && !g.clipping && !brain.young.here(wall()) {
+                let review = format!(
+                    "Move {move_name} ({secs:.1}s, slide {slide:.1}cm, jolt {jolt:.1}): vision {}/5 ({})",
+                    g.score, g.note
+                );
+                brain.social.set_last_move_review(review);
+                if g.score >= 4 && !g.clipping && slide <= 6.0 && !brain.young.here(wall()) {
                     let _ = brain.ingest_rag(crate::memory::RagDocInput {
                         doc_key: format!("signature_move:{move_name}"),
                         source: "visual_memory".into(),
                         title: format!("Signature move: {move_name}"),
-                        text: format!("Move {move_name} ({about}) graded {}/5 by vision: {}", g.score, g.note),
+                        text: format!("Move {move_name} ({about}) graded {}/5 by vision ({secs:.1}s, slide {slide:.1}cm): {}", g.score, g.note),
                         keywords: format!("move animation signature {move_name} {about}"),
                         meta_json: "{\"visibility\":\"public\"}".into(),
                         importance: 7,
                         append: false,
                     }).await;
                 }
+                if is_auto && (g.score <= 2 || g.clipping || slide > 6.0) {
+                    crate::moves::evict_auto_move(&move_name);
+                    brain.social.remove_move_grades(std::slice::from_ref(&move_name));
+                    return;
+                }
+            } else if is_auto && slide > 6.0 {
+                crate::moves::evict_auto_move(&move_name);
+                return;
             }
             brain.social.finish_move_grade(&move_name, parsed);
         });

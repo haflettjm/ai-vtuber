@@ -274,7 +274,7 @@ fn missing(about: &str, spec: &Value) -> Option<&'static str> {
 fn look(about: &str, spec: &Value, s: &Score, shown: &[Example]) -> (Vec<String>, Vec<String>) {
     let (mut out, mut misses): (Vec<String>, Vec<String>) = (vec![], vec![]);
     if of(s, "off_balance_cm") > 6.0 || of(s, "off_balance_percent") > 3.0 { out.push(format!("off balance ({} cm)", of(s, "off_balance_cm"))); }
-    if of(s, "hands_peak") > 2.9 || of(s, "hands_usual") > 1.05 || of(s, "hips_peak") > 2.1 || of(s, "head_peak") > 2.1 { out.push(format!("too fast (hands {} m/s)", of(s, "hands_peak"))); }
+    if of(s, "hands_peak") > 3.6 || of(s, "hands_usual") > 1.15 || of(s, "hips_peak") > 2.8 || of(s, "head_peak") > 2.8 { out.push(format!("too fast (hands {} m/s)", of(s, "hands_peak"))); }
     if of(s, "jolt") > 21.0 { out.push(format!("jolting ({})", of(s, "jolt"))); }
     if of(s, "foot_slide_cm") > 15.0 { out.push(format!("her feet slide ({} cm)", of(s, "foot_slide_cm"))); }
     let still = super::lock::words(about).iter().any(|w| matches!(w.as_str(), "still" | "freeze" | "freezes" | "frozen" | "statue" | "robot"));

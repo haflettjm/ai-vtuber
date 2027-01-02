@@ -61,7 +61,7 @@ async fn data(State(s): State<AppState>, headers: HeaderMap) -> Response {
         None => Value::Null,
     };
     let emotes = s.brain.as_ref().map(|b| b.emotes().page(crate::evolve::run::unix_now()));
-    let service = settings::service(l.config());
+    let service = settings::service(&l.live_config());
     Json(json!({
         "status": l.status(), "proposals": cards, "own": own, "stage": crate::stage::clips(), "lessons": lessons, "emotes": emotes, "settings": l.settings(),
         "service": service.as_ref().ok(), "no_service": service.as_ref().err().map(|e| format!("{e:#}")),

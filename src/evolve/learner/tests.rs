@@ -82,6 +82,13 @@ impl Room {
         while self.phase() != phase { assert!(t.elapsed() < Duration::from_secs(20), "never {phase}: {}", self.learner.status()); tokio::time::sleep(Duration::from_millis(10)).await; }
         t.elapsed()
     }
+    async fn wait_runs(&self, want: usize) {
+        let t = Instant::now();
+        while self.runs() < want || self.phase() != "resting" {
+            assert!(t.elapsed() < Duration::from_secs(20), "never finished run {want}: {}", self.learner.status());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     fn last(&self) -> LastRun { serde_json::from_value(self.learner.status()["last"].clone()).unwrap() }
     fn hear(&self, kind: &str) { self.bus.publish(Event::new(kind, json!({"text": "hey"}))); }
     fn runs(&self) -> usize { self.made.load(Ordering::SeqCst) }
@@ -135,8 +142,7 @@ async fn talk_pauses_learn_now_and_stop_ends_it_within_a_second() {
 async fn by_herself_once_in_a_while_and_only_for_new_friction() {
     let (s, h) = works();
     let mut r = room(on(true), s.clone(), h.clone());
-    r.until("running").await;
-    r.until("resting").await;
+    r.wait_runs(1).await;
     assert_eq!((r.last().how, r.last().idle, r.last().staged), (End::Done, true, 1));
     // New friction, but the last run was just now.
     std::fs::write(r.tmp.path().join("runs/later.jsonl"), invented_log(9000.0, "that was way too long")).unwrap();
@@ -146,8 +152,7 @@ async fn by_herself_once_in_a_while_and_only_for_new_friction() {
     // Six hours later, once with new friction and once without.
     let hours_pass = |r: &Room| { let mut b = r.learner.book.lock().unwrap(); b.idle_runs.iter_mut().for_each(|x| x.0 -= 7.0 * 3600.0); };
     hours_pass(&r);
-    r.until("running").await;
-    r.until("resting").await;
+    r.wait_runs(2).await;
     assert_eq!(r.runs(), 2);
     hours_pass(&r);
     r.hear(TYPED_TEXT);
@@ -174,13 +179,29 @@ async fn by_herself_she_never_runs_in_a_call_while_busy_or_near_someone_young() 
         flag.store(false, Ordering::SeqCst);
         r.until("running").await;
         // And it ends at once when that changes, or when someone speaks.
-        if which == 2 { r.hear(VOICE_START) } else { flag.store(true, Ordering::SeqCst) }
+        if which == 2 { r.hear(PARTIAL_TEXT) } else { flag.store(true, Ordering::SeqCst) }
         assert!(r.until("resting").await < Duration::from_secs(1));
         assert_eq!(r.last().how, End::Talk);
+        assert!(r.learner.book.lock().unwrap().idle_runs.is_empty(), "0-call aborted idle run is not logged");
         flag.store(false, Ordering::SeqCst);
         tokio::time::sleep(A_WHILE).await;
-        assert_eq!(r.runs(), 1, "it does not begin again for six hours");
+        assert_eq!(r.runs(), 1, "it does not begin again until someone talks and it settles");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_start_discard_does_not_abort_idle_and_zero_token_runs_do_not_lock_out() {
+    let r = room(on(true), Arc::new(Never), Arc::new(Never));
+    r.until("running").await;
+    r.hear(VOICE_START);
+    r.hear(VOICE_DISCARD);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(r.phase(), "running", "raw mic pop must not abort active idle run");
+    r.learner.stop();
+    r.until("resting").await;
+    r.learner.book.lock().unwrap().idle_runs = vec![(unix_now() - 10.0, 0)];
+    r.learner.quiet.lock().unwrap().searched = false;
+    assert!(r.learner.is_due(), "0-token past idle run must not lock out idle learning");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -211,8 +232,7 @@ impl Llm for Hungry {
 async fn the_daily_limit_ends_a_run_of_her_own_but_not_yours() {
     let (s, h) = works();
     let r = room(on(true), Arc::new(Hungry(s)), h);
-    r.until("running").await;
-    r.until("resting").await;
+    r.wait_runs(1).await;
     let last = r.last();
     assert!(last.how == End::Limit && last.staged == 0 && last.spent.tokens() < 2 * r.cfg.evolve.idle_daily_tokens, "{last:?}");
     r.learner.start().unwrap();

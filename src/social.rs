@@ -259,6 +259,8 @@ struct VisualWorkingState {
     last_rag_wall: f64,
     move_grades: BTreeMap<String, MoveGrade>,
     grading_in_flight: BTreeSet<String>,
+    recent_stage_clips: VecDeque<String>,
+    last_move_review: Option<String>,
 }
 
 impl VisualWorkingState {
@@ -399,6 +401,20 @@ impl CuriosityQueue {
     }
 }
 
+/// Bounded autonomous practice or agent work loop triggered when the user asks Nova
+/// to keep practicing, keep trying, or work on something over multiple iterations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveWorkLoop {
+    pub goal: String,
+    pub kind: String,
+    pub reps_done: u8,
+    pub max_reps: u8,
+    pub watch_screen: bool,
+    pub started_wall: f64,
+    pub next_due_wall: f64,
+    pub awaiting_review: bool,
+}
+
 #[derive(Debug, Default)]
 struct SocialState {
     temperament: SessionTemperament,
@@ -406,6 +422,7 @@ struct SocialState {
     visual: VisualWorkingState,
     capabilities: CapabilityLedger,
     curiosity: CuriosityQueue,
+    work_loop: Option<ActiveWorkLoop>,
     last_subtext: Option<(String, f64)>,
     last_relative_tone: Option<String>,
     last_shown_actions: Vec<(String, f64)>,
@@ -603,6 +620,165 @@ impl SharedContext {
         self.inner.lock().unwrap().visual.all_flagged_moves()
     }
 
+    pub fn note_stage_clip(&self, label: String) {
+        let clean = label.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let mut s = self.inner.lock().unwrap();
+        if s.visual.recent_stage_clips.back().is_some_and(|l| l == &clean) {
+            return;
+        }
+        if s.visual.recent_stage_clips.len() >= 4 {
+            s.visual.recent_stage_clips.pop_front();
+        }
+        s.visual.recent_stage_clips.push_back(clean);
+    }
+
+    pub fn set_last_move_review(&self, review: String) {
+        let clean = review.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let mut s = self.inner.lock().unwrap();
+        s.visual.last_move_review = Some(clean);
+        if let Some(w) = s.work_loop.as_mut() {
+            if w.reps_done < w.max_reps {
+                w.awaiting_review = false;
+                w.next_due_wall = w.next_due_wall.min(now + 3.2).max(now + 2.0);
+            }
+        }
+    }
+
+    /// Detects whether an adult user utterance asks Nova to keep practicing or working autonomously.
+    /// Returns `(kind, watch_screen)` where `kind` is `"physical_practice"` or `"agent_work"`.
+    pub fn detect_work_loop_request(text: &str, physical_moment: f64) -> Option<(&'static str, bool)> {
+        if Self::wants_work_loop_stop(text) {
+            return None;
+        }
+        let low = text.to_ascii_lowercase();
+        if low.split_whitespace().count() < 3 {
+            return None;
+        }
+        let trigger = [
+            "keep going", "keep practicing", "keep trying", "keep dancing", "keep working",
+            "keep repping", "on your own", "for a few reps", "two reps", "2 reps",
+            "three reps", "3 reps", "practice while", "work on", "figure it out",
+            "see what you can do to improve", "try again and improve", "practice your",
+            "teach you to",
+        ]
+        .iter()
+        .any(|p| low.contains(p));
+        if !trigger {
+            return None;
+        }
+        let physical = physical_moment >= 0.45
+            || crate::moves::requests_body_action(text)
+            || [
+                "salsa", "semba", "dance", "move", "step", "footwork", "hips", "legs",
+                "arms", "body", "pose", "rep",
+            ]
+            .iter()
+            .any(|p| low.contains(p));
+        let kind = if physical {
+            "physical_practice"
+        } else if [
+            "keep working on", "work on this", "keep researching", "keep digging",
+            "figure this out on your own", "figure it out",
+        ]
+        .iter()
+        .any(|p| low.contains(p))
+        {
+            "agent_work"
+        } else {
+            return None;
+        };
+        let watch_screen = [
+            "video", "screen", "watch", "playing", "copy", "side by side",
+            "reference", "salsa", "semba",
+        ]
+        .iter()
+        .any(|p| low.contains(p));
+        Some((kind, watch_screen))
+    }
+
+    pub fn wants_work_loop_stop(text: &str) -> bool {
+        let low = text.to_ascii_lowercase();
+        [
+            "stop", "pause", "hold on", "that's enough", "thats enough", "good enough",
+            "take a break", "freeze", "never mind", "nevermind", "quit practicing", "chill",
+        ]
+        .iter()
+        .any(|p| low.contains(p))
+    }
+
+    pub fn start_work_loop(&self, goal: &str, kind: &str, max_reps: u8, watch_screen: bool, now: f64) {
+        let capped = max_reps.clamp(2, 6);
+        let delay = if kind == "physical_practice" { 8.5 } else { 6.5 };
+        self.inner.lock().unwrap().work_loop = Some(ActiveWorkLoop {
+            goal: goal.split_whitespace().collect::<Vec<_>>().join(" "),
+            kind: kind.to_string(),
+            reps_done: 0,
+            max_reps: capped,
+            watch_screen,
+            started_wall: now,
+            next_due_wall: now + delay,
+            awaiting_review: kind == "physical_practice",
+        });
+    }
+
+    pub fn stop_work_loop(&self) {
+        self.inner.lock().unwrap().work_loop = None;
+    }
+
+    pub fn has_active_work_loop(&self, now: f64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .work_loop
+            .as_ref()
+            .is_some_and(|w| w.reps_done < w.max_reps && now - w.started_wall <= 210.0)
+    }
+
+    pub fn pop_due_work_rep(&self, now: f64) -> Option<(u8, u8, String, String, Option<String>, bool)> {
+        let mut s = self.inner.lock().unwrap();
+        let expired = s
+            .work_loop
+            .as_ref()
+            .is_some_and(|w| now - w.started_wall > 210.0 || w.reps_done >= w.max_reps);
+        if expired {
+            s.work_loop = None;
+            return None;
+        }
+        let review = s.visual.last_move_review.clone();
+        let w = s.work_loop.as_mut()?;
+        if now < w.next_due_wall {
+            return None;
+        }
+        w.reps_done += 1;
+        let rep = w.reps_done;
+        let max_reps = w.max_reps;
+        let kind = w.kind.clone();
+        let goal = w.goal.clone();
+        let watch_screen = w.watch_screen;
+        w.awaiting_review = kind == "physical_practice";
+        w.next_due_wall = now + 10.5;
+        Some((rep, max_reps, kind, goal, review, watch_screen))
+    }
+
+    pub fn remove_move_grades(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let mut s = self.inner.lock().unwrap();
+        for name in names {
+            s.visual.move_grades.remove(name.trim());
+        }
+    }
+
     pub fn record_capability(&self, name: &str, ok: bool, err: &str, now: f64) {
         self.inner.lock().unwrap().capabilities.record(name, ok, err, now);
     }
@@ -667,6 +843,13 @@ impl SharedContext {
         let flagged = s.visual.flagged_auto_moves();
         if !flagged.is_empty() {
             lines.push(format!("- Skip these flagged auto moves: {}", flagged.join(", ")));
+        }
+        if !s.visual.recent_stage_clips.is_empty() {
+            let clips: Vec<String> = s.visual.recent_stage_clips.iter().cloned().collect();
+            lines.push(format!("- Ground-truth recent stage clips (be honest about stock emote vs custom .vrma): {}", clips.join(" | ")));
+        }
+        if let Some(rev) = &s.visual.last_move_review {
+            lines.push(format!("- Latest move self-review (vision + bone telemetry): {rev}"));
         }
         let mut landed: Vec<String> = Vec::new();
         let mut missed: Vec<String> = Vec::new();
@@ -737,6 +920,8 @@ impl SharedContext {
                 "signature_moves": s.visual.signature_moves(),
                 "flagged_auto_moves": s.visual.flagged_auto_moves(),
                 "move_grades": s.visual.move_grades,
+                "recent_stage_clips": s.visual.recent_stage_clips,
+                "last_move_review": s.visual.last_move_review,
             },
             "capabilities": s.capabilities.entries,
             "curiosity": {
@@ -751,6 +936,7 @@ impl SharedContext {
                 "rant_momentum": (rant_momentum * 100.0).round() / 100.0,
                 "recent": recent_lessons,
             },
+            "work_loop": s.work_loop,
         })
     }
 }
@@ -820,5 +1006,34 @@ mod tests {
         assert!(ctx.enqueue_curiosity("elden ring nightreign boss list", 0.85, false, false));
         assert!(ctx.pop_due_curiosity(1200.0, 120.0, false).is_none());
         assert_eq!(ctx.pop_due_curiosity(1700.0, 120.0, false).as_deref(), Some("elden ring nightreign boss list"));
+    }
+
+    #[test]
+    fn work_loop_iterates_on_review_and_stops_cleanly() {
+        let ctx = SharedContext::new();
+        assert_eq!(
+            SharedContext::detect_work_loop_request(
+                "Practice your salsa basic step forward and back, keep going for two reps",
+                0.7,
+            ),
+            Some(("physical_practice", true))
+        );
+        assert_eq!(
+            SharedContext::detect_work_loop_request("stop practicing for now", 0.9),
+            None
+        );
+        ctx.start_work_loop("fast salsa basic step", "physical_practice", 2, true, 1000.0);
+        assert!(ctx.has_active_work_loop(1001.0));
+        assert!(ctx.pop_due_work_rep(1005.0).is_none());
+        let rep1 = ctx.pop_due_work_rep(1009.0).expect("rep 1 should fire after fallback wait");
+        assert_eq!((rep1.0, rep1.1, rep1.2.as_str(), rep1.5), (1, 2, "physical_practice", true));
+        assert!(ctx.pop_due_work_rep(1012.0).is_none());
+        let rep2 = ctx.pop_due_work_rep(1020.0).expect("rep 2 should fire after next wait");
+        assert_eq!((rep2.0, rep2.1), (2, 2));
+        assert!(!ctx.has_active_work_loop(1021.0));
+        assert!(ctx.pop_due_work_rep(1035.0).is_none());
+        ctx.start_work_loop("keep going on salsa", "physical_practice", 3, false, 1100.0);
+        ctx.stop_work_loop();
+        assert!(!ctx.has_active_work_loop(1101.0));
     }
 }

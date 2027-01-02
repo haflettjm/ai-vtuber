@@ -120,7 +120,7 @@ function drawRun() {
     box.replaceChildren(head, explain, shown.line, row(shown.counted, gap(), stop));
   } else if (s.phase === 'waiting') {
     const stop = el('button', { textContent: 'Cancel check', className: 'quiet act', onclick: () => change('/learning/stop', {}, 'Cancelled.') });
-    box.replaceChildren(head, explain, p('Paused while you are talking (resumes after 1 quiet minute).', 'quiet'), row(gap(), stop));
+    box.replaceChildren(head, explain, p(s.line || 'Waiting for current talk to settle...', 'quiet'), row(gap(), stop));
   } else {
     const action = s.on
       ? el('button', { textContent: 'Run check now', className: 'quiet act', onclick: () => change('/learning/run', {}, 'Checking her past talks now.') })
@@ -129,6 +129,7 @@ function drawRun() {
       head,
       explain,
       s.warning ? p(s.warning, 'worse') : '',
+      s.idle_note ? p(s.idle_note, 'quiet') : '',
       p(s.last ? lastRun(s.last) : (s.on ? 'Ready. Checks automatically during quiet breaks.' : 'Turn the toggle on to resume automatic learning.'), 'quiet'),
       s.last?.notes.length ? fold('notes', 'What came of the last check', el('ul', {}, ...s.last.notes.map((n) => el('li', { textContent: n })))) : '',
       action ? row(gap(), action) : '',

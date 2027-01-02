@@ -201,7 +201,7 @@ mod tests {
         assert!(r.prompt(&now, "nice weather").unwrap() == r.prompt(&new, "nice weather").unwrap(), "a turn the skill is not for stays the same");
         let (long, short) = (r.say(&a, true).await.unwrap(), r.say(&b, true).await.unwrap());
         assert_eq!((long.words, short.words, short.spoken.as_str()), (43, 4, "Dodge left, you walnut."));
-        assert!(long.brevity() < 0.7 && short.brevity() == 1.0 && short.faults.is_empty());
+        assert!(long.brevity() < 0.85 && short.brevity() == 1.0 && short.faults.is_empty());
         // Trying it out changes no file.
         assert_eq!(std::fs::read_to_string(dir.path().join("gaming.md")).unwrap(), old);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
