@@ -97,6 +97,9 @@ fieldset{border:0;padding:0;margin:0}
 .voice label{flex:1;display:flex;align-items:center;gap:9px;cursor:pointer;min-height:32px;font-size:14px}
 .voice button{min-height:32px;padding:0 10px;min-width:76px;font-size:12.5px}
 .voice small{display:block;color:var(--mute);font-size:12px}
+.brain-thinking{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px}
+.brain-thinking span{font-size:12px;color:var(--mute)}
+.brain-thinking select{width:auto;min-width:118px;min-height:30px;padding:0 10px;font-size:12.5px}
 .mutes{display:grid;grid-template-columns:1fr auto auto;gap:9px 16px;align-items:center;font-size:13px;margin-top:10px}
 .mutes>:not(:nth-child(3n+1)){justify-self:center}
 .mutes b{font-size:12px;color:var(--mute);font-weight:600}
@@ -1357,14 +1360,27 @@ async function useVoice(p){
 }
 loadVoices();
 
-// ---- Brain (separate Speaker, Thinker, and Vision selectors) ----
+// ---- Brain (separate Speaker, Thinker, and Vision selectors with per-model thinking effort) ----
 let brainRoles={speaker:null,thinker:null,vision:null};
+let brainEfforts={speaker:'off',thinker:'medium',vision:'off'};
 let brainChoices=[];
+const EFFORT_LABELS={off:'Off (instant)',low:'Low',medium:'Medium',high:'High',xhigh:'Max (xhigh)'};
 const BRAIN_ROLES=[
   {key:'speaker',label:'Speaker (Voice and Script)'},
   {key:'thinker',label:'Thinker (Long-Term Brain)'},
   {key:'vision',label:'Vision (Eyes)',visionOnly:true},
 ];
+function populateEffortSelect(sel,efforts,cur){
+  sel.textContent='';
+  const list=(efforts&&efforts.length?efforts:['off','low','medium','high']).slice();
+  if(cur&&!list.includes(cur))list.push(cur);
+  for(const ef of list){
+    const o=make('option','',EFFORT_LABELS[ef]||ef);
+    o.value=ef;
+    sel.append(o);
+  }
+  sel.value=list.includes(cur)?cur:'off';
+}
 async function loadBrains(){
   try{
     const r=await fetch('/brains');if(!r.ok)return;
@@ -1375,12 +1391,18 @@ async function loadBrains(){
       thinker:data.thinker||data.brain||null,
       vision:data.vision||data.brain||null,
     };
+    brainEfforts={
+      speaker:data.speaker_effort||'off',
+      thinker:data.thinker_effort||'medium',
+      vision:data.vision_effort||'off',
+    };
     $('brain-card').hidden=choices.length<2;list.textContent='';
     for(const role of BRAIN_ROLES){
       const opts=role.visionOnly?choices.filter(c=>c.vision):choices;
       if(!opts.length)continue;
-      const wrap=make('div','voice'),field=make('label','field'),sel=make('select'),hint=make('small');
+      const wrap=make('div','voice'),field=make('div','field'),lbl=make('label','field'),sel=make('select'),hint=make('small');
       field.style.margin='0';field.style.width='100%';
+      lbl.style.margin='0';lbl.style.width='100%';
       sel.id='brain-select-'+role.key;
       sel.dataset.role=role.key;
       for(const c of opts){
@@ -1391,24 +1413,36 @@ async function loadBrains(){
       const cur=brainRoles[role.key];
       if(cur&&opts.some(c=>c.key===cur))sel.value=cur;
       const active=opts.find(c=>c.key===sel.value);
+      const thinkRow=make('div','brain-thinking'),thinkLbl=make('span','','Thinking'),effortSel=make('select');
+      effortSel.id='brain-effort-'+role.key;
+      effortSel.dataset.role=role.key;
+      effortSel.setAttribute('aria-label',role.label+' thinking effort');
+      const curEff=brainEfforts[role.key]||active?.efforts?.[role.key]||'off';
+      populateEffortSelect(effortSel,data.efforts,curEff);
+      thinkRow.append(thinkLbl,effortSel);
       set(hint,str(active?.note));
       sel.addEventListener('change',()=>{
         const picked=opts.find(c=>c.key===sel.value);
-        if(picked)useBrainRole(role,picked,sel,hint);
+        if(picked)useBrainRole(role,picked,sel,effortSel,hint);
       });
-      field.append(document.createTextNode(role.label),sel,hint);
+      effortSel.addEventListener('change',()=>useBrainEffort(role,sel,effortSel));
+      lbl.append(document.createTextNode(role.label),sel);
+      field.append(lbl,thinkRow,hint);
       wrap.append(field);
       list.append(wrap);
     }
   }catch(_){} // Asked again when Nova is back.
 }
-async function useBrainRole(role,c,sel,hint){
+async function useBrainRole(role,c,sel,effortSel,hint){
   const all=[...$('brain-list').querySelectorAll('select')],note=$('brain-note');note.classList.remove('bad');
   for(const el of all)el.disabled=true;
   set(note,'Checking '+c.label+' for '+role.key);
   const r=await post('/brain',{role:role.key,brain:c.key});note.classList.toggle('bad',!r.ok);
   if(r.ok){
     brainRoles[role.key]=c.key;
+    const eff=r.data?.[role.key+'_effort']||c.efforts?.[role.key]||'off';
+    brainEfforts[role.key]=eff;
+    populateEffortSelect(effortSel,null,eff);
     set(hint,str(c.note));
     refreshStatus();
   }else{
@@ -1418,6 +1452,29 @@ async function useBrainRole(role,c,sel,hint){
   }
   for(const el of all)el.disabled=false;
   set(note,r.ok?role.label+' now uses '+c.label+'.':'Could not change '+role.key+'. '+sentence(r.error));
+}
+async function useBrainEffort(role,sel,effortSel){
+  const all=[...$('brain-list').querySelectorAll('select')],note=$('brain-note');note.classList.remove('bad');
+  const nextEff=effortSel.value,prevEff=brainEfforts[role.key]||'off';
+  const picked=brainChoices.find(x=>x.key===sel.value);
+  for(const el of all)el.disabled=true;
+  set(note,'Saving '+role.key+' thinking level');
+  const r=await post('/brain',{role:role.key,brain:sel.value,effort:nextEff});note.classList.toggle('bad',!r.ok);
+  if(r.ok){
+    const applied=r.data?.[role.key+'_effort']||nextEff;
+    brainEfforts[role.key]=applied;
+    effortSel.value=applied;
+    if(picked){
+      picked.efforts=picked.efforts||{};
+      picked.efforts[role.key]=applied;
+    }
+    refreshStatus();
+    set(note,role.label+' thinking set to '+(EFFORT_LABELS[applied]||applied)+' for '+(picked?.label||sel.value)+'.');
+  }else{
+    effortSel.value=prevEff;
+    set(note,'Could not change '+role.key+' thinking. '+sentence(r.error));
+  }
+  for(const el of all)el.disabled=false;
 }
 loadBrains();
 

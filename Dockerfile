@@ -4,9 +4,9 @@ WORKDIR /discord
 COPY scripts/discord/package.json scripts/discord/package-lock.json ./
 RUN npm ci --omit=dev
 
-# The CPU image is the default; --build-arg NOVA_FEATURES=gpu enables Vulkan Whisper.
+# Vulkan GPU Whisper is the default; pass --build-arg NOVA_FEATURES=cpu for CPU-only hosts.
 FROM rust:1.100.0-trixie AS builder
-ARG NOVA_FEATURES=cpu
+ARG NOVA_FEATURES=gpu
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang libclang-dev cmake pkg-config libvulkan-dev glslc ca-certificates \
     && rm -rf /var/lib/apt/lists/*

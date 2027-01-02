@@ -131,8 +131,15 @@ fn open_menu(window: WebviewWindow, pet: Shared) -> Result<(), String> {
 
 async fn launch_studio(url: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        gtk::gio::AppInfo::launch_default_for_uri(&url, None::<&gtk::gio::AppLaunchContext>)
-            .map_err(|e| e.to_string())
+        if let Err(gio_err) = gtk::gio::AppInfo::launch_default_for_uri(&url, None::<&gtk::gio::AppLaunchContext>) {
+            std::process::Command::new("xdg-open")
+                .arg(&url)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("{gio_err}; xdg-open failed: {e}"))
+        } else {
+            Ok(())
+        }
     })
     .await
     .map_err(|e| e.to_string())?

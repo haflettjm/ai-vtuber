@@ -315,8 +315,8 @@ timeout_s = 45
 
 [[brains]]
 key = "openscale-deepseek-fast"
-label = "OpenScale DeepSeek V4.1 Flash (fast speaker + medium thinker)"
-note = "OpenScale plan model: non-reasoning script writer/vision paired with medium-thinking long-term brain."
+label = "OpenScale DeepSeek V4.1 Flash"
+note = "OpenScale plan model (DeepSeek V4.1 Flash). Tune thinking effort per role above."
 thinks = true
 thinker_model = "deepseek/deepseek-v4.1-flash"
 thinker_effort = "medium"
@@ -332,8 +332,8 @@ timeout_s = 35
 
 [[brains]]
 key = "openscale-deepseek-high"
-label = "OpenScale DeepSeek V4.1 Flash (fast speaker + high thinker)"
-note = "OpenScale plan model: non-reasoning script writer/vision paired with high-thinking long-term brain."
+label = "OpenScale DeepSeek V4.1 Flash (Alt)"
+note = "OpenScale plan model (DeepSeek V4.1 Flash). Tune thinking effort per role above."
 thinks = true
 thinker_model = "deepseek/deepseek-v4.1-flash"
 thinker_effort = "high"

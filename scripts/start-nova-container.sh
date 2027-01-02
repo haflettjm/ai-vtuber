@@ -127,6 +127,7 @@ podman run -d \
   "${GPU_ARGS[@]}" \
   --env-file "$ENV_TMP" \
   -e "HOME=$HOME" \
+  -e "XDG_CACHE_HOME=/app/data/.cache" \
   -v "$ROOT/assets/avatars:/app/assets/avatars" \
   -v "$ROOT/assets/animations:/app/assets/animations" \
   -v "$HOME/.pi:$HOME/.pi" \

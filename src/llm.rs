@@ -215,6 +215,9 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
     let model_low = cfg.model.to_ascii_lowercase();
     let local_server = is_local_url(&cfg.base_url);
     let local_qwen = local_server && model_low.contains("qwen");
+    let bool_only = ["glm-5.3", "kimi-k3.1-pro-abliterated", "ergo", "minimax-m4", "muse-ember"]
+        .iter()
+        .any(|p| model_low.contains(p));
     let effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
     if json_mode && !(local_qwen && effort != "off") {
         body["response_format"] = json!({"type": "json_object"});
@@ -240,13 +243,11 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
         if let Some(k) = kwargs {
             body["chat_template_kwargs"] = k;
         }
-    } else if is_openscale && !effort.is_empty() {
-        let bool_only = ["glm-5.3", "kimi-k3.1-pro-abliterated", "ergo", "minimax-m4", "muse-ember"]
-            .iter()
-            .any(|p| model_low.contains(p));
-        let no_medium = ["deepseek-v4.1-flash-abliterated", "glm-5.3", "kimi-k3.1-pro-abliterated"]
-            .iter()
-            .any(|p| model_low.contains(p));
+    } else if !effort.is_empty() {
+        let no_medium = is_openscale
+            && ["deepseek-v4.1-flash-abliterated", "glm-5.3", "kimi-k3.1-pro-abliterated"]
+                .iter()
+                .any(|p| model_low.contains(p));
         if effort == "off" {
             if bool_only {
                 body["reasoning"] = json!({"enabled": false});
@@ -257,8 +258,6 @@ pub fn build_chat_body(cfg: &LlmConfig, messages: &[Msg], json_mode: bool) -> Va
             let mapped = if effort == "medium" && no_medium { "low" } else { effort.as_str() };
             body["reasoning_effort"] = json!(mapped);
         }
-    } else if !effort.is_empty() {
-        body["reasoning_effort"] = json!(if effort == "off" { "none" } else { effort.as_str() });
     }
     for (name, value) in &cfg.extra_body {
         body[name.as_str()] = value.clone();
@@ -375,14 +374,17 @@ impl OpenAiCompat {
         if !d["remaining_usd"].is_number() { bail!("no balance in the answer"); }
         Ok(json!({ "remaining_usd": d["remaining_usd"], "balance_usd": d["balance_usd"], "pending_usd": d["pending_usage_usd"] }))
     }
-}
-
-impl Llm for OpenAiCompat {
-    fn chat(&self, messages: Vec<Msg>, json_mode: bool) -> BoxFuture<'_, Result<ChatReply>> {
+    /// Sends a non-streaming chat completion using an override config while sharing the HTTP pool.
+    pub fn chat_with_cfg<'a>(
+        &'a self,
+        cfg: &'a LlmConfig,
+        messages: Vec<Msg>,
+        json_mode: bool,
+    ) -> BoxFuture<'a, Result<ChatReply>> {
         Box::pin(async move {
-            let body = build_chat_body(&self.cfg, &messages, json_mode);
+            let body = build_chat_body(cfg, &messages, json_mode);
             let t = Instant::now();
-            let mut call = thoughts::Call::start(usage::job_now(), &self.cfg.model, &body);
+            let mut call = thoughts::Call::start(usage::job_now(), &cfg.model, &body);
             let r = self.send(&body).await.inspect_err(|e| call.failed(format!("{e:#}")))?;
             let status = r.status();
             let v: Value = r.json().await.inspect_err(|e| call.failed(e)).context("chat response")?;
@@ -400,7 +402,7 @@ impl Llm for OpenAiCompat {
             call.tokens = (v["usage"]["prompt_tokens"].as_u64().unwrap_or(0), v["usage"]["completion_tokens"].as_u64().unwrap_or(0));
             let text = strip_think_and_fences(raw).to_string();
             if text.trim().is_empty() && finish_reason == "length" && !call.reasoning.is_empty() {
-                let why = format!("LLM exhausted max_tokens ({}) during reasoning before producing content", self.cfg.max_tokens);
+                let why = format!("LLM exhausted max_tokens ({}) during reasoning before producing content", cfg.max_tokens);
                 call.failed(&why);
                 bail!(why);
             }
@@ -414,18 +416,20 @@ impl Llm for OpenAiCompat {
         })
     }
 
-    fn chat_stream(
-        &self,
+    /// Sends a streaming chat completion using an override config while sharing the HTTP pool.
+    pub fn chat_stream_with_cfg<'a>(
+        &'a self,
+        cfg: &'a LlmConfig,
         messages: Vec<Msg>,
         json_mode: bool,
         mut on_delta: Box<dyn FnMut(&str) + Send>,
-    ) -> BoxFuture<'_, Result<ChatReply>> {
+    ) -> BoxFuture<'a, Result<ChatReply>> {
         Box::pin(async move {
-            let mut body = build_chat_body(&self.cfg, &messages, json_mode);
+            let mut body = build_chat_body(cfg, &messages, json_mode);
             body["stream"] = json!(true);
             body["stream_options"] = json!({"include_usage": true});
             let t = Instant::now();
-            let mut call = thoughts::Call::start(usage::job_now(), &self.cfg.model, &body);
+            let mut call = thoughts::Call::start(usage::job_now(), &cfg.model, &body);
             let mut resp = self.send(&body).await.inspect_err(|e| call.failed(format!("{e:#}")))?;
             let status = resp.status();
             if !status.is_success() {
@@ -506,6 +510,21 @@ impl Llm for OpenAiCompat {
                 secs: t.elapsed().as_secs_f64(),
             })
         })
+    }
+}
+
+impl Llm for OpenAiCompat {
+    fn chat(&self, messages: Vec<Msg>, json_mode: bool) -> BoxFuture<'_, Result<ChatReply>> {
+        self.chat_with_cfg(&self.cfg, messages, json_mode)
+    }
+
+    fn chat_stream(
+        &self,
+        messages: Vec<Msg>,
+        json_mode: bool,
+        on_delta: Box<dyn FnMut(&str) + Send>,
+    ) -> BoxFuture<'_, Result<ChatReply>> {
+        self.chat_stream_with_cfg(&self.cfg, messages, json_mode, on_delta)
     }
 
     fn sees(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -1218,6 +1237,27 @@ mod tests {
         }, &msgs, false);
         assert_eq!(local_gemma["cache_prompt"], json!(true));
         assert!(local_gemma.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn openuncensored_glm53_off_sends_reasoning_enabled_false() {
+        let msgs = vec![Msg::user("hi")];
+        let off = build_chat_body(&LlmConfig {
+            base_url: "https://api.openuncensored.com/v1".into(),
+            model: "glm-5.3-flash-uncensored".into(),
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        }, &msgs, false);
+        assert_eq!(off["reasoning"], json!({"enabled": false}));
+        assert!(off.get("reasoning_effort").is_none());
+
+        let low = build_chat_body(&LlmConfig {
+            base_url: "https://api.openuncensored.com/v1".into(),
+            model: "glm-5.3-flash-uncensored".into(),
+            reasoning_effort: "low".into(),
+            ..Default::default()
+        }, &msgs, false);
+        assert_eq!(low["reasoning_effort"], json!("low"));
     }
 
     #[test]

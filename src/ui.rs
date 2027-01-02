@@ -1161,63 +1161,123 @@ async fn set_voice(headers: HeaderMap, axum::Json(body): axum::Json<VoiceBody>) 
 
 #[derive(serde::Deserialize)]
 struct BrainBody {
-    brain: String,
+    #[serde(default)]
+    brain: Option<String>,
     #[serde(default)]
     role: Option<crate::llm::brains::BrainRole>,
+    #[serde(default)]
+    effort: Option<String>,
 }
 
-/// The models she can run on, per role (speaker, thinker, vision).
+/// The models she can run on, per role (speaker, thinker, vision), with per-model thinking effort.
 async fn get_brains() -> Response {
-    use crate::llm::brains::BrainRole;
+    use crate::llm::brains::{BrainRole, EFFORTS};
     let Some(b) = crate::llm::brains::Brains::shared() else {
-        return Json(json!({"brain": null, "speaker": null, "thinker": null, "vision": null, "choices": []})).into_response();
+        return Json(json!({
+            "brain": null,
+            "speaker": null,
+            "thinker": null,
+            "vision": null,
+            "speaker_effort": "off",
+            "thinker_effort": "off",
+            "vision_effort": "off",
+            "efforts": EFFORTS,
+            "choices": [],
+        }))
+        .into_response();
     };
     let choices: Vec<Value> = b
         .list()
         .iter()
-        .map(|c| json!({"key": c.key, "label": c.label, "note": c.note, "vision": c.has_vision()}))
+        .map(|c| {
+            json!({
+                "key": c.key,
+                "label": c.label,
+                "note": c.note,
+                "vision": c.has_vision(),
+                "efforts": {
+                    "speaker": b.effort_for_choice(BrainRole::Speaker, &c.key),
+                    "thinker": b.effort_for_choice(BrainRole::Thinker, &c.key),
+                    "vision": b.effort_for_choice(BrainRole::Vision, &c.key),
+                }
+            })
+        })
         .collect();
     Json(json!({
         "brain": b.now_for(BrainRole::Speaker).key,
         "speaker": b.now_for(BrainRole::Speaker).key,
         "thinker": b.now_for(BrainRole::Thinker).key,
         "vision": b.now_for(BrainRole::Vision).key,
+        "speaker_effort": b.effort_for(BrainRole::Speaker),
+        "thinker_effort": b.effort_for(BrainRole::Thinker),
+        "vision_effort": b.effort_for(BrainRole::Vision),
+        "efforts": EFFORTS,
         "choices": choices,
     }))
     .into_response()
 }
 
-/// Changes one role's model (or all roles when `role` is omitted). 502 when it does not answer.
+/// Changes one role's model and/or per-model thinking effort (or all roles when `role` is omitted).
 async fn set_brain(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<BrainBody>) -> Response {
     use crate::llm::brains::BrainRole;
     if let Err(r) = require_vtuber(&headers) { return r; }
     let Some(b) = crate::llm::brains::Brains::shared() else { return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Nova's brain is off") };
-    let res = match body.role {
-        Some(role) => b.choose_role(role, &body.brain).await,
-        None => b.choose(&body.brain).await,
-    };
-    match res {
-        Ok(c) => {
-            let spk = b.now_for(BrainRole::Speaker);
-            let thk = b.now_for(BrainRole::Thinker);
-            let vis = b.now_for(BrainRole::Vision);
-            let mut status = s.status.lock().unwrap();
-            if s.brain.is_some() {
-                status["ok"] = json!(true);
-                status["brain"] = json!(format!("brain: {} (thinker: {}, eyes: {})", spk.llm.model, thk.llm.model, vis.llm.model));
-            }
-            Json(json!({
-                "brain": spk.key,
-                "role": body.role,
-                "label": c.label,
-                "speaker": spk.key,
-                "thinker": thk.key,
-                "vision": vis.key,
-            }))
-            .into_response()
-        }
-        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e.to_string()),
+    if body.brain.is_none() && body.effort.is_none() {
+        return err_resp(StatusCode::BAD_REQUEST, "Specify a model or thinking effort.");
     }
+    let mut picked_label: Option<String> = None;
+    if let Some(ref key) = body.brain {
+        let trimmed = key.trim();
+        let skip_check = body.effort.is_some()
+            && body.role.is_some_and(|role| b.now_for(role).key == trimmed);
+        if !skip_check {
+            let res = match body.role {
+                Some(role) => b.choose_role(role, trimmed).await,
+                None => b.choose(trimmed).await,
+            };
+            match res {
+                Ok(c) => picked_label = Some(c.label.clone()),
+                Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        } else if let Some(role) = body.role {
+            picked_label = Some(b.now_for(role).label.clone());
+        }
+    }
+    if let Some(ref eff) = body.effort {
+        let target_role = body.role.unwrap_or(BrainRole::Speaker);
+        if let Err(e) = b.set_effort(target_role, body.brain.as_deref(), eff) {
+            return err_resp(StatusCode::BAD_REQUEST, e.to_string());
+        }
+        if picked_label.is_none() {
+            picked_label = Some(b.now_for(target_role).label.clone());
+        }
+    }
+    let spk = b.now_for(BrainRole::Speaker);
+    let thk = b.now_for(BrainRole::Thinker);
+    let vis = b.now_for(BrainRole::Vision);
+    let spk_eff = b.effort_for(BrainRole::Speaker);
+    let thk_eff = b.effort_for(BrainRole::Thinker);
+    let vis_eff = b.effort_for(BrainRole::Vision);
+    let mut status = s.status.lock().unwrap();
+    if s.brain.is_some() {
+        status["ok"] = json!(true);
+        status["brain"] = json!(format!(
+            "brain: {} [{}] (thinker: {} [{}], eyes: {} [{}])",
+            spk.llm.model, spk_eff, thk.llm.model, thk_eff, vis.llm.model, vis_eff
+        ));
+    }
+    Json(json!({
+        "brain": spk.key,
+        "role": body.role,
+        "label": picked_label.unwrap_or_else(|| spk.label.clone()),
+        "speaker": spk.key,
+        "thinker": thk.key,
+        "vision": vis.key,
+        "speaker_effort": spk_eff,
+        "thinker_effort": thk_eff,
+        "vision_effort": vis_eff,
+    }))
+    .into_response()
 }
 
 /// Returns a short sample of a preset voice for the browser to play. It never reaches the call.

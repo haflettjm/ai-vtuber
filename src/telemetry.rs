@@ -587,6 +587,8 @@ fn compact_summary() -> Value {
         "bus_events_per_s": round2(s.window_events.len() as f64 / 10.0),
         "bus_lagged_total": s.counters.get("bus_lagged_total").copied().unwrap_or(0),
         "mouth_to_ear_ms": pick("mouth_to_ear_ms"),
+        "asr_ms": pick("asr_ms"),
+        "asr_queue_ms": pick("asr_queue_ms"),
         "barge_in_stop_ms": pick("barge_in_stop_ms"),
         "speaker_total_ms": pick("speaker_total_ms"),
         "tts_ttfa_ms": pick("tts_ttfa_ms"),
@@ -726,6 +728,18 @@ pub fn actionable_diagnostics(stage_latest: &Value, moves_summary: &Value, skill
             "<= 5000 ms",
             format!("Speaker response p95 is {:.1}s", spk_p95 / 1000.0),
             "Switch Speaker role to a faster Flash preset or reduce context size.",
+        );
+    }
+    if let Some(asr_p95) = p95("asr_ms").filter(|&v| v > 1500.0) {
+        push(
+            "error",
+            "slow_asr_whisper",
+            "asr",
+            "asr_ms_p95",
+            json!(round2(asr_p95)),
+            "<= 1500 ms",
+            format!("Whisper speech recognition p95 is {:.1}s", asr_p95 / 1000.0),
+            "Verify /usr/local/bin/nova-listen links libvulkan.so.1 (NOVA_FEATURES=gpu) and /dev/dri/renderD128 is mounted.",
         );
     }
     let jev_to = s.counters.get("operator.jev_timeout").copied().unwrap_or(0);

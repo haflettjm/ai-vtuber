@@ -439,10 +439,39 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
     let brains = Brains::open(cfg);
     brains.share();
     use vtuber::llm::brains::BrainRole;
+    let cfg_for_thinker = cfg.clone();
     let clients = brains
-        .client_for(BrainRole::Speaker, |b| LlmConfig { slot_id: b.llm.slot_id.or(Some(0)), ..b.llm.clone() })
+        .client_for_dynamic(BrainRole::Speaker, |b, effort| {
+            let thinks = effort != "off";
+            let local = vtuber::llm::is_local_url(&b.llm.base_url);
+            let mut extra_body = b.llm.extra_body.clone();
+            if thinks && local {
+                extra_body.insert(
+                    "chat_template_kwargs".into(),
+                    serde_json::json!({"enable_thinking": true, "reasoning_effort": effort}),
+                );
+            }
+            let reasoning_budget_tokens = if !thinks && local {
+                b.llm.reasoning_budget_tokens.or(Some(0))
+            } else if thinks && b.llm.reasoning_budget_tokens == Some(0) {
+                None
+            } else {
+                b.llm.reasoning_budget_tokens
+            };
+            LlmConfig {
+                slot_id: b.llm.slot_id.or(Some(0)),
+                reasoning_effort: effort.into(),
+                reasoning_budget_tokens,
+                max_tokens: if thinks { b.llm.max_tokens.max(2400) } else { b.llm.max_tokens },
+                timeout_s: if thinks { b.llm.timeout_s.max(45) } else { b.llm.timeout_s },
+                extra_body,
+                ..b.llm.clone()
+            }
+        })
         .and_then(|talks| {
-            let thinker = brains.client_for(BrainRole::Thinker, |b| thinker_cfg(cfg, &b.llm, b.thinks, &b.thinker_model, &b.thinker_effort))?;
+            let thinker = brains.client_for_dynamic(BrainRole::Thinker, move |b, effort| {
+                thinker_cfg(&cfg_for_thinker, &b.llm, b.thinks || effort != "off", &b.thinker_model, effort)
+            })?;
             let summarizer = brains.client_for(BrainRole::Thinker, |b| {
                 LlmConfig {
                     reasoning_effort: "off".into(),
@@ -453,13 +482,16 @@ async fn start_brain(cfg: &config::Config, session_id: &str, session: &Session, 
                     ..b.llm.clone()
                 }
             })?;
-            let vision = brains.client_for(BrainRole::Vision, |b| LlmConfig {
-                vision: "on".into(),
-                reasoning_effort: "off".into(),
-                reasoning_budget_tokens: Some(0),
-                max_tokens: 800,
-                timeout_s: b.llm.timeout_s.max(30),
-                ..b.llm.clone()
+            let vision = brains.client_for_dynamic(BrainRole::Vision, |b, effort| {
+                let thinks = effort != "off";
+                LlmConfig {
+                    vision: "on".into(),
+                    reasoning_effort: effort.into(),
+                    reasoning_budget_tokens: if thinks { None } else { Some(0) },
+                    max_tokens: if thinks { b.llm.max_tokens.max(2400) } else { 800 },
+                    timeout_s: b.llm.timeout_s.max(if thinks { 45 } else { 30 }),
+                    ..b.llm.clone()
+                }
             })?;
             Ok((talks, thinker, summarizer, vision))
         });
@@ -717,6 +749,8 @@ fn thinker_cfg(
     }
     let reasoning_budget_tokens = if !thinks && vtuber::llm::is_local_url(&llm.base_url) {
         llm.reasoning_budget_tokens.or(Some(0))
+    } else if thinks && llm.reasoning_budget_tokens == Some(0) {
+        None
     } else {
         llm.reasoning_budget_tokens
     };

@@ -92,8 +92,8 @@ Files for these pages:
 | GET | `/voices` | The voices and the one in use |
 | POST | `/voice` | Change it. `voice`: a name from the list or a voice id. This writes `config.toml` |
 | POST | `/voice/sample` | Hear a voice from the list. `voice`. Answers with sound and never plays in a call |
-| GET | `/brains` | The language models to choose from |
-| POST | `/brain` | Switch. `brain`: a key from that list. 502 when its server does not answer or lacks the model; then nothing changes |
+| GET | `/brains` | The language models to choose from, active `speaker`/`thinker`/`vision` keys, active efforts, and per-model `efforts` |
+| POST | `/brain` | Switch model and/or thinking effort. `brain`: a key from the list; optional `role` (`speaker`, `thinker`, `vision`) and `effort` (`off`, `low`, `medium`, `high`). 502 when a newly selected server does not answer or lacks the model; 400 on invalid effort |
 
 ## Calls
 

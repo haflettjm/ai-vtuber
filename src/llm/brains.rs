@@ -8,10 +8,26 @@ use crate::config::Config;
 use anyhow::{anyhow, bail, Result};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Allowed thinking effort levels shown in the console.
+pub const EFFORTS: [&str; 4] = ["off", "low", "medium", "high"];
+
+/// Normalizes a thinking effort label (`none` maps to `off`).
+pub fn normalize_effort(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Ok("off".into()),
+        "low" => Ok("low".into()),
+        "medium" => Ok("medium".into()),
+        "high" => Ok("high".into()),
+        "xhigh" => Ok("xhigh".into()),
+        _ => bail!("Thinking effort must be off, low, medium, or high."),
+    }
+}
 
 /// Independent model slots that can each pick their own entry from `Brains`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,11 +38,26 @@ pub enum BrainRole {
     Vision,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl BrainRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Speaker => "speaker",
+            Self::Thinker => "thinker",
+            Self::Vision => "vision",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SavedChoices {
+    #[serde(default)]
     speaker: String,
+    #[serde(default)]
     thinker: String,
+    #[serde(default)]
     vision: String,
+    #[serde(default)]
+    efforts: BTreeMap<String, String>,
 }
 
 /// The file beside the memory database that holds the chosen model keys.
@@ -73,6 +104,8 @@ pub struct Brains {
     speaker_at: AtomicUsize,
     thinker_at: AtomicUsize,
     vision_at: AtomicUsize,
+    default_thinker_effort: String,
+    efforts: Mutex<BTreeMap<String, String>>,
     file: PathBuf,
 }
 
@@ -85,12 +118,10 @@ impl Brains {
         let is_openscale_two_speed = cfg.llm.base_url.to_ascii_lowercase().contains("openscale.so")
             && !cfg.brain.thinker_effort.trim().is_empty()
             && cfg.brain.thinker_effort.trim() != "off";
-        let (label, note) = if is_openscale_two_speed {
-            let spk = if cfg.llm.reasoning_effort.trim().is_empty() { "off" } else { cfg.llm.reasoning_effort.trim() };
-            let thk = cfg.brain.thinker_effort.trim();
+        let (label, note) = if cfg.llm.base_url.to_ascii_lowercase().contains("openscale.so") {
             (
-                format!("OpenScale {} ({spk} speaker + {thk} thinker)", cfg.llm.model),
-                format!("Online through {}: {spk}-thinking script writer/vision paired with {thk}-thinking long-term brain.", host(&cfg.llm.base_url)),
+                format!("OpenScale {}", cfg.llm.model),
+                format!("Online, through {}.", host(&cfg.llm.base_url)),
             )
         } else {
             let place = if is_local_url(&cfg.llm.base_url) { "On this computer.".to_string() } else { format!("Online, through {}.", host(&cfg.llm.base_url)) };
@@ -119,18 +150,33 @@ impl Brains {
         let raw = std::fs::read_to_string(&file).unwrap_or_default();
         let trimmed = raw.trim();
         let first_vision = list.iter().position(BrainChoice::has_vision).unwrap_or(0);
+        let default_thinker_effort = normalize_effort(&cfg.brain.thinker_effort).unwrap_or_else(|_| "medium".into());
+        let mut efforts = BTreeMap::new();
         let (speaker_at, thinker_at, vision_at) = if let Ok(saved) = serde_json::from_str::<SavedChoices>(trimmed) {
             let find = |k: &str, fallback: usize| list.iter().position(|b| b.key == k.trim()).unwrap_or(fallback);
             let s = find(&saved.speaker, 0);
             let t = find(&saved.thinker, s);
             let v = list.iter().position(|b| b.key == saved.vision.trim() && b.has_vision()).unwrap_or(first_vision);
+            for (k, v) in saved.efforts {
+                if let Ok(norm) = normalize_effort(&v) {
+                    efforts.insert(k, norm);
+                }
+            }
             (s, t, v)
         } else {
             let at = list.iter().position(|b| b.key == trimmed).unwrap_or(0);
             let v = if list[at].has_vision() { at } else { first_vision };
             (at, at, v)
         };
-        Arc::new(Self { list, speaker_at: speaker_at.into(), thinker_at: thinker_at.into(), vision_at: vision_at.into(), file })
+        Arc::new(Self {
+            list,
+            speaker_at: speaker_at.into(),
+            thinker_at: thinker_at.into(),
+            vision_at: vision_at.into(),
+            default_thinker_effort,
+            efforts: Mutex::new(efforts),
+            file,
+        })
     }
 
     /// Makes these the choices the console shows.
@@ -172,11 +218,77 @@ impl Brains {
         Ok(Arc::new(Switched { brains: self.clone(), role, each }))
     }
 
+    fn default_effort_for(&self, role: BrainRole, choice: &BrainChoice) -> String {
+        match role {
+            BrainRole::Speaker => normalize_effort(&choice.llm.reasoning_effort).unwrap_or_else(|_| "off".into()),
+            BrainRole::Thinker => {
+                if !choice.thinker_effort.trim().is_empty() {
+                    normalize_effort(&choice.thinker_effort).unwrap_or_else(|_| "medium".into())
+                } else if choice.thinks || !is_local_url(&choice.llm.base_url) {
+                    self.default_thinker_effort.clone()
+                } else {
+                    "off".into()
+                }
+            }
+            BrainRole::Vision => "off".into(),
+        }
+    }
+
+    /// Configured thinking effort for a specific `(role, model_key)` pair.
+    pub fn effort_for_choice(&self, role: BrainRole, key: &str) -> Option<String> {
+        let choice = self.list.iter().find(|b| b.key == key)?;
+        let map_key = format!("{}:{key}", role.as_str());
+        Some(self.efforts.lock().unwrap().get(&map_key).cloned().unwrap_or_else(|| self.default_effort_for(role, choice)))
+    }
+
+    /// Active thinking effort for `role` on its currently selected model.
+    pub fn effort_for(&self, role: BrainRole) -> String {
+        let key = &self.now_for(role).key;
+        self.effort_for_choice(role, key).unwrap_or_else(|| "off".into())
+    }
+
+    /// Saves a thinking effort override for `(role, key)` (defaults to the active model for `role`).
+    pub fn set_effort(&self, role: BrainRole, key: Option<&str>, effort: &str) -> Result<String> {
+        let norm = normalize_effort(effort)?;
+        let target_key = key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.now_for(role).key.clone());
+        let Some(choice) = self.list.iter().find(|b| b.key == target_key) else {
+            bail!("There is no such model.");
+        };
+        if role == BrainRole::Vision && !choice.has_vision() {
+            bail!("{} does not support vision.", choice.label);
+        }
+        self.efforts.lock().unwrap().insert(format!("{}:{target_key}", role.as_str()), norm.clone());
+        self.save_choices()?;
+        Ok(norm)
+    }
+
+    /// One client per model bound to `role` that resolves the active thinking effort on every call.
+    pub fn client_for_dynamic(
+        self: &Arc<Self>,
+        role: BrainRole,
+        job: impl Fn(&BrainChoice, &str) -> LlmConfig + Send + Sync + 'static,
+    ) -> Result<Arc<dyn Llm>> {
+        let each = self
+            .list
+            .iter()
+            .map(|b| {
+                let eff = self.default_effort_for(role, b);
+                Ok(Arc::new(OpenAiCompat::from_env_lazy(&job(b, &eff))?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Arc::new(DynamicSwitched { brains: self.clone(), role, each, job: Box::new(job) }))
+    }
+
     fn save_choices(&self) -> Result<()> {
         let saved = SavedChoices {
             speaker: self.now_for(BrainRole::Speaker).key.clone(),
             thinker: self.now_for(BrainRole::Thinker).key.clone(),
             vision: self.now_for(BrainRole::Vision).key.clone(),
+            efforts: self.efforts.lock().unwrap().clone(),
         };
         if let Some(parent) = self.file.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -235,7 +347,13 @@ impl Brains {
 }
 
 /// The settings of the model she talks with now.
-pub fn talking(first: &LlmConfig) -> LlmConfig { Brains::shared().map_or_else(|| first.clone(), |b| b.now().llm.clone()) }
+pub fn talking(first: &LlmConfig) -> LlmConfig {
+    Brains::shared().map_or_else(|| first.clone(), |b| {
+        let mut llm = b.now().llm.clone();
+        llm.reasoning_effort = b.effort_for(BrainRole::Speaker);
+        llm
+    })
+}
 
 /// The `Llm` that [`Brains::client`] hands out. It picks the model at the start of every call.
 /// Every method of `Llm` must be passed on here, also those with a default.
@@ -253,6 +371,49 @@ impl Llm for Switched {
     fn sees(&self) -> BoxFuture<'_, Result<(), String>> { self.now().sees() }
     fn idle(&self) -> Option<Duration> { self.now().idle() }
     fn warm(&self, messages: Vec<Msg>) -> BoxFuture<'_, Result<()>> { self.now().warm(messages) }
+}
+
+type DynamicJob = Box<dyn Fn(&BrainChoice, &str) -> LlmConfig + Send + Sync>;
+
+struct DynamicSwitched {
+    brains: Arc<Brains>,
+    role: BrainRole,
+    each: Vec<Arc<OpenAiCompat>>,
+    job: DynamicJob,
+}
+
+impl DynamicSwitched {
+    fn current(&self) -> (&Arc<OpenAiCompat>, LlmConfig) {
+        let i = self.brains.slot(self.role).load(Relaxed);
+        let choice = &self.brains.list[i];
+        let effort = self.brains.effort_for_choice(self.role, &choice.key).unwrap_or_else(|| "off".into());
+        (&self.each[i], (self.job)(choice, &effort))
+    }
+}
+
+impl Llm for DynamicSwitched {
+    fn chat(&self, messages: Vec<Msg>, json: bool) -> BoxFuture<'_, Result<ChatReply>> {
+        let (client, cfg) = self.current();
+        let client = client.clone();
+        Box::pin(async move { client.chat_with_cfg(&cfg, messages, json).await })
+    }
+    fn chat_stream(&self, messages: Vec<Msg>, json: bool, on_delta: Box<dyn FnMut(&str) + Send>) -> BoxFuture<'_, Result<ChatReply>> {
+        let (client, cfg) = self.current();
+        let client = client.clone();
+        Box::pin(async move { client.chat_stream_with_cfg(&cfg, messages, json, on_delta).await })
+    }
+    fn sees(&self) -> BoxFuture<'_, Result<(), String>> {
+        let i = self.brains.slot(self.role).load(Relaxed);
+        self.each[i].sees()
+    }
+    fn idle(&self) -> Option<Duration> {
+        let i = self.brains.slot(self.role).load(Relaxed);
+        self.each[i].idle()
+    }
+    fn warm(&self, messages: Vec<Msg>) -> BoxFuture<'_, Result<()>> {
+        let i = self.brains.slot(self.role).load(Relaxed);
+        self.each[i].warm(messages)
+    }
 }
 
 #[cfg(test)]
@@ -321,5 +482,36 @@ mod tests {
         assert_eq!(reopened.now_for(BrainRole::Speaker).key, "main");
         assert_eq!(reopened.now_for(BrainRole::Thinker).key, "b");
         assert_eq!(reopened.now_for(BrainRole::Vision).key, "v");
+    }
+
+    #[tokio::test]
+    async fn per_model_efforts_persist_and_switch_dynamically() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = server("a").await;
+        let b = server("b").await;
+        let cfg: Config = toml::from_str(&format!(
+            "[llm]\nbase_url='{a}'\nmodel='a'\nreasoning_effort='off'\n[brain]\nmemory_db='{}'\nthinker_effort='medium'\n\
+             [[brains]]\nkey='b'\nlabel='B'\nthinks=true\n[brains.llm]\nbase_url='{b}'\nmodel='b'\nreasoning_effort='low'\n",
+            dir.path().join("memory.db").display()
+        )).unwrap();
+        let brains = Brains::open(&cfg);
+        assert_eq!(brains.effort_for_choice(BrainRole::Speaker, "main").as_deref(), Some("off"));
+        assert_eq!(brains.effort_for_choice(BrainRole::Speaker, "b").as_deref(), Some("low"));
+        assert_eq!(brains.effort_for_choice(BrainRole::Thinker, "main").as_deref(), Some("off"));
+        assert_eq!(brains.effort_for_choice(BrainRole::Thinker, "b").as_deref(), Some("medium"));
+        assert_eq!(brains.set_effort(BrainRole::Speaker, Some("main"), "high").unwrap(), "high");
+        assert_eq!(brains.set_effort(BrainRole::Thinker, Some("b"), "off").unwrap(), "off");
+        assert!(brains.set_effort(BrainRole::Speaker, Some("main"), "invalid").is_err());
+
+        let reopened = Brains::open(&cfg);
+        assert_eq!(reopened.effort_for_choice(BrainRole::Speaker, "main").as_deref(), Some("high"));
+        assert_eq!(reopened.effort_for_choice(BrainRole::Speaker, "b").as_deref(), Some("low"));
+        assert_eq!(reopened.effort_for_choice(BrainRole::Thinker, "b").as_deref(), Some("off"));
+
+        let dyn_spk = reopened.client_for_dynamic(BrainRole::Speaker, |c, eff| LlmConfig {
+            reasoning_effort: eff.into(),
+            ..c.llm.clone()
+        }).unwrap();
+        assert_eq!(dyn_spk.chat(vec![Msg::user("hi")], false).await.unwrap().text, "a");
     }
 }

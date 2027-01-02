@@ -71,7 +71,7 @@ fn probe_studio_url() -> Url {
             return url;
         }
     }
-    for port in [8766u16, 8765u16] {
+    for port in [8767u16, 8766u16, 8765u16] {
         if tcp_reachable(port) {
             return Url::parse(&format!("http://127.0.0.1:{port}/studio/")).expect("valid fallback URL");
         }
